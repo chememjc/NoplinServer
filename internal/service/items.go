@@ -15,12 +15,15 @@ import (
 // change-log row in the same transaction, which is what makes edits made
 // here (from the API, the web UI, or JEX import) visible to sync clients.
 type Items struct {
-	st  store.Store
-	now func() int64
+	st store.Store
+	// maxItemSize is the global per-item size cap in bytes (0 = unlimited).
+	// A user's own MaxItemSize, when set, overrides it.
+	maxItemSize int64
+	now         func() int64
 }
 
-func NewItems(st store.Store) *Items {
-	return &Items{st: st, now: func() int64 { return time.Now().UnixMilli() }}
+func NewItems(st store.Store, maxItemSize int64) *Items {
+	return &Items{st: st, maxItemSize: maxItemSize, now: func() int64 { return time.Now().UnixMilli() }}
 }
 
 func validateName(name string) error {
@@ -44,8 +47,12 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
-	if user.MaxItemSize > 0 && int64(len(content)) > user.MaxItemSize {
-		return nil, fmt.Errorf("%w: %d bytes exceeds the %d byte limit", ErrTooLarge, len(content), user.MaxItemSize)
+	limit := s.maxItemSize
+	if user.MaxItemSize > 0 {
+		limit = user.MaxItemSize
+	}
+	if limit > 0 && int64(len(content)) > limit {
+		return nil, fmt.Errorf("%w: %d bytes exceeds the %d byte limit", ErrTooLarge, len(content), limit)
 	}
 
 	it := &model.Item{

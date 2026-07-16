@@ -71,7 +71,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	cfg := config.Default()
 	auth := service.NewAuth(st, cfg.SessionTTL())
-	items := service.NewItems(st)
+	items := service.NewItems(st, 0)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	backup := func(ctx context.Context) (string, error) { return "/backups/test.sqlite.gz", nil }
 	srv := httptest.NewServer(New(cfg, st, auth, items, log, backup))

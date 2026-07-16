@@ -99,7 +99,7 @@ func cmdImport(args []string) error {
 		in = f
 	}
 
-	stats, err := jex.Import(ctx, service.NewItems(st), st, u, in)
+	stats, err := jex.Import(ctx, service.NewItems(st, 0), st, u, in)
 	if stats != nil {
 		fmt.Fprintf(os.Stderr, "imported into %s: %d folders, %d notes, %d resources (%d blobs), %d tags, %d note_tags\n",
 			u.Email, stats.Folders, stats.Notes, stats.Resources, stats.Blobs, stats.Tags, stats.NoteTags)

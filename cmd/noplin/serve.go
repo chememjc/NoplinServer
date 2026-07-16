@@ -92,7 +92,7 @@ func cmdServe(args []string) error {
 	root.Handle("/api/", api.New(cfg, st, logger, version))
 	if cfg.Web.Enabled {
 		auth := service.NewAuth(st, cfg.SessionTTL())
-		items := service.NewItems(st)
+		items := service.NewItems(st, cfg.MaxItemSize)
 		root.Handle("/", web.New(cfg, st, auth, items, logger, backupNow))
 		logger.Info("web ui enabled")
 	} else {

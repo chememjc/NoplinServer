@@ -152,7 +152,7 @@ func readTar(t *testing.T, data []byte) map[string][]byte {
 func TestExport(t *testing.T) {
 	st := newTestStore(t)
 	user := newTestUser(t, st, "a@example.com")
-	items := service.NewItems(st)
+	items := service.NewItems(st, 0)
 	f := seedFixture(t, items, user)
 
 	var buf bytes.Buffer
@@ -204,7 +204,7 @@ func TestImportRemapsAndPreservesStructure(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 	user1 := newTestUser(t, st, "a@example.com")
-	items1 := service.NewItems(st)
+	items1 := service.NewItems(st, 0)
 	f := seedFixture(t, items1, user1)
 
 	var buf bytes.Buffer
@@ -214,7 +214,7 @@ func TestImportRemapsAndPreservesStructure(t *testing.T) {
 	tarBytes := buf.Bytes()
 
 	user2 := newTestUser(t, st, "b@example.com")
-	items2 := service.NewItems(st)
+	items2 := service.NewItems(st, 0)
 	stats, err := Import(ctx, items2, st, user2, bytes.NewReader(tarBytes))
 	if err != nil {
 		t.Fatalf("Import: %v", err)
@@ -326,7 +326,7 @@ func TestImportDanglingNoteTagSkipped(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 	user := newTestUser(t, st, "a@example.com")
-	items := service.NewItems(st)
+	items := service.NewItems(st, 0)
 
 	// A note_tag referencing note_id/tag_id that never appear anywhere
 	// else in the archive: nothing to remap them to, so it's dangling.
@@ -364,7 +364,7 @@ func TestImportIsIdempotentAcrossRepeatedRuns(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 	user1 := newTestUser(t, st, "a@example.com")
-	items1 := service.NewItems(st)
+	items1 := service.NewItems(st, 0)
 	seedFixture(t, items1, user1)
 
 	var buf bytes.Buffer
@@ -374,7 +374,7 @@ func TestImportIsIdempotentAcrossRepeatedRuns(t *testing.T) {
 	tarBytes := buf.Bytes()
 
 	user2 := newTestUser(t, st, "b@example.com")
-	items2 := service.NewItems(st)
+	items2 := service.NewItems(st, 0)
 
 	stats1, err := Import(ctx, items2, st, user2, bytes.NewReader(tarBytes))
 	if err != nil {

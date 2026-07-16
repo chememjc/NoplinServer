@@ -176,7 +176,7 @@ The database file is always `<data_dir>/noplin.sqlite`.
 | `env` | `NOPLIN_ENV` | `prod` | `prod` or `dev`. `dev` exposes `POST /api/debug`. |
 | `data_dir` | `NOPLIN_DATA_DIR` | `./data` | State directory; holds `noplin.sqlite` and (by default) backups. |
 | `log_level` | `NOPLIN_LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error`. |
-| `max_item_size` | `NOPLIN_MAX_ITEM_SIZE` | `0` | Per-item byte cap, `0` = unlimited. Note: currently enforced from the per-user account field, not this global value (see below). |
+| `max_item_size` | `NOPLIN_MAX_ITEM_SIZE` | `0` | Global per-item byte cap, `0` = unlimited. A per-user limit on the account record, when set, overrides it. |
 | `max_request_size` | `NOPLIN_MAX_REQUEST_SIZE` | `262144000` (250 MiB) | Max HTTP request body size. Must be positive. |
 | `session_ttl_hours` | `NOPLIN_SESSION_TTL_HOURS` | `12` | Session lifetime (API + web). Must be positive. |
 | `lock_ttl_seconds` | `NOPLIN_LOCK_TTL_SECONDS` | `180` | Sync-lock TTL. Must be positive. |
@@ -189,11 +189,6 @@ The database file is always `<data_dir>/noplin.sqlite`.
 | `[backup] dir` | `NOPLIN_BACKUP_DIR` | `<data_dir>/backups` | Snapshot directory. |
 | `[backup] retain` | `NOPLIN_BACKUP_RETAIN` | `14` | Snapshots to keep; must be positive. |
 | `[backup] gzip` | `NOPLIN_BACKUP_GZIP` | `true` | Gzip-compress snapshots. |
-
-> Note on `max_item_size`: the option is parsed and validated, but the effective
-> per-item size limit is currently read from each user's account record
-> (`model.User.MaxItemSize`), not from this global config field. The field is
-> retained for forward-compatibility.
 
 ## Usage
 
