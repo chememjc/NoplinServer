@@ -1,0 +1,22 @@
+// Package service implements Noplin's domain logic: the single item write
+// path shared by the sync API, web UI and JEX import; delta pagination;
+// lock arbitration; and authentication.
+package service
+
+import "errors"
+
+var (
+	// ErrMalformed: uploaded Joplin item content failed validation (422).
+	ErrMalformed = errors.New("malformed item")
+	// ErrTooLarge: content exceeds the per-user or global size limit (413).
+	ErrTooLarge = errors.New("item too large")
+	// ErrResyncRequired: delta cursor unknown or expired (400 + code).
+	ErrResyncRequired = errors.New("resync required")
+	// ErrHasExclusiveLock / ErrHasSyncLock: lock conflicts (409 + code).
+	ErrHasExclusiveLock = errors.New("exclusive lock is active")
+	ErrHasSyncLock      = errors.New("sync lock is active")
+	// ErrInvalidLock: bad lock parameters (422).
+	ErrInvalidLock = errors.New("invalid lock parameters")
+	// ErrBadCredentials: login failed (403).
+	ErrBadCredentials = errors.New("invalid email or password")
+)

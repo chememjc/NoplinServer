@@ -39,6 +39,19 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 				"status", rec.status, "dur", time.Since(start).String())
 		}()
 
+		// X-API-MIN-VERSION: the client asserts the minimum server version
+		// it needs; absent header means no check (backward compatible).
+		if min := r.Header.Get("X-API-MIN-VERSION"); min != "" {
+			minV, err := parseSemver(min)
+			ours, _ := parseSemver(compatVersion)
+			if err == nil && semverLess(ours, minV) {
+				writeJSON(rec, http.StatusPreconditionFailed, errorBody{
+					Error: "Joplin Server v" + min + " is required but v" + compatVersion + " is installed. Please upgrade Joplin Server.",
+				})
+				return
+			}
+		}
+
 		r.Body = http.MaxBytesReader(rec, r.Body, s.cfg.MaxRequestSize)
 		next.ServeHTTP(rec, r)
 	})

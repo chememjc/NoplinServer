@@ -6,8 +6,15 @@ import (
 	"net/http"
 
 	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
 )
+
+// compatVersion is the Joplin Server version Noplin declares for the
+// X-API-MIN-VERSION handshake. Clients currently require >= 2.6.0
+// (built-in lock support).
+const compatVersion = "3.4.3"
 
 type Server struct {
 	cfg     config.Config
@@ -15,18 +22,49 @@ type Server struct {
 	log     *slog.Logger
 	version string
 	mux     *http.ServeMux
+
+	auth    *service.Auth
+	items   *service.Items
+	delta   *service.Delta
+	locks   *service.Locks
+	limiter *loginLimiter
 }
 
 // New builds the root HTTP handler. The web UI mounts alongside /api in a
 // later phase.
 func New(cfg config.Config, st store.Store, log *slog.Logger, version string) http.Handler {
-	s := &Server{cfg: cfg, st: st, log: log, version: version, mux: http.NewServeMux()}
+	s := &Server{
+		cfg: cfg, st: st, log: log, version: version,
+		mux:     http.NewServeMux(),
+		auth:    service.NewAuth(st, cfg.SessionTTL()),
+		items:   service.NewItems(st),
+		delta:   service.NewDelta(st, cfg.DeltaLimit),
+		locks:   service.NewLocks(st, cfg.LockTTL()),
+		limiter: newLoginLimiter(10, cfg.SessionTTL()),
+	}
 	s.routes()
 	return s.withMiddleware(s.mux)
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/ping", s.handlePing)
+	s.mux.HandleFunc("POST /api/sessions", s.handleSessionCreate)
+
+	// Item routes need hand-rolled path parsing (names may contain "/" and
+	// the "root:/<name>:" addressing form), so a prefix route dispatches.
+	s.mux.HandleFunc("/api/items/", s.authed(s.handleItems))
+
+	s.mux.HandleFunc("PUT /api/batch_items", s.authed(s.handleBatchPut))
+	s.mux.HandleFunc("DELETE /api/batch_items", s.authed(s.handleBatchDelete))
+
+	s.mux.HandleFunc("POST /api/locks", s.authed(s.handleLockAcquire))
+	s.mux.HandleFunc("GET /api/locks", s.authed(s.handleLockList))
+	s.mux.HandleFunc("DELETE /api/locks/{name}", s.authed(s.handleLockRelease))
+
+	s.mux.HandleFunc("POST /api/events", s.authed(s.handleEvents))
+	if s.cfg.Env == "dev" {
+		s.mux.HandleFunc("POST /api/debug", s.authed(s.handleDebug))
+	}
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -34,4 +72,34 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		"status":  "ok",
 		"message": "Noplin Server is running",
 	})
+}
+
+// authed wraps a handler with X-API-AUTH session authentication. Failures
+// are 403 (not 401): Joplin clients re-login automatically on 403.
+func (s *Server) authed(next func(http.ResponseWriter, *http.Request, *model.User)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sessionID := r.Header.Get("X-API-AUTH")
+		user, _, err := s.auth.SessionUser(r.Context(), sessionID, model.SessionAPI)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if user == nil {
+			s.writeError(w, r, errForbidden("Your session has expired. Please login again."))
+			return
+		}
+		next(w, r, user)
+	}
+}
+
+// itemJSON is the item representation the sync API exposes.
+type itemJSON struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	UpdatedTime int64  `json:"updated_time"`
+	CreatedTime int64  `json:"created_time"`
+}
+
+func toItemJSON(it *model.Item) itemJSON {
+	return itemJSON{ID: it.ID, Name: it.Name, UpdatedTime: it.UpdatedTime, CreatedTime: it.CreatedTime}
 }
