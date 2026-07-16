@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"curtisanalytical.com/noplin/internal/api"
+	"curtisanalytical.com/noplin/internal/backup"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
+	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store/sqlite"
 )
 
@@ -55,14 +57,30 @@ func cmdServe(args []string) error {
 	st := sqlite.New(d)
 	defer st.Close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if cfg.Backup.Enabled {
+		interval, err := cfg.BackupInterval()
+		if err != nil {
+			return err
+		}
+		opts := backup.Options{Dir: cfg.Backup.Dir, Retain: cfg.Backup.Retain, Gzip: cfg.Backup.Gzip}
+		runner := backup.NewRunner(func(ctx context.Context) (string, error) {
+			return backup.Run(ctx, d.Writer, opts)
+		})
+		go backup.Schedule(ctx, logger, interval, runner.Do)
+		logger.Info("backup schedule enabled", "interval", interval, "dir", cfg.Backup.Dir, "retain", cfg.Backup.Retain)
+	}
+
+	retention := service.NewRetention(st, cfg.ChangeTTL(), cfg.SessionTTL(), logger)
+	go retention.Schedule(ctx, time.Hour)
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           api.New(cfg, st, logger, version),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	errCh := make(chan error, 1)
 	go func() {

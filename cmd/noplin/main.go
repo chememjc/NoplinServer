@@ -17,6 +17,8 @@ Usage:
   noplin migrate --config <file>            Apply database migrations and exit
   noplin user    <add|list|enable|disable|reset-password> [flags]
                                             Manage user accounts
+  noplin backup  --config <file> [--dir <dir>] [--no-gzip]
+                                            Take a snapshot and prune old ones
   noplin version                            Print version
 
 Run "noplin <command> -h" for command flags.
@@ -35,6 +37,8 @@ func main() {
 		err = cmdMigrate(os.Args[2:])
 	case "user":
 		err = cmdUser(os.Args[2:])
+	case "backup":
+		err = cmdBackup(os.Args[2:])
 	case "version":
 		fmt.Println("noplin " + version)
 	case "-h", "--help", "help":
