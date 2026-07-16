@@ -1,0 +1,297 @@
+package web
+
+import (
+	"context"
+	"html/template"
+	"net/http"
+	"sort"
+	"strings"
+
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/serial"
+)
+
+// folderNode is a notebook in the sidebar tree.
+type folderNode struct {
+	JopID    string
+	Title    string
+	ParentID string
+	Children []*folderNode
+}
+
+// noteRef is a note entry in a notebook's note list.
+type noteRef struct {
+	JopID string
+	Title string
+}
+
+// loadFolders lists every folder (jop_type=2) and parses its content once to
+// recover the title, returning a flat slice sorted by title.
+func (h *Handler) loadFolders(ctx context.Context, userID string) ([]*folderNode, error) {
+	metas, err := h.st.Read().ItemMetasByJopType(ctx, userID, model.JopFolder)
+	if err != nil {
+		return nil, err
+	}
+	nodes := make([]*folderNode, 0, len(metas))
+	for i := range metas {
+		m := &metas[i]
+		title := m.JopID
+		if it, err := h.st.Read().ItemByName(ctx, userID, m.Name); err == nil && it != nil {
+			if doc, err := serial.ParseDoc(it.Content); err == nil {
+				title = doc.Title
+			}
+		}
+		nodes = append(nodes, &folderNode{JopID: m.JopID, Title: title, ParentID: m.JopParentID})
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		return strings.ToLower(nodes[i].Title) < strings.ToLower(nodes[j].Title)
+	})
+	return nodes, nil
+}
+
+// buildTree assembles a parent/child forest from flat folder nodes. Folders
+// whose parent is missing (or empty) become roots.
+func buildTree(nodes []*folderNode) []*folderNode {
+	byID := make(map[string]*folderNode, len(nodes))
+	for _, n := range nodes {
+		byID[n.JopID] = n
+	}
+	var roots []*folderNode
+	for _, n := range nodes {
+		if parent, ok := byID[n.ParentID]; ok && n.ParentID != "" {
+			parent.Children = append(parent.Children, n)
+		} else {
+			roots = append(roots, n)
+		}
+	}
+	return roots
+}
+
+// notesInFolder lists notes whose parent is folderJopID, with titles.
+func (h *Handler) notesInFolder(ctx context.Context, userID, folderJopID string) ([]noteRef, error) {
+	metas, err := h.st.Read().ItemMetasByJopType(ctx, userID, model.JopNote)
+	if err != nil {
+		return nil, err
+	}
+	var refs []noteRef
+	for i := range metas {
+		m := &metas[i]
+		if m.JopParentID != folderJopID {
+			continue
+		}
+		title := m.JopID
+		if it, err := h.st.Read().ItemByName(ctx, userID, m.Name); err == nil && it != nil {
+			if doc, err := serial.ParseDoc(it.Content); err == nil && doc.Title != "" {
+				title = doc.Title
+			}
+		}
+		refs = append(refs, noteRef{JopID: m.JopID, Title: title})
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		return strings.ToLower(refs[i].Title) < strings.ToLower(refs[j].Title)
+	})
+	return refs, nil
+}
+
+type notebooksData struct {
+	Tree          []*folderNode
+	SelectedID    string
+	SelectedTitle string
+	Notes         []noteRef
+}
+
+func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	folders, err := h.loadFolders(r.Context(), user.ID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	data := notebooksData{Tree: buildTree(folders)}
+
+	if sel := r.URL.Query().Get("folder"); sel != "" {
+		for _, f := range folders {
+			if f.JopID == sel {
+				data.SelectedID = f.JopID
+				data.SelectedTitle = f.Title
+				break
+			}
+		}
+		if data.SelectedID != "" {
+			notes, err := h.notesInFolder(r.Context(), user.ID, data.SelectedID)
+			if err != nil {
+				h.serverError(w, r, err)
+				return
+			}
+			data.Notes = notes
+		}
+	}
+	h.render(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, data)
+}
+
+type noteViewData struct {
+	JopID     string
+	Title     string
+	FolderID  string
+	Encrypted bool
+	Body      template.HTML
+}
+
+func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if it == nil || it.JopType != model.JopNote {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	data := noteViewData{JopID: jopID, FolderID: it.JopParentID, Encrypted: it.JopEncryptionApplied}
+	if it.JopEncryptionApplied {
+		h.render(w, r, http.StatusOK, "note.html", "Note", user, sess, data)
+		return
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	data.Title = doc.Title
+	data.Body = h.renderMarkdown(doc.Body)
+	h.render(w, r, http.StatusOK, "note.html", data.Title, user, sess, data)
+}
+
+type noteEditData struct {
+	JopID    string
+	Title    string
+	Body     string
+	FolderID string
+}
+
+func (h *Handler) handleNoteEdit(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if it == nil || it.JopType != model.JopNote {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	if it.JopEncryptionApplied {
+		h.forbidden(w, r, "This note is end-to-end encrypted; view or edit it in a Joplin app.")
+		return
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.render(w, r, http.StatusOK, "note_edit.html", "Edit note", user, sess,
+		noteEditData{JopID: jopID, Title: doc.Title, Body: doc.Body, FolderID: it.JopParentID})
+}
+
+func (h *Handler) handleNoteSave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if it == nil || it.JopType != model.JopNote {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	if it.JopEncryptionApplied {
+		h.forbidden(w, r, "This note is end-to-end encrypted; view or edit it in a Joplin app.")
+		return
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	doc.HasTitle = true
+	doc.Title = r.PostFormValue("title")
+	doc.Body = normalizeBody(r.PostFormValue("body"))
+	doc.SetProp("updated_time", serial.FormatTime(h.now()))
+
+	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
+		h.saveError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNoteCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	folderID := r.PostFormValue("folder")
+	folder, err := h.st.Read().ItemByJopID(r.Context(), user.ID, folderID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if folder == nil || folder.JopType != model.JopFolder {
+		h.forbidden(w, r, "Select an existing notebook for the note.")
+		return
+	}
+	id := model.NewID()
+	doc := buildNoteDoc(id, folderID, r.PostFormValue("title"), normalizeBody(r.PostFormValue("body")), h.now())
+	if _, err := h.items.Save(r.Context(), user, id+".md", doc.Bytes(), ""); err != nil {
+		h.saveError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/notes/"+id, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNoteDelete(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	folderID := ""
+	if it != nil {
+		folderID = it.JopParentID
+	}
+	if err := h.items.Delete(r.Context(), user.ID, jopID+".md"); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	dest := "/notebooks"
+	if folderID != "" {
+		dest += "?folder=" + folderID
+	}
+	http.Redirect(w, r, dest, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNotebookCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	title := strings.TrimSpace(r.PostFormValue("title"))
+	if title == "" {
+		h.forbidden(w, r, "Notebook name is required.")
+		return
+	}
+	id := model.NewID()
+	// parent is optional (empty => top-level notebook).
+	parent := r.PostFormValue("parent")
+	doc := buildFolderDoc(id, parent, title, h.now())
+	if _, err := h.items.Save(r.Context(), user, id+".md", doc.Bytes(), ""); err != nil {
+		h.saveError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/notebooks?folder="+id, http.StatusSeeOther)
+}
+
+// normalizeBody strips CRLF that browsers submit so bodies stay LF-only,
+// matching how the serial package round-trips content.
+func normalizeBody(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+// saveError maps a service.Items write failure to a user-facing page.
+func (h *Handler) saveError(w http.ResponseWriter, r *http.Request, err error) {
+	h.log.Error("web: save failed", "path", r.URL.Path, "err", err)
+	h.renderError(w, r, http.StatusBadRequest, "Could not save: "+err.Error())
+}

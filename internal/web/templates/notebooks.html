@@ -1,0 +1,56 @@
+{{define "foldertree"}}
+<ul class="tree">
+  {{range .Nodes}}
+    <li>
+      <a href="/notebooks?folder={{.JopID}}" {{if eq .JopID $.Selected}}class="active"{{end}}>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a>
+      {{if .Children}}{{template "foldertree" (dict "Nodes" .Children "Selected" $.Selected)}}{{end}}
+    </li>
+  {{end}}
+</ul>
+{{end}}
+
+{{define "body"}}
+<div class="split">
+  <aside class="sidebar">
+    <h2>Notebooks</h2>
+    {{if .Data.Tree}}
+      {{template "foldertree" (dict "Nodes" .Data.Tree "Selected" .Data.SelectedID)}}
+    {{else}}
+      <p class="muted">No notebooks yet.</p>
+    {{end}}
+    <form class="stack" method="post" action="/notebooks">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <input type="text" name="title" placeholder="New notebook name" required>
+      <button type="submit">Add notebook</button>
+    </form>
+  </aside>
+
+  <section class="content">
+    {{if .Data.SelectedID}}
+      <h1>{{if .Data.SelectedTitle}}{{.Data.SelectedTitle}}{{else}}(untitled){{end}}</h1>
+      {{if .Data.Notes}}
+        <ul class="notelist">
+          {{range .Data.Notes}}
+            <li><a href="/notes/{{.JopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a></li>
+          {{end}}
+        </ul>
+      {{else}}
+        <p class="muted">No notes in this notebook.</p>
+      {{end}}
+
+      <details class="newnote">
+        <summary>New note</summary>
+        <form class="stack" method="post" action="/notes">
+          <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+          <input type="hidden" name="folder" value="{{.Data.SelectedID}}">
+          <input type="text" name="title" placeholder="Title" required>
+          <textarea name="body" rows="6" placeholder="Write in Markdown…"></textarea>
+          <button type="submit">Create note</button>
+        </form>
+      </details>
+    {{else}}
+      <p class="muted">Select a notebook to see its notes.</p>
+    {{end}}
+  </section>
+</div>
+{{end}}

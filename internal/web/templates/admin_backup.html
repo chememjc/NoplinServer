@@ -1,0 +1,12 @@
+{{define "body"}}
+<h1>Backup</h1>
+<div class="card">
+  <p><strong>Backup directory:</strong> {{.Data.Dir}}</p>
+  <p><strong>Scheduled backups:</strong> {{if .Data.Enabled}}enabled{{else}}disabled{{end}}</p>
+  <p class="muted">Last run status is reported below after you trigger a manual backup.</p>
+  <form class="inline" method="post" action="/admin/backup/run">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <button type="submit">Run backup now</button>
+  </form>
+</div>
+{{end}}

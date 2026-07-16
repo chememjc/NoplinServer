@@ -1,0 +1,18 @@
+{{define "body"}}
+<div class="editwrap">
+  <form class="stack" method="post" action="/notes/{{.Data.JopID}}">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Title
+      <input type="text" name="title" value="{{.Data.Title}}" required>
+    </label>
+    <label>Body
+      <textarea name="body" id="editor" rows="20">{{.Data.Body}}</textarea>
+    </label>
+    <div class="actions">
+      <button type="submit">Save</button>
+      <a class="btn" href="/notes/{{.Data.JopID}}">Cancel</a>
+    </div>
+  </form>
+</div>
+<script src="/static/vendor/easymde/easymde.min.js" defer></script>
+{{end}}

@@ -1,0 +1,41 @@
+{{define "body"}}
+<h1>Users</h1>
+
+<table class="grid">
+  <thead>
+    <tr><th>Email</th><th>Admin</th><th>Enabled</th><th>Created</th><th></th></tr>
+  </thead>
+  <tbody>
+    {{range .Data.Users}}
+      <tr>
+        <td>{{.Email}}{{if eq .ID $.Data.Self}} <span class="muted">(you)</span>{{end}}</td>
+        <td>{{if .IsAdmin}}yes{{else}}no{{end}}</td>
+        <td>{{if .Enabled}}yes{{else}}no{{end}}</td>
+        <td>{{.CreatedTime}}</td>
+        <td class="rowactions">
+          {{if ne .ID $.Data.Self}}
+            <form class="inline" method="post" action="/admin/users/{{.ID}}/toggle">
+              <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+              <button type="submit" class="linkbtn">{{if .Enabled}}Disable{{else}}Enable{{end}}</button>
+            </form>
+          {{end}}
+          <form class="inline" method="post" action="/admin/users/{{.ID}}/password">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="password" name="password" placeholder="new password" required>
+            <button type="submit" class="linkbtn">Reset</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+  </tbody>
+</table>
+
+<h2>Add user</h2>
+<form class="stack narrow" method="post" action="/admin/users">
+  <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+  <label>Email <input type="email" name="email" required></label>
+  <label>Password <input type="password" name="password" required></label>
+  <label class="check"><input type="checkbox" name="admin" value="1"> Administrator</label>
+  <button type="submit">Create user</button>
+</form>
+{{end}}
