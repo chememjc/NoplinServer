@@ -18,6 +18,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/web"
 )
 
 func newLogger(level string) *slog.Logger {
@@ -60,6 +61,9 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// backupNow doubles as the scheduler's job and the web UI's
+	// "backup now" action; nil when backups are disabled.
+	var backupNow func(context.Context) (string, error)
 	if cfg.Backup.Enabled {
 		interval, err := cfg.BackupInterval()
 		if err != nil {
@@ -69,6 +73,12 @@ func cmdServe(args []string) error {
 		runner := backup.NewRunner(func(ctx context.Context) (string, error) {
 			return backup.Run(ctx, d.Writer, opts)
 		})
+		backupNow = func(ctx context.Context) (string, error) {
+			if err := runner.Do(ctx); err != nil {
+				return "", err
+			}
+			return runner.Status().LastPath, nil
+		}
 		go backup.Schedule(ctx, logger, interval, runner.Do)
 		logger.Info("backup schedule enabled", "interval", interval, "dir", cfg.Backup.Dir, "retain", cfg.Backup.Retain)
 	}
@@ -76,9 +86,24 @@ func cmdServe(args []string) error {
 	retention := service.NewRetention(st, cfg.ChangeTTL(), cfg.SessionTTL(), logger)
 	go retention.Schedule(ctx, time.Hour)
 
+	// /api/* is the Joplin sync protocol; everything else is the web UI
+	// (when enabled).
+	root := http.NewServeMux()
+	root.Handle("/api/", api.New(cfg, st, logger, version))
+	if cfg.Web.Enabled {
+		auth := service.NewAuth(st, cfg.SessionTTL())
+		items := service.NewItems(st)
+		root.Handle("/", web.New(cfg, st, auth, items, logger, backupNow))
+		logger.Info("web ui enabled")
+	} else {
+		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           api.New(cfg, st, logger, version),
+		Handler:           root,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 

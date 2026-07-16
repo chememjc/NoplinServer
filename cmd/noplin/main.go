@@ -19,6 +19,10 @@ Usage:
                                             Manage user accounts
   noplin backup  --config <file> [--dir <dir>] [--no-gzip]
                                             Take a snapshot and prune old ones
+  noplin export  --config <file> --email <user> --file <out.jex|->
+                                            Export an account as a JEX archive
+  noplin import  --config <file> --email <user> --file <in.jex|->
+                                            Import a JEX archive into an account
   noplin version                            Print version
 
 Run "noplin <command> -h" for command flags.
@@ -39,6 +43,10 @@ func main() {
 		err = cmdUser(os.Args[2:])
 	case "backup":
 		err = cmdBackup(os.Args[2:])
+	case "export":
+		err = cmdExport(os.Args[2:])
+	case "import":
+		err = cmdImport(os.Args[2:])
 	case "version":
 		fmt.Println("noplin " + version)
 	case "-h", "--help", "help":

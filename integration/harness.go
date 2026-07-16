@@ -130,6 +130,11 @@ base_url = %q
 env = "dev"
 data_dir = %q
 log_level = "debug"
+
+[web]
+enabled = true
+# Tests talk plain HTTP to 127.0.0.1; Secure cookies would never be sent.
+secure_cookies = false
 `, addr, baseURL, dataDir)
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
 		t.Fatalf("write config.toml: %v", err)
