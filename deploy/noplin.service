@@ -1,0 +1,73 @@
+# Noplin Server systemd unit.
+#
+# Install:
+#   sudo cp deploy/noplin.service /etc/systemd/system/noplin.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now noplin
+#
+# Assumes:
+#   - binary at /usr/local/bin/noplin
+#   - config at /etc/noplin/config.toml (with data_dir = "/var/lib/noplin")
+#   - a dedicated system user/group "noplin"
+
+[Unit]
+Description=Noplin Server (Joplin-compatible sync server)
+Documentation=https://github.com/curtisanalytical/noplin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=noplin
+Group=noplin
+ExecStart=/usr/local/bin/noplin serve --config /etc/noplin/config.toml
+Restart=on-failure
+RestartSec=5s
+
+# StateDirectory creates and chowns /var/lib/noplin (mode 0700) to the service
+# user on start. Point data_dir at /var/lib/noplin in config.toml.
+StateDirectory=noplin
+StateDirectoryMode=0700
+
+# --- Sandboxing / hardening ------------------------------------------------
+# Deny gaining new privileges (setuid/setgid/capabilities) via exec.
+NoNewPrivileges=true
+# Mount the whole filesystem read-only; only ReadWritePaths are writable.
+ProtectSystem=strict
+# Make /home, /root and /run/user inaccessible.
+ProtectHome=true
+# Give the service a private /tmp and /var/tmp.
+PrivateTmp=true
+# No access to physical devices (only pseudo-devices like /dev/null, /dev/urandom).
+PrivateDevices=true
+# Block writes to kernel tunables (/proc/sys, /sys, ...).
+ProtectKernelTunables=true
+# Block loading/unloading kernel modules.
+ProtectKernelModules=true
+# Make cgroup hierarchy read-only.
+ProtectControlGroups=true
+# Only allow IPv4, IPv6 and local Unix sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Disallow creating namespaces (defence in depth against sandbox escapes).
+RestrictNamespaces=true
+# Prevent changing the process execution domain (personality()).
+LockPersonality=true
+# Disallow memory that is both writable and executable (W^X).
+MemoryDenyWriteExecute=true
+# Restrict syscalls to the curated "system-service" set for typical daemons.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Drop all Linux capabilities; the server binds a high, unprivileged port.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Restrict realtime scheduling and clock changes.
+RestrictRealtime=true
+ProtectClock=true
+# Newly created files are owner-only.
+UMask=0077
+# The only writable path the service needs (StateDirectory grants this too,
+# listed explicitly for clarity / if data_dir is customised).
+ReadWritePaths=/var/lib/noplin
+
+[Install]
+WantedBy=multi-user.target

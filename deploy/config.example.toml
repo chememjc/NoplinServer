@@ -1,0 +1,107 @@
+# Noplin Server example configuration.
+#
+# Every value shown below is the built-in DEFAULT (see internal/config/config.go).
+# You only need to set the keys you want to change; anything omitted falls back
+# to these defaults. Copy this file to /etc/noplin/config.toml and edit.
+#
+# Environment overrides
+# ---------------------
+# Every option can be overridden by an environment variable, which wins over the
+# TOML file. The naming rule is:
+#
+#     top-level key   ->  NOPLIN_<KEY>
+#     [section] key   ->  NOPLIN_<SECTION>_<KEY>
+#
+# i.e. uppercase, words joined with "_". Examples:
+#     listen           -> NOPLIN_LISTEN
+#     base_url         -> NOPLIN_BASE_URL
+#     [web] enabled    -> NOPLIN_WEB_ENABLED
+#     [backup] dir     -> NOPLIN_BACKUP_DIR
+# Booleans accept 1/0/true/false; integers are plain decimals.
+
+
+# Address the server binds to. Keep this on loopback and terminate TLS in a
+# reverse proxy (see deploy/nginx-noplin.conf). Env: NOPLIN_LISTEN
+listen = "127.0.0.1:22300"
+
+# Public URL clients and the web UI are reached at. This MUST match the address
+# your reverse proxy serves (scheme + host, e.g. "https://notes.example.com").
+# It is used to build absolute links and to enforce same-origin/CSRF checks in
+# the web UI, so a mismatch will break browser logins. Must be an absolute
+# http(s) URL. Env: NOPLIN_BASE_URL
+base_url = "http://127.0.0.1:22300"
+
+# "prod" or "dev". "dev" additionally exposes POST /api/debug (test helper).
+# Leave this at "prod" for any real deployment. Env: NOPLIN_ENV
+env = "prod"
+
+# Directory holding runtime state. The SQLite database lives at
+# <data_dir>/noplin.sqlite and (by default) backups at <data_dir>/backups.
+# Under the provided systemd unit this is /var/lib/noplin. Env: NOPLIN_DATA_DIR
+data_dir = "./data"
+
+# Log verbosity: debug | info | warn | error. Logs are structured text on
+# stderr (captured by journald under systemd). Env: NOPLIN_LOG_LEVEL
+log_level = "info"
+
+# Maximum size in bytes of a single synced item, 0 = unlimited.
+# NOTE: the effective per-item limit is currently taken from each user's own
+# account record (model.User.MaxItemSize), not from this global field, so
+# setting this alone does not yet cap item size. It is kept here for
+# forward-compatibility. Env: NOPLIN_MAX_ITEM_SIZE
+max_item_size = 0
+
+# Maximum size in bytes of a single HTTP request body. Must be positive.
+# Default is 250 MiB (262144000). Raise this if you sync very large resources,
+# and keep nginx's client_max_body_size at or above it. Env: NOPLIN_MAX_REQUEST_SIZE
+max_request_size = 262144000
+
+# Login session lifetime in hours (applies to both API sync sessions and web UI
+# sessions). Must be positive. Env: NOPLIN_SESSION_TTL_HOURS
+session_ttl_hours = 12
+
+# Sync-lock time-to-live in seconds. Advisory locks older than this are treated
+# as expired and reclaimed. Must be positive. Env: NOPLIN_LOCK_TTL_SECONDS
+lock_ttl_seconds = 180
+
+# Maximum number of changes returned in one delta (sync) page. Must be positive.
+# Env: NOPLIN_DELTA_LIMIT
+delta_limit = 200
+
+# How long change-log rows are retained, in days. Older rows are pruned by a
+# background sweep (runs hourly). Clients that have been offline longer than
+# this must do a full re-sync. Must be positive. Env: NOPLIN_CHANGE_TTL_DAYS
+change_ttl_days = 180
+
+
+[web]
+# Enable the built-in web UI. When false, only the /api sync endpoints are
+# served and any non-/api request returns 404. Env: NOPLIN_WEB_ENABLED
+enabled = true
+
+# Set the Secure flag on web session/flash cookies. Keep true in production
+# (behind TLS). Set false only for plain-HTTP local testing, otherwise the
+# browser will never send the cookie back and login will appear to fail.
+# Env: NOPLIN_WEB_SECURE_COOKIES
+secure_cookies = true
+
+
+[backup]
+# Enable the built-in periodic database backup scheduler. Env: NOPLIN_BACKUP_ENABLED
+enabled = true
+
+# Interval between automatic snapshots, as a Go duration string
+# (e.g. "6h", "24h", "168h"). Must parse to a positive duration.
+# Env: NOPLIN_BACKUP_INTERVAL
+interval = "24h"
+
+# Directory snapshots are written to. Empty means <data_dir>/backups. Created
+# with 0700 if missing. Env: NOPLIN_BACKUP_DIR
+dir = ""
+
+# Number of most-recent snapshots to keep; older ones are pruned after each
+# run. Must be positive. Env: NOPLIN_BACKUP_RETAIN
+retain = 14
+
+# Gzip-compress each snapshot (noplin-<timestamp>.sqlite.gz). Env: NOPLIN_BACKUP_GZIP
+gzip = true
