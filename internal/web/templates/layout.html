@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{if .Title}}{{.Title}} · {{end}}Noplin</title>
+  <link rel="stylesheet" href="/static/vendor/easymde/easymde.min.css">
+  <link rel="stylesheet" href="/static/site.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/notebooks">Noplin</a>
+    <nav>
+      {{if .User}}
+        <a href="/notebooks">Notebooks</a>
+        {{if .User.IsAdmin}}<a href="/admin/users">Users</a>{{if .Backup}}<a href="/admin/backup">Backup</a>{{end}}{{end}}
+        <span class="who">{{.User.Email}}</span>
+        <form class="inline" method="post" action="/logout">
+          <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+          <button type="submit" class="linkbtn">Log out</button>
+        </form>
+      {{end}}
+    </nav>
+  </header>
+
+  {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
+
+  <main>
+    {{template "body" .}}
+  </main>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

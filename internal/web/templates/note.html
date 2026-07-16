@@ -1,0 +1,21 @@
+{{define "body"}}
+<article class="note">
+  <div class="notehead">
+    <h1>{{if .Data.Title}}{{.Data.Title}}{{else}}(untitled){{end}}</h1>
+    <div class="actions">
+      {{if not .Data.Encrypted}}<a class="btn" href="/notes/{{.Data.JopID}}/edit">Edit</a>{{end}}
+      <a class="btn" href="/notebooks{{if .Data.FolderID}}?folder={{.Data.FolderID}}{{end}}">Back</a>
+      <form class="inline" method="post" action="/notes/{{.Data.JopID}}/delete" data-confirm="Delete this note?">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <button type="submit" class="btn danger">Delete</button>
+      </form>
+    </div>
+  </div>
+
+  {{if .Data.Encrypted}}
+    <p class="notice">This note is end-to-end encrypted; view or edit it in a Joplin app.</p>
+  {{else}}
+    <div class="rendered">{{.Data.Body}}</div>
+  {{end}}
+</article>
+{{end}}
