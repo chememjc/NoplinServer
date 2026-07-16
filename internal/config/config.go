@@ -125,6 +125,7 @@ func (c Config) BackupInterval() (time.Duration, error) {
 
 func (c Config) SessionTTL() time.Duration { return time.Duration(c.SessionTTLHours) * time.Hour }
 func (c Config) LockTTL() time.Duration    { return time.Duration(c.LockTTLSeconds) * time.Second }
+func (c Config) ChangeTTL() time.Duration  { return time.Duration(c.ChangeTTLDays) * 24 * time.Hour }
 
 // DBPath is the SQLite database file location.
 func (c Config) DBPath() string { return c.DataDir + "/noplin.sqlite" }
