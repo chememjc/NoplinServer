@@ -17,6 +17,17 @@ type Auth struct {
 	now func() int64
 }
 
+// timingDummyHash is a real bcrypt hash (of an unguessable random value)
+// compared against when the account doesn't exist, so unknown-email and
+// wrong-password failures take the same time.
+var timingDummyHash = func() []byte {
+	h, err := bcrypt.GenerateFromPassword([]byte(model.NewID()), 12)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}()
+
 func NewAuth(st store.Store, ttl time.Duration) *Auth {
 	return &Auth{st: st, ttl: ttl, now: func() int64 { return time.Now().UnixMilli() }}
 }
@@ -30,8 +41,7 @@ func (a *Auth) Login(ctx context.Context, email, password string, kind model.Ses
 	}
 	if user == nil || !user.Enabled {
 		// Burn comparable time so account probing can't use timing.
-		bcrypt.CompareHashAndPassword(
-			[]byte("$2a$12$????????????????????????????????????????????????????"), []byte(password))
+		bcrypt.CompareHashAndPassword(timingDummyHash, []byte(password))
 		return nil, nil, ErrBadCredentials
 	}
 	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {

@@ -40,7 +40,7 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, version string) ht
 		items:   service.NewItems(st, cfg.MaxItemSize),
 		delta:   service.NewDelta(st, cfg.DeltaLimit),
 		locks:   service.NewLocks(st, cfg.LockTTL()),
-		limiter: newLoginLimiter(10, cfg.SessionTTL()),
+		limiter: newLoginLimiter(10),
 	}
 	s.routes()
 	return s.withMiddleware(s.mux)

@@ -16,7 +16,7 @@ type loginLimiter struct {
 	attempts map[string][]time.Time
 }
 
-func newLoginLimiter(max int, _ time.Duration) *loginLimiter {
+func newLoginLimiter(max int) *loginLimiter {
 	return &loginLimiter{max: max, window: 15 * time.Minute, attempts: map[string][]time.Time{}}
 }
 

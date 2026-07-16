@@ -46,7 +46,7 @@ func cmdBackup(args []string) error {
 		opts.Gzip = false
 	}
 
-	path, err := backup.Run(context.Background(), d.Writer, opts)
+	path, err := backup.Run(context.Background(), d.Reader, opts)
 	if err != nil {
 		return err
 	}

@@ -527,11 +527,9 @@ recover a lost cursor by resyncing.
 - **`auth.go`** — `Login` (bcrypt verify → create session; web sessions also
   get a CSRF token), `SessionUser` (resolve id → enabled user, checking kind
   and `created_time + TTL`), `Logout`. Unknown email and disabled account fail
-  identically to a wrong password. **Gotcha:** the anti-timing branch runs
-  `bcrypt.CompareHashAndPassword` against a placeholder string to equalize
-  timing — but the placeholder isn't a valid bcrypt hash, so it errors out
-  *before* doing the expensive hash, meaning the timing-equalization is largely
-  ineffective (see §7).
+  identically to a wrong password: the miss branch compares against
+  `timingDummyHash`, a real bcrypt hash precomputed at startup, so both paths
+  pay the same hashing cost and account existence can't be probed via timing.
 - **`retention.go`** — `RunOnce` (prune superseded changes + expired sessions
   in one tx, then log counts) and `Schedule` (ticker loop, default 1h, errors
   logged not fatal).
@@ -651,9 +649,9 @@ record change rows and sync to Joplin apps like any other client.
   `.sqlite` and `.sqlite.gz` so a fast schedule reusing a timestamp can't
   collide. Snapshot names sort chronologically by the fixed-width
   `noplin-YYYYMMDD-HHMMSS` layout, which is what makes `Prune`'s lexical sort
-  correct. **Operational note:** `serve.go` runs the snapshot on the *writer*
-  pool (`d.Writer`), which is single-connection, so a snapshot occupies the one
-  writer connection for its duration.
+  correct. **Operational note:** `serve.go` and `cmdBackup` run the snapshot
+  on the *reader* pool (`d.Reader`) — safe under WAL — so the single writer
+  connection is never blocked while a snapshot is taken.
 - **`scheduler.go`** — `Runner` (mutex-guarded last-run `Status` for the web
   UI) and `Schedule` (ticker; **first run after one full interval**, not at
   boot, so startup pays no snapshot cost; errors logged, loop continues).
@@ -800,36 +798,27 @@ advertise the capability, at the cost of larger delta pages. The comment in
 
 ## 7. Notes and inconsistencies observed
 
-These are observations from reading the code, recorded for future attention
-(not defects addressed here):
+Observations from a full read of the code. Items 1, 4 and 6 from the original
+review have since been fixed (login timing now compares against a real
+precomputed bcrypt hash; the limiter's dead parameter was removed; backups run
+on the reader pool so the single writer connection is never blocked). The
+rest are recorded for future attention:
 
-1. **Login timing mitigation is largely ineffective.** `service/auth.go`
-   compares against a placeholder `"$2a$12$????…"` to equalize timing on
-   unknown/disabled accounts, but that string isn't a valid bcrypt hash, so
-   `bcrypt.CompareHashAndPassword` errors out before doing the expensive hash —
-   the intended constant-time behavior isn't achieved.
-2. **Two serial parsers with divergent leniency.** `serial.ParseProps`
+1. **Two serial parsers with divergent leniency.** `serial.ParseProps`
    (upload path) rejects keys containing whitespace and splits strictly on the
    last `\n\n`; `serial.ParseDoc` (web/JEX path) trims keys and treats any
    whitespace-only line as the boundary. The same content could parse
    differently through the two paths at the margins.
-3. **`mergeChangeType` delete→create branch is effectively unreachable for
+2. **`mergeChangeType` delete→create branch is effectively unreachable for
    real data.** `service/items.go` gives a re-created item a *new* `item_id`
    (the old item was deleted, so `existing == nil`), and compression keys on
    `item_id`, so a `delete` then `create` for the same `item_id` doesn't arise
    from the normal write path; the branch is defensive only.
-4. **Dead limiter parameter.** `api.newLoginLimiter(max, _ time.Duration)`
-   ignores its duration argument (hardcodes 15 min); `api.New` passes
-   `SessionTTL()` which is silently discarded.
-5. **Session `updated_time` is never updated.** Expiry is fixed from
-   `created_time`; there is no `UpdateSession`, so the `updated_time` column is
-   effectively write-once and sessions don't slide.
-6. **Backups occupy the single writer connection.** `serve.go` runs
-   `VACUUM INTO` on `d.Writer` (max 1 conn); for the snapshot's duration no
-   other write transaction can proceed. Running it on the reader pool would
-   avoid blocking writers, at the cost of the current single-writer simplicity.
-7. **Folder cycles are dropped from the tree.** `web.buildTree` attaches each
+3. **Session `updated_time` is never updated.** Expiry is fixed from
+   `created_time` (matching the official server's non-sliding 12h sessions);
+   there is no `UpdateSession`, so the `updated_time` column is effectively
+   write-once.
+4. **Folder cycles are dropped from the tree.** `web.buildTree` attaches each
    node to its parent if present; a parent/child cycle would leave both nodes
    off the root list and thus invisible in the sidebar (a corrupt-data edge
    case, not reachable via normal use).
-```

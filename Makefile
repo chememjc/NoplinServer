@@ -1,7 +1,7 @@
 # Noplin Server build targets.
 #
 # A local Go toolchain lives in .toolchain/go (see README). If it exists it is
-# used; otherwise the system `go` must be >= 1.24.
+# used; otherwise the system `go` must satisfy go.mod (>= 1.26).
 
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)

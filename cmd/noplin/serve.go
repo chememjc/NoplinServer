@@ -71,7 +71,7 @@ func cmdServe(args []string) error {
 		}
 		opts := backup.Options{Dir: cfg.Backup.Dir, Retain: cfg.Backup.Retain, Gzip: cfg.Backup.Gzip}
 		runner := backup.NewRunner(func(ctx context.Context) (string, error) {
-			return backup.Run(ctx, d.Writer, opts)
+			return backup.Run(ctx, d.Reader, opts)
 		})
 		backupNow = func(ctx context.Context) (string, error) {
 			if err := runner.Do(ctx); err != nil {
