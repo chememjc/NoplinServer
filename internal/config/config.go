@@ -31,8 +31,8 @@ type Config struct {
 	Env             string `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
 	DataDir         string `toml:"data_dir"`
 	LogLevel        string `toml:"log_level"`
-	MaxItemSize     int64  `toml:"max_item_size"`     // bytes, 0 = unlimited
-	MaxRequestSize  int64  `toml:"max_request_size"`  // bytes
+	MaxItemSize     int64  `toml:"max_item_size"`    // bytes, 0 = unlimited
+	MaxRequestSize  int64  `toml:"max_request_size"` // bytes
 	SessionTTLHours int    `toml:"session_ttl_hours"`
 	LockTTLSeconds  int    `toml:"lock_ttl_seconds"`
 	DeltaLimit      int    `toml:"delta_limit"`

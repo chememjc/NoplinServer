@@ -10,14 +10,14 @@ import (
 // fixtureExpectation mirrors testdata/serialized/EXPECTED.json, generated
 // from the format spec in testdata/FORMAT.md.
 type fixtureExpectation struct {
-	File                  string            `json:"file"`
-	ByteLength            int               `json:"byte_length"`
-	EndsWithTrailingNL    bool              `json:"ends_with_trailing_newline"`
-	Type                  int               `json:"type_"`
-	Title                 string            `json:"title"`
-	Body                  string            `json:"body"`
-	UpdatedTimeMS         int64             `json:"updated_time_ms"`
-	PropsRaw              map[string]string `json:"props_raw"`
+	File               string            `json:"file"`
+	ByteLength         int               `json:"byte_length"`
+	EndsWithTrailingNL bool              `json:"ends_with_trailing_newline"`
+	Type               int               `json:"type_"`
+	Title              string            `json:"title"`
+	Body               string            `json:"body"`
+	UpdatedTimeMS      int64             `json:"updated_time_ms"`
+	PropsRaw           map[string]string `json:"props_raw"`
 }
 
 func loadFixtures(t *testing.T) map[string]fixtureExpectation {

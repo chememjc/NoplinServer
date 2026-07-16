@@ -23,10 +23,12 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-func errBadRequest(msg string) *Error   { return &Error{HTTPCode: http.StatusBadRequest, Message: msg} }
-func errForbidden(msg string) *Error    { return &Error{HTTPCode: http.StatusForbidden, Message: msg} }
-func errNotFound(msg string) *Error     { return &Error{HTTPCode: http.StatusNotFound, Message: msg} }
-func errTooLarge(msg string) *Error     { return &Error{HTTPCode: http.StatusRequestEntityTooLarge, Message: msg} }
+func errBadRequest(msg string) *Error { return &Error{HTTPCode: http.StatusBadRequest, Message: msg} }
+func errForbidden(msg string) *Error  { return &Error{HTTPCode: http.StatusForbidden, Message: msg} }
+func errNotFound(msg string) *Error   { return &Error{HTTPCode: http.StatusNotFound, Message: msg} }
+func errTooLarge(msg string) *Error {
+	return &Error{HTTPCode: http.StatusRequestEntityTooLarge, Message: msg}
+}
 func errUnprocessable(msg string) *Error {
 	return &Error{HTTPCode: http.StatusUnprocessableEntity, Message: msg}
 }
