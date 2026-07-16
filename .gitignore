@@ -19,3 +19,6 @@
 # Editor/OS noise
 *.swp
 .DS_Store
+
+# Claude agent worktrees
+/.claude/worktrees/
