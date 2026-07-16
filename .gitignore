@@ -1,0 +1,21 @@
+# Local Go toolchain (installed by Makefile/docs, not part of the source tree)
+/.toolchain/
+
+# Build artifacts
+/noplin
+/dist/
+
+# Local runtime data used during development
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.gz
+
+# Integration test dependencies (joplin CLI installed via npm)
+/integration/node_modules/
+/integration/package-lock.json
+
+# Editor/OS noise
+*.swp
+.DS_Store

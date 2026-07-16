@@ -1,0 +1,179 @@
+// Package config loads Noplin Server configuration from a TOML file with
+// NOPLIN_* environment-variable overrides.
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Web struct {
+	Enabled       bool `toml:"enabled"`
+	SecureCookies bool `toml:"secure_cookies"`
+}
+
+type Backup struct {
+	Enabled  bool   `toml:"enabled"`
+	Interval string `toml:"interval"` // Go duration string, e.g. "24h"
+	Dir      string `toml:"dir"`      // default <data_dir>/backups
+	Retain   int    `toml:"retain"`   // snapshots to keep
+	Gzip     bool   `toml:"gzip"`
+}
+
+type Config struct {
+	Listen          string `toml:"listen"`
+	BaseURL         string `toml:"base_url"` // public URL behind the reverse proxy
+	Env             string `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
+	DataDir         string `toml:"data_dir"`
+	LogLevel        string `toml:"log_level"`
+	MaxItemSize     int64  `toml:"max_item_size"`     // bytes, 0 = unlimited
+	MaxRequestSize  int64  `toml:"max_request_size"`  // bytes
+	SessionTTLHours int    `toml:"session_ttl_hours"`
+	LockTTLSeconds  int    `toml:"lock_ttl_seconds"`
+	DeltaLimit      int    `toml:"delta_limit"`
+	ChangeTTLDays   int    `toml:"change_ttl_days"`
+	Web             Web    `toml:"web"`
+	Backup          Backup `toml:"backup"`
+}
+
+// Default returns the built-in defaults, suitable for development.
+func Default() Config {
+	return Config{
+		Listen:          "127.0.0.1:22300",
+		BaseURL:         "http://127.0.0.1:22300",
+		Env:             "prod",
+		DataDir:         "./data",
+		LogLevel:        "info",
+		MaxItemSize:     0,
+		MaxRequestSize:  250 << 20,
+		SessionTTLHours: 12,
+		LockTTLSeconds:  180,
+		DeltaLimit:      200,
+		ChangeTTLDays:   180,
+		Web:             Web{Enabled: true, SecureCookies: true},
+		Backup: Backup{
+			Enabled:  true,
+			Interval: "24h",
+			Retain:   14,
+			Gzip:     true,
+		},
+	}
+}
+
+// Load reads path (optional; empty means defaults only), applies NOPLIN_*
+// environment overrides, validates and returns the config.
+func Load(path string) (Config, error) {
+	cfg := Default()
+	if path != "" {
+		if _, err := toml.DecodeFile(path, &cfg); err != nil {
+			return cfg, fmt.Errorf("config %s: %w", path, err)
+		}
+	}
+	applyEnv(&cfg)
+	if cfg.Backup.Dir == "" {
+		cfg.Backup.Dir = cfg.DataDir + "/backups"
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func (c Config) Validate() error {
+	if c.Listen == "" {
+		return fmt.Errorf("listen must not be empty")
+	}
+	if u, err := url.Parse(c.BaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("base_url %q must be an absolute http(s) URL", c.BaseURL)
+	}
+	if c.Env != "prod" && c.Env != "dev" {
+		return fmt.Errorf("env must be \"prod\" or \"dev\", got %q", c.Env)
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log_level must be debug|info|warn|error, got %q", c.LogLevel)
+	}
+	if c.SessionTTLHours <= 0 || c.LockTTLSeconds <= 0 || c.DeltaLimit <= 0 || c.ChangeTTLDays <= 0 {
+		return fmt.Errorf("session_ttl_hours, lock_ttl_seconds, delta_limit and change_ttl_days must be positive")
+	}
+	if c.MaxRequestSize <= 0 {
+		return fmt.Errorf("max_request_size must be positive")
+	}
+	if _, err := c.BackupInterval(); err != nil {
+		return err
+	}
+	if c.Backup.Retain <= 0 {
+		return fmt.Errorf("backup.retain must be positive")
+	}
+	return nil
+}
+
+// BackupInterval parses the backup interval duration.
+func (c Config) BackupInterval() (time.Duration, error) {
+	d, err := time.ParseDuration(c.Backup.Interval)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("backup.interval %q must be a positive duration (e.g. \"6h\")", c.Backup.Interval)
+	}
+	return d, nil
+}
+
+func (c Config) SessionTTL() time.Duration { return time.Duration(c.SessionTTLHours) * time.Hour }
+func (c Config) LockTTL() time.Duration    { return time.Duration(c.LockTTLSeconds) * time.Second }
+
+// DBPath is the SQLite database file location.
+func (c Config) DBPath() string { return c.DataDir + "/noplin.sqlite" }
+
+// applyEnv overrides config fields from NOPLIN_* environment variables.
+// Nested sections use NOPLIN_<SECTION>_<KEY>, e.g. NOPLIN_BACKUP_DIR.
+func applyEnv(c *Config) {
+	str := func(key string, dst *string) {
+		if v, ok := os.LookupEnv(key); ok {
+			*dst = v
+		}
+	}
+	i64 := func(key string, dst *int64) {
+		if v, ok := os.LookupEnv(key); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				*dst = n
+			}
+		}
+	}
+	num := func(key string, dst *int) {
+		if v, ok := os.LookupEnv(key); ok {
+			if n, err := strconv.Atoi(v); err == nil {
+				*dst = n
+			}
+		}
+	}
+	boolean := func(key string, dst *bool) {
+		if v, ok := os.LookupEnv(key); ok {
+			if b, err := strconv.ParseBool(v); err == nil {
+				*dst = b
+			}
+		}
+	}
+	str("NOPLIN_LISTEN", &c.Listen)
+	str("NOPLIN_BASE_URL", &c.BaseURL)
+	str("NOPLIN_ENV", &c.Env)
+	str("NOPLIN_DATA_DIR", &c.DataDir)
+	str("NOPLIN_LOG_LEVEL", &c.LogLevel)
+	i64("NOPLIN_MAX_ITEM_SIZE", &c.MaxItemSize)
+	i64("NOPLIN_MAX_REQUEST_SIZE", &c.MaxRequestSize)
+	num("NOPLIN_SESSION_TTL_HOURS", &c.SessionTTLHours)
+	num("NOPLIN_LOCK_TTL_SECONDS", &c.LockTTLSeconds)
+	num("NOPLIN_DELTA_LIMIT", &c.DeltaLimit)
+	num("NOPLIN_CHANGE_TTL_DAYS", &c.ChangeTTLDays)
+	boolean("NOPLIN_WEB_ENABLED", &c.Web.Enabled)
+	boolean("NOPLIN_WEB_SECURE_COOKIES", &c.Web.SecureCookies)
+	boolean("NOPLIN_BACKUP_ENABLED", &c.Backup.Enabled)
+	str("NOPLIN_BACKUP_INTERVAL", &c.Backup.Interval)
+	str("NOPLIN_BACKUP_DIR", &c.Backup.Dir)
+	num("NOPLIN_BACKUP_RETAIN", &c.Backup.Retain)
+	boolean("NOPLIN_BACKUP_GZIP", &c.Backup.Gzip)
+}
