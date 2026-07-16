@@ -1,0 +1,7 @@
+# Built noplin binary cache used by the harness (see harness.go StartServer)
+/.bin/
+
+# npm install output (redundant with the repo-root .gitignore, kept here so
+# this directory is self-contained)
+/node_modules/
+/package-lock.json

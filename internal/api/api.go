@@ -61,6 +61,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/locks", s.authed(s.handleLockList))
 	s.mux.HandleFunc("DELETE /api/locks/{name}", s.authed(s.handleLockRelease))
 
+	s.mux.HandleFunc("GET /api/shares", s.authed(s.handleSharesList))
+	s.mux.HandleFunc("GET /api/share_users", s.authed(s.handleShareUsersList))
+
 	s.mux.HandleFunc("POST /api/events", s.authed(s.handleEvents))
 	if s.cfg.Env == "dev" {
 		s.mux.HandleFunc("POST /api/debug", s.authed(s.handleDebug))
