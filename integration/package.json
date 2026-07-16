@@ -1,0 +1,9 @@
+{
+  "name": "noplin-integration",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Integration test harness dependencies for Noplin Server (uses the official joplin npm CLI as a sync client).",
+  "dependencies": {
+    "joplin": "3.6.2"
+  }
+}
