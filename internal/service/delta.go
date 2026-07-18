@@ -102,17 +102,21 @@ func (d *Delta) Changes(ctx context.Context, userID, cursor string, limit int) (
 // create+update=create, create+delete=delete, update+update=update,
 // update+delete=delete, delete+create=create. The surviving entry keeps the
 // most recent row's identity with the merged type, in that row's position.
+//
+// A share-id transition is a fence: if a change carries a different
+// previous_share_id than the item's open slot, the slot is closed and a new
+// one opened, so the client observes the item moving between share contexts
+// rather than having those events collapsed away.
 func compressChanges(raw []model.Change) []model.Change {
 	type slot struct {
-		idx int
-		ch  model.Change
+		ch model.Change
 	}
 	byItem := map[string]*slot{}
 	order := []*slot{}
 	for _, ch := range raw {
 		prev, seen := byItem[ch.ItemID]
-		if !seen {
-			s := &slot{idx: len(order), ch: ch}
+		if !seen || ch.PreviousShareID != prev.ch.PreviousShareID {
+			s := &slot{ch: ch}
 			byItem[ch.ItemID] = s
 			order = append(order, s)
 			continue

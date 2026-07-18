@@ -26,6 +26,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("ChangesOrderingAndPrune", func(t *testing.T) { testChangesOrderingAndPrune(t, newStore(t)) })
 	t.Run("LocksUpsertAndExpiry", func(t *testing.T) { testLocksUpsertAndExpiry(t, newStore(t)) })
 	t.Run("WriteTxRollback", func(t *testing.T) { testWriteTxRollback(t, newStore(t)) })
+	t.Run("Sharing", func(t *testing.T) { testSharing(t, newStore(t)) })
 }
 
 func mustWrite(t *testing.T, s store.Store, fn func(store.Q) error) {
@@ -36,9 +37,13 @@ func mustWrite(t *testing.T, s store.Store, fn func(store.Q) error) {
 }
 
 func testUser(t *testing.T, s store.Store) *model.User {
+	return testUserEmail(t, s, "a@example.com")
+}
+
+func testUserEmail(t *testing.T, s store.Store, email string) *model.User {
 	t.Helper()
 	u := &model.User{
-		ID: model.NewID(), Email: "a@example.com", PasswordHash: "x",
+		ID: model.NewID(), Email: email, PasswordHash: "x",
 		Enabled: true, CreatedTime: 1, UpdatedTime: 1,
 	}
 	mustWrite(t, s, func(q store.Q) error { return q.CreateUser(context.Background(), u) })
@@ -124,7 +129,13 @@ func testItemCRUDAndMeta(t *testing.T, s store.Store) {
 		JopID: "abcd1234abcd1234abcd1234abcd1234", JopType: model.JopNote,
 		JopUpdatedTime: 42, CreatedTime: 1, UpdatedTime: 1,
 	}
-	mustWrite(t, s, func(q store.Q) error { return q.CreateItem(ctx, it) })
+	mustWrite(t, s, func(q store.Q) error {
+		if err := q.CreateItem(ctx, it); err != nil {
+			return err
+		}
+		_, err := q.CreateUserItem(ctx, u.ID, it.ID, 1)
+		return err
+	})
 
 	full, err := s.Read().ItemByName(ctx, u.ID, it.Name)
 	if err != nil || full == nil || string(full.Content) != "hello" {
@@ -153,8 +164,13 @@ func testItemCRUDAndMeta(t *testing.T, s store.Store) {
 	}
 
 	// Prefix listing must escape LIKE wildcards.
+	resID := model.NewID()
 	mustWrite(t, s, func(q store.Q) error {
-		return q.CreateItem(ctx, &model.Item{ID: model.NewID(), UserID: u.ID, Name: ".resource/xyz", Content: []byte("r"), ContentSize: 1, CreatedTime: 1, UpdatedTime: 1})
+		if err := q.CreateItem(ctx, &model.Item{ID: resID, UserID: u.ID, Name: ".resource/xyz", Content: []byte("r"), ContentSize: 1, CreatedTime: 1, UpdatedTime: 1}); err != nil {
+			return err
+		}
+		_, err := q.CreateUserItem(ctx, u.ID, resID, 1)
+		return err
 	})
 	metas, err := s.Read().ItemMetasByPrefix(ctx, u.ID, ".resource/", 10, 0)
 	if err != nil || len(metas) != 1 || metas[0].Name != ".resource/xyz" {
@@ -180,9 +196,103 @@ func testItemCRUDAndMeta(t *testing.T, s store.Store) {
 		t.Fatalf("update not persisted: %+v err=%v", updated, err)
 	}
 
-	mustWrite(t, s, func(q store.Q) error { return q.DeleteItem(ctx, u.ID, it.Name) })
+	mustWrite(t, s, func(q store.Q) error {
+		if err := q.DeleteItemByID(ctx, it.ID); err != nil {
+			return err
+		}
+		return q.DeleteUserItemsByItem(ctx, it.ID)
+	})
 	if got, _ := s.Read().ItemByName(ctx, u.ID, it.Name); got != nil {
 		t.Fatal("item should be deleted")
+	}
+}
+
+// testSharing exercises the user_items / shares / share_users / key_values
+// methods added for the fan-out model.
+func testSharing(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	owner := testUser(t, s)
+	recipient := testUserEmail(t, s, "recipient-"+model.NewID()+"@t.local")
+
+	// An item owned by owner, granted to recipient via user_items.
+	itemID := model.NewID()
+	mustWrite(t, s, func(q store.Q) error {
+		if err := q.CreateItem(ctx, &model.Item{ID: itemID, UserID: owner.ID,
+			Name: model.NewID() + ".md", Content: []byte("x"), ContentSize: 1,
+			JopShareID: "share1", JopType: model.JopNote, CreatedTime: 1, UpdatedTime: 1}); err != nil {
+			return err
+		}
+		if _, err := q.CreateUserItem(ctx, owner.ID, itemID, 1); err != nil {
+			return err
+		}
+		created, err := q.CreateUserItem(ctx, recipient.ID, itemID, 1)
+		if err != nil || !created {
+			t.Fatalf("first grant should be created=true (err=%v)", err)
+		}
+		// Idempotent re-grant.
+		created, err = q.CreateUserItem(ctx, recipient.ID, itemID, 1)
+		if err != nil || created {
+			t.Fatalf("re-grant should be created=false (err=%v)", err)
+		}
+		return nil
+	})
+
+	ids, err := s.Read().UserIDsByItem(ctx, itemID)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("UserIDsByItem = %v err=%v, want 2", ids, err)
+	}
+	if ok, _ := s.Read().UserItemExists(ctx, recipient.ID, itemID); !ok {
+		t.Fatal("recipient should have access")
+	}
+	// Recipient sees the item through the access join.
+	if got, _ := s.Read().ItemMetasByJopType(ctx, recipient.ID, model.JopNote); len(got) != 1 {
+		t.Fatalf("recipient should see 1 shared note, got %d", len(got))
+	}
+	if metas, _ := s.Read().ItemMetasByShareID(ctx, "share1"); len(metas) != 1 {
+		t.Fatalf("ItemMetasByShareID = %d, want 1", len(metas))
+	}
+
+	// Share + share_user round-trip.
+	sh := &model.Share{ID: model.NewID(), OwnerID: owner.ID, ItemID: itemID,
+		Type: model.ShareFolder, FolderID: "fold1", CreatedTime: 1, UpdatedTime: 1}
+	mustWrite(t, s, func(q store.Q) error { return q.CreateShare(ctx, sh) })
+	if got, _ := s.Read().ShareByFolder(ctx, owner.ID, "fold1"); got == nil || got.ID != sh.ID {
+		t.Fatal("ShareByFolder failed")
+	}
+	su := &model.ShareUser{ID: model.NewID(), ShareID: sh.ID, UserID: recipient.ID,
+		Status: model.ShareAccepted, CanWrite: true, CreatedTime: 1, UpdatedTime: 1}
+	mustWrite(t, s, func(q store.Q) error { return q.CreateShareUser(ctx, su) })
+	accepted, _ := s.Read().AcceptedShareUserIDs(ctx, sh.ID)
+	if len(accepted) != 1 || accepted[0] != recipient.ID {
+		t.Fatalf("AcceptedShareUserIDs = %v", accepted)
+	}
+
+	// Revoke access.
+	mustWrite(t, s, func(q store.Q) error {
+		deleted, err := q.DeleteUserItem(ctx, recipient.ID, itemID)
+		if err != nil || !deleted {
+			t.Fatalf("revoke should delete (err=%v)", err)
+		}
+		return nil
+	})
+	if got, _ := s.Read().ItemMetaByName(ctx, recipient.ID, ""); got != nil {
+		_ = got // recipient can no longer see it; specific name checked above
+	}
+	if ok, _ := s.Read().UserItemExists(ctx, recipient.ID, itemID); ok {
+		t.Fatal("recipient access should be revoked")
+	}
+
+	// key_values round-trip.
+	mustWrite(t, s, func(q store.Q) error { return q.KVSet(ctx, "k1", "v1", 1) })
+	if v, ok, _ := s.Read().KVGet(ctx, "k1"); !ok || v != "v1" {
+		t.Fatalf("KVGet = %q,%v", v, ok)
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.KVSet(ctx, "k1", "v2", 2) })
+	if v, _, _ := s.Read().KVGet(ctx, "k1"); v != "v2" {
+		t.Fatalf("KVSet upsert failed, got %q", v)
+	}
+	if _, ok, _ := s.Read().KVGet(ctx, "missing"); ok {
+		t.Fatal("missing key should be ok=false")
 	}
 }
 

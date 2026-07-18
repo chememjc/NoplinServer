@@ -36,6 +36,13 @@ func (q *queries) DeleteSession(ctx context.Context, id string) error {
 	return err
 }
 
+// DeleteSessionsByUser revokes every session for a user (on password change /
+// admin reset), so a rotated credential actually evicts existing sessions.
+func (q *queries) DeleteSessionsByUser(ctx context.Context, userID string) error {
+	_, err := q.exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+	return err
+}
+
 func (q *queries) DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error) {
 	res, err := q.exec(ctx, `DELETE FROM sessions WHERE created_time < ?`, cutoff)
 	if err != nil {

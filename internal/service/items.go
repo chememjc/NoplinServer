@@ -20,10 +20,24 @@ type Items struct {
 	// A user's own MaxItemSize, when set, overrides it.
 	maxItemSize int64
 	now         func() int64
+	// nudge, when set, is pinged after a mutation touching a shared item so
+	// the reconciler runs promptly instead of waiting for its next tick.
+	nudge chan<- struct{}
 }
 
 func NewItems(st store.Store, maxItemSize int64) *Items {
 	return &Items{st: st, maxItemSize: maxItemSize, now: func() int64 { return time.Now().UnixMilli() }}
+}
+
+// SetShareSyncNudge wires a non-blocking channel the reconciler drains; Save
+// and Delete ping it after touching a shared item.
+func (s *Items) SetShareSyncNudge(ch chan<- struct{}) { s.nudge = ch }
+
+func (s *Items) notifyShareSync() {
+	select {
+	case s.nudge <- struct{}{}:
+	default:
+	}
 }
 
 func validateName(name string) error {
@@ -77,64 +91,142 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 
 	now := s.now()
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
-		existing, err := q.ItemMetaByName(ctx, user.ID, name)
+		existing, err := q.ItemMetaByNameLocked(ctx, user.ID, name)
 		if err != nil {
 			return err
 		}
-		changeType := model.ChangeUpdate
 		if existing == nil {
-			changeType = model.ChangeCreate
+			// Create. The uploader owns the new item and gets an access row.
+			// Uploading a shared item (share_id set) requires write permission
+			// on that share.
+			if it.JopShareID != "" {
+				ok, err := s.canCreateInShare(ctx, q, user.ID, it.JopShareID)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return ErrReadOnlyItem
+				}
+			}
 			it.ID = model.NewID()
 			it.CreatedTime = now
 			it.UpdatedTime = now
 			if err := q.CreateItem(ctx, it); err != nil {
 				return err
 			}
-		} else {
-			it.ID = existing.ID
-			it.CreatedTime = existing.CreatedTime
-			it.UpdatedTime = now
-			if err := q.UpdateItem(ctx, it); err != nil {
+			if _, err := q.CreateUserItem(ctx, user.ID, it.ID, now); err != nil {
 				return err
 			}
+			// Fan-out of access to other members is the reconciler's job; the
+			// create itself is recorded for the uploader only.
+			return recordChange(ctx, q, model.ChangeCreate, itemRef{ID: it.ID, Name: name}, []string{user.ID}, "", now)
 		}
-		return q.InsertChange(ctx, &model.Change{
-			ID:          model.NewID(),
-			UserID:      user.ID,
-			ItemID:      it.ID,
-			ItemName:    name,
-			Type:        changeType,
-			CreatedTime: now,
-		})
+
+		// Update. Must have write permission on the (possibly shared) item.
+		ok, err := canWriteItem(ctx, q, user.ID, existing)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrReadOnlyItem
+		}
+		prevShare := existing.JopShareID
+		it.ID = existing.ID
+		it.UserID = existing.UserID // ownership does not transfer on edit
+		it.CreatedTime = existing.CreatedTime
+		it.UpdatedTime = now
+		if err := q.UpdateItem(ctx, it); err != nil {
+			return err
+		}
+
+		// Audience = members of the item's current share (or previous, if it
+		// just left one) plus the owner. Unshared items fan out to the owner
+		// only.
+		audience, err := s.updateAudience(ctx, q, existing.UserID, it.JopShareID, prevShare)
+		if err != nil {
+			return err
+		}
+		return recordChange(ctx, q, model.ChangeUpdate, itemRef{ID: it.ID, Name: name}, audience, prevShare, now)
 	})
 	if err != nil {
 		return nil, err
 	}
+	if s.nudge != nil && (it.JopShareID != "") {
+		s.notifyShareSync()
+	}
 	return it, nil
 }
 
+// canCreateInShare reports whether userID may create an item carrying shareID.
+// If no server share matches the id (imported data, stale references, the
+// owner's own pre-share content), the item is stored verbatim and the
+// reconciler resolves access — only a non-owner injecting into an existing
+// share must hold write permission.
+func (s *Items) canCreateInShare(ctx context.Context, q store.Q, userID, shareID string) (bool, error) {
+	share, err := q.ShareByID(ctx, shareID)
+	if err != nil {
+		return false, err
+	}
+	if share == nil || share.OwnerID == userID {
+		return true, nil
+	}
+	su, err := q.ShareUserByShareAndUser(ctx, shareID, userID)
+	if err != nil {
+		return false, err
+	}
+	return su != nil && su.Status == model.ShareAccepted && su.CanWrite, nil
+}
+
+// updateAudience computes the recipients of an item-update change.
+func (s *Items) updateAudience(ctx context.Context, q store.Q, ownerID, shareID, prevShareID string) ([]string, error) {
+	switch {
+	case shareID != "":
+		return audienceForShare(ctx, q, shareID, ownerID)
+	case prevShareID != "":
+		// Item just left a share: everyone who still sees it gets the update
+		// before their access-delete arrives from the reconciler.
+		return audienceForShare(ctx, q, prevShareID, ownerID)
+	default:
+		return []string{ownerID}, nil
+	}
+}
+
 // Delete removes name for user. Deleting a missing item is a no-op, per the
-// sync protocol.
+// sync protocol. A deleter with write access removes the item for everyone who
+// can see it (its audience), matching Joplin's shared-folder delete semantics.
 func (s *Items) Delete(ctx context.Context, userID, name string) error {
 	now := s.now()
-	return s.st.WriteTx(ctx, func(q store.Q) error {
-		existing, err := q.ItemMetaByName(ctx, userID, name)
+	var touchedShare bool
+	err := s.st.WriteTx(ctx, func(q store.Q) error {
+		existing, err := q.ItemMetaByNameLocked(ctx, userID, name)
 		if err != nil {
 			return err
 		}
 		if existing == nil {
 			return nil
 		}
-		if err := q.DeleteItem(ctx, userID, name); err != nil {
+		ok, err := canWriteItem(ctx, q, userID, existing)
+		if err != nil {
 			return err
 		}
-		return q.InsertChange(ctx, &model.Change{
-			ID:          model.NewID(),
-			UserID:      userID,
-			ItemID:      existing.ID,
-			ItemName:    name,
-			Type:        model.ChangeDelete,
-			CreatedTime: now,
-		})
+		if !ok {
+			return ErrReadOnlyItem
+		}
+		audience, err := q.UserIDsByItem(ctx, existing.ID)
+		if err != nil {
+			return err
+		}
+		if err := q.DeleteItemByID(ctx, existing.ID); err != nil {
+			return err
+		}
+		if err := q.DeleteUserItemsByItem(ctx, existing.ID); err != nil {
+			return err
+		}
+		touchedShare = existing.JopShareID != ""
+		return recordChange(ctx, q, model.ChangeDelete, itemRef{ID: existing.ID, Name: name}, audience, existing.JopShareID, now)
 	})
+	if err == nil && s.nudge != nil && touchedShare {
+		s.notifyShareSync()
+	}
+	return err
 }
