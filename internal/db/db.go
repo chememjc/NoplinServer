@@ -1,9 +1,11 @@
-// Package db opens the Noplin SQLite database and applies migrations.
+// Package db opens the Noplin database and applies migrations, for any of
+// the backends Noplin supports (SQLite, PostgreSQL, MySQL/MariaDB).
 //
-// Two connection pools are used: a single-connection writer pool (opened
+// SQLite uses two connection pools: a single-connection writer pool (opened
 // with _txlock=immediate so write transactions take the write lock up
 // front) and a multi-connection reader pool. Under WAL mode readers never
-// block the writer and vice versa.
+// block the writer and vice versa. PostgreSQL and MySQL are true
+// multi-writer servers, so a single pool serves both roles there.
 package db
 
 import (
@@ -14,13 +16,19 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib" // driver name "pgx"
 	_ "modernc.org/sqlite"
+
+	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/store/dialect"
 )
 
 type DB struct {
-	Writer *sql.DB
-	Reader *sql.DB
-	Path   string
+	Writer  *sql.DB
+	Reader  *sql.DB
+	Path    string // SQLite database file path (empty for external backends)
+	Dialect dialect.Dialect
 }
 
 func pragmas() string {
@@ -36,8 +44,25 @@ func pragmas() string {
 	return v.Encode()
 }
 
-// Open creates/opens the database file at path and returns the pool pair.
-func Open(path string) (*DB, error) {
+// Open opens the database configured by cfg.DB (driver "sqlite" by default),
+// using cfg.DBPath() for the SQLite file location.
+func Open(cfg config.Config) (*DB, error) {
+	switch cfg.DB.Driver {
+	case "", "sqlite":
+		return OpenSQLite(cfg.DBPath())
+	case "postgres":
+		return openPostgres(cfg.DB)
+	case "mysql":
+		return openMySQL(cfg.DB)
+	default:
+		return nil, fmt.Errorf("db: unknown driver %q", cfg.DB.Driver)
+	}
+}
+
+// OpenSQLite creates/opens the SQLite database file at path and returns the
+// writer/reader pool pair. It is also used directly by tests that don't need
+// a full config.Config.
+func OpenSQLite(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -55,7 +80,66 @@ func Open(path string) (*DB, error) {
 	}
 	reader.SetMaxOpenConns(8)
 
-	d := &DB{Writer: writer, Reader: reader, Path: path}
+	d := &DB{Writer: writer, Reader: reader, Path: path, Dialect: dialect.SQLite{}}
+	if err := d.ping(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	// Defense in depth: the DB holds password hashes and note content, so keep
+	// it owner-only regardless of the process umask (systemd sets 0077, but a
+	// manual run might not).
+	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+		d.Close()
+		return nil, fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return d, nil
+}
+
+// openPostgres opens a single pool (shared by Writer and Reader) against a
+// PostgreSQL server via pgx.
+func openPostgres(cfg config.DBConfig) (*DB, error) {
+	pool, err := sql.Open("pgx", cfg.DSN)
+	if err != nil {
+		return nil, err
+	}
+	pool.SetMaxOpenConns(cfg.MaxConns)
+
+	d := &DB{Writer: pool, Reader: pool, Dialect: dialect.Postgres{}}
+	if err := d.ping(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// openMySQL opens a single pool (shared by Writer and Reader) against a
+// MySQL/MariaDB server. The DSN must select parseTime=false (Noplin scans
+// all timestamps as int64 unix-ms, not time.Time) and a case-sensitive,
+// binary collation (collation=utf8mb4_bin), since a case-insensitive
+// collation would silently change equality semantics for ids and content
+// hashes stored as text.
+func openMySQL(cfg config.DBConfig) (*DB, error) {
+	dc, err := mysql.ParseDSN(cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("db: parse mysql dsn: %w", err)
+	}
+	if dc.ParseTime {
+		return nil, fmt.Errorf("db: mysql dsn must not set parseTime=true (got parseTime=true); Noplin reads timestamps as int64 unix-ms")
+	}
+	if dc.Collation == "" {
+		dc.Collation = "utf8mb4_bin"
+	} else if dc.Collation != "utf8mb4_bin" {
+		return nil, fmt.Errorf("db: mysql dsn collation must be utf8mb4_bin, got %q", dc.Collation)
+	}
+	dsn := dc.FormatDSN()
+
+	pool, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	pool.SetMaxOpenConns(cfg.MaxConns)
+
+	d := &DB{Writer: pool, Reader: pool, Dialect: dialect.MySQL{}}
 	if err := d.ping(); err != nil {
 		d.Close()
 		return nil, err
@@ -64,7 +148,12 @@ func Open(path string) (*DB, error) {
 }
 
 func (d *DB) ping() error {
+	seen := map[*sql.DB]bool{}
 	for _, p := range []*sql.DB{d.Writer, d.Reader} {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
 		if err := p.PingContext(context.Background()); err != nil {
 			return fmt.Errorf("open %s: %w", d.Path, err)
 		}
@@ -73,6 +162,9 @@ func (d *DB) ping() error {
 }
 
 func (d *DB) Close() error {
+	if d.Reader == d.Writer {
+		return d.Writer.Close()
+	}
 	rerr := d.Reader.Close()
 	werr := d.Writer.Close()
 	if werr != nil {

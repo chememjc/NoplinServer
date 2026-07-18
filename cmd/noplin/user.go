@@ -13,7 +13,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
 
 const bcryptCost = 12
@@ -23,7 +23,7 @@ func openStore(cfgPath string) (store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := db.Open(cfg.DBPath())
+	d, err := db.Open(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +31,7 @@ func openStore(cfgPath string) (store.Store, error) {
 		d.Close()
 		return nil, err
 	}
-	return sqlite.New(d), nil
+	return sqldb.New(d), nil
 }
 
 // readPassword returns --password, else $NOPLIN_PASSWORD, else errors.

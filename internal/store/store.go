@@ -29,24 +29,64 @@ type Q interface {
 	CreateSession(ctx context.Context, s *model.Session) error
 	SessionByID(ctx context.Context, id string) (*model.Session, error)
 	DeleteSession(ctx context.Context, id string) error
+	DeleteSessionsByUser(ctx context.Context, userID string) error
 	DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error)
 
-	// Items. "Meta" variants omit the content blob.
+	// Items. Reads are access-scoped through user_items (owner or shared);
+	// "Meta" variants omit the content blob. The *ByID / *ByShareID reads are
+	// NOT access-scoped and are for the reconciler / share machinery only.
 	ItemByName(ctx context.Context, userID, name string) (*model.Item, error)
 	ItemMetaByName(ctx context.Context, userID, name string) (*model.Item, error)
+	ItemMetaByNameLocked(ctx context.Context, userID, name string) (*model.Item, error)
+	ItemMetaByID(ctx context.Context, id string) (*model.Item, error)
 	CreateItem(ctx context.Context, it *model.Item) error
 	UpdateItem(ctx context.Context, it *model.Item) error
-	DeleteItem(ctx context.Context, userID, name string) error
+	DeleteItemByID(ctx context.Context, id string) error
 	ItemMetasByPrefix(ctx context.Context, userID, prefix string, limit, offset int) ([]model.Item, error)
 	ItemMetasByJopType(ctx context.Context, userID string, jopType int) ([]model.Item, error)
 	ItemByJopID(ctx context.Context, userID, jopID string) (*model.Item, error)
 	ListItemMetas(ctx context.Context, userID string) ([]model.Item, error)
+	ItemMetasByShareID(ctx context.Context, shareID string) ([]model.Item, error)
+
+	// User-items (the access-grant fan-out table).
+	CreateUserItem(ctx context.Context, userID, itemID string, now int64) (created bool, err error)
+	DeleteUserItem(ctx context.Context, userID, itemID string) (deleted bool, err error)
+	UserItemExists(ctx context.Context, userID, itemID string) (bool, error)
+	UserIDsByItem(ctx context.Context, itemID string) ([]string, error)
+	DeleteUserItemsByItem(ctx context.Context, itemID string) error
+	ItemMetasByShareAndUser(ctx context.Context, shareID, userID string) ([]model.Item, error)
+
+	// Shares
+	CreateShare(ctx context.Context, s *model.Share) error
+	UpdateShare(ctx context.Context, s *model.Share) error
+	ShareByID(ctx context.Context, id string) (*model.Share, error)
+	ShareByItem(ctx context.Context, ownerID, itemID string) (*model.Share, error)
+	ShareByFolder(ctx context.Context, ownerID, folderJopID string) (*model.Share, error)
+	ShareByNote(ctx context.Context, ownerID, noteJopID string) (*model.Share, error)
+	SharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error)
+	DeleteShare(ctx context.Context, id string) error
+
+	// Share-users
+	CreateShareUser(ctx context.Context, su *model.ShareUser) error
+	UpdateShareUser(ctx context.Context, su *model.ShareUser) error
+	ShareUserByID(ctx context.Context, id string) (*model.ShareUser, error)
+	ShareUserByShareAndUser(ctx context.Context, shareID, userID string) (*model.ShareUser, error)
+	ShareUsersByShare(ctx context.Context, shareID string) ([]model.ShareUser, error)
+	ShareUsersByUser(ctx context.Context, userID string) ([]model.ShareUser, error)
+	DeleteShareUser(ctx context.Context, id string) error
+	AcceptedShareUserIDs(ctx context.Context, shareID string) ([]string, error)
 
 	// Changes
 	InsertChange(ctx context.Context, ch *model.Change) error
+	InsertChanges(ctx context.Context, chs []model.Change) error
 	ChangeByID(ctx context.Context, id string) (*model.Change, error)
 	ChangesAfter(ctx context.Context, userID string, afterCounter int64, limit int) ([]model.Change, error)
+	ChangesAfterGlobal(ctx context.Context, afterCounter int64, limit int) ([]model.Change, error)
 	PruneSupersededChanges(ctx context.Context, before int64) (int64, error)
+
+	// Key-values (reconciler cursor, misc server state).
+	KVGet(ctx context.Context, key string) (value string, ok bool, err error)
+	KVSet(ctx context.Context, key, value string, now int64) error
 
 	// Locks
 	Locks(ctx context.Context, userID string, activeSince int64) ([]model.Lock, error)

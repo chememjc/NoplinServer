@@ -25,20 +25,31 @@ type Backup struct {
 	Gzip     bool   `toml:"gzip"`
 }
 
+// DBConfig selects and configures the database backend. Driver "sqlite" (the
+// default) ignores DSN and MaxConns; the database file lives at
+// Config.DBPath(). Drivers "postgres" and "mysql" require DSN and open a
+// single pool sized to MaxConns.
+type DBConfig struct {
+	Driver   string `toml:"driver"`    // "sqlite" (default), "postgres" or "mysql"
+	DSN      string `toml:"dsn"`       // required for postgres/mysql
+	MaxConns int    `toml:"max_conns"` // pool size for postgres/mysql
+}
+
 type Config struct {
-	Listen          string `toml:"listen"`
-	BaseURL         string `toml:"base_url"` // public URL behind the reverse proxy
-	Env             string `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
-	DataDir         string `toml:"data_dir"`
-	LogLevel        string `toml:"log_level"`
-	MaxItemSize     int64  `toml:"max_item_size"`    // bytes, 0 = unlimited
-	MaxRequestSize  int64  `toml:"max_request_size"` // bytes
-	SessionTTLHours int    `toml:"session_ttl_hours"`
-	LockTTLSeconds  int    `toml:"lock_ttl_seconds"`
-	DeltaLimit      int    `toml:"delta_limit"`
-	ChangeTTLDays   int    `toml:"change_ttl_days"`
-	Web             Web    `toml:"web"`
-	Backup          Backup `toml:"backup"`
+	Listen          string   `toml:"listen"`
+	BaseURL         string   `toml:"base_url"` // public URL behind the reverse proxy
+	Env             string   `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
+	DataDir         string   `toml:"data_dir"`
+	LogLevel        string   `toml:"log_level"`
+	MaxItemSize     int64    `toml:"max_item_size"`    // bytes, 0 = unlimited
+	MaxRequestSize  int64    `toml:"max_request_size"` // bytes
+	SessionTTLHours int      `toml:"session_ttl_hours"`
+	LockTTLSeconds  int      `toml:"lock_ttl_seconds"`
+	DeltaLimit      int      `toml:"delta_limit"`
+	ChangeTTLDays   int      `toml:"change_ttl_days"`
+	Web             Web      `toml:"web"`
+	Backup          Backup   `toml:"backup"`
+	DB              DBConfig `toml:"db"`
 }
 
 // Default returns the built-in defaults, suitable for development.
@@ -61,6 +72,10 @@ func Default() Config {
 			Interval: "24h",
 			Retain:   14,
 			Gzip:     true,
+		},
+		DB: DBConfig{
+			Driver:   "sqlite",
+			MaxConns: 20,
 		},
 	}
 }
@@ -110,6 +125,19 @@ func (c Config) Validate() error {
 	}
 	if c.Backup.Retain <= 0 {
 		return fmt.Errorf("backup.retain must be positive")
+	}
+	switch c.DB.Driver {
+	case "sqlite", "postgres", "mysql":
+	default:
+		return fmt.Errorf("db.driver must be sqlite|postgres|mysql, got %q", c.DB.Driver)
+	}
+	if c.DB.Driver != "sqlite" {
+		if c.DB.DSN == "" {
+			return fmt.Errorf("db.dsn is required when db.driver is %q", c.DB.Driver)
+		}
+		if c.DB.MaxConns <= 0 {
+			return fmt.Errorf("db.max_conns must be positive")
+		}
 	}
 	return nil
 }
@@ -177,4 +205,7 @@ func applyEnv(c *Config) {
 	str("NOPLIN_BACKUP_DIR", &c.Backup.Dir)
 	num("NOPLIN_BACKUP_RETAIN", &c.Backup.Retain)
 	boolean("NOPLIN_BACKUP_GZIP", &c.Backup.Gzip)
+	str("NOPLIN_DB_DRIVER", &c.DB.Driver)
+	str("NOPLIN_DB_DSN", &c.DB.DSN)
+	num("NOPLIN_DB_MAX_CONNS", &c.DB.MaxConns)
 }

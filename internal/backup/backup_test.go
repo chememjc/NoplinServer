@@ -13,7 +13,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 
 	_ "modernc.org/sqlite"
 )
@@ -22,7 +22,7 @@ const sqliteMagic = "SQLite format 3\x00"
 
 func newSourceDB(t *testing.T) (*db.DB, *model.User) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "src.sqlite"))
+	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "src.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func newSourceDB(t *testing.T) (*db.DB, *model.User) {
 		t.Fatal(err)
 	}
 
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	u := &model.User{
 		ID: model.NewID(), Email: "backup@example.com", PasswordHash: "x",
 		Enabled: true, CreatedTime: 1, UpdatedTime: 1,

@@ -105,3 +105,22 @@ retain = 14
 
 # Gzip-compress each snapshot (noplin-<timestamp>.sqlite.gz). Env: NOPLIN_BACKUP_GZIP
 gzip = true
+
+
+[db]
+# Database backend: "sqlite" (default, single file under data_dir, no other
+# [db] keys needed), "postgres" or "mysql". Env: NOPLIN_DB_DRIVER
+driver = "sqlite"
+
+# Connection string, required for postgres/mysql (ignored for sqlite).
+#   postgres: "postgres://user:pass@host:5432/noplin?sslmode=disable"
+#   mysql:    "user:pass@tcp(host:3306)/noplin?parseTime=false&collation=utf8mb4_bin"
+# The mysql DSN must not set parseTime=true (timestamps are read as int64
+# unix-ms, not time.Time) and, if it sets a collation at all, it must be
+# utf8mb4_bin; both are enforced at startup. Env: NOPLIN_DB_DSN
+dsn = ""
+
+# Connection pool size for postgres/mysql (ignored for sqlite, which always
+# uses a 1-writer/8-reader pool pair). Must be positive when driver is not
+# sqlite. Env: NOPLIN_DB_MAX_CONNS
+max_conns = 20

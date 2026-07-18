@@ -99,15 +99,80 @@ type Item struct {
 }
 
 // Change is one change-log row. Counter provides total ordering; ID is the
-// opaque value used as the delta cursor.
+// opaque value used as the delta cursor. Under the fan-out model UserID is the
+// audience user (not necessarily the item owner): a single item mutation
+// records one Change per member of the item's share.
 type Change struct {
-	Counter     int64
-	ID          string
+	Counter         int64
+	ID              string
+	UserID          string
+	ItemID          string
+	ItemName        string
+	Type            ChangeType
+	PreviousShareID string // share id the item carried before this change ("" if none)
+	CreatedTime     int64
+}
+
+// ShareType distinguishes a public note link from a collaborative folder share.
+// Values match Joplin's ShareType (App=2 is historical and unused).
+type ShareType int
+
+const (
+	ShareNote   ShareType = 1
+	ShareFolder ShareType = 3
+)
+
+// ShareUserStatus is a recipient's response to a folder-share invitation.
+type ShareUserStatus int
+
+const (
+	ShareWaiting  ShareUserStatus = 0
+	ShareAccepted ShareUserStatus = 1
+	ShareRejected ShareUserStatus = 2
+)
+
+// UserItem grants a user access to an item. A user "has" an item iff a
+// UserItem row exists; sharing inserts these rows, unsharing removes them.
+type UserItem struct {
+	ID          int64
 	UserID      string
 	ItemID      string
-	ItemName    string
-	Type        ChangeType
 	CreatedTime int64
+	UpdatedTime int64
+}
+
+// Share is a note-publish link (type 1) or a collaborative folder share
+// (type 3). ItemID is the server id of the root item; FolderID/NoteID are the
+// Joplin ids used on the wire.
+type Share struct {
+	ID          string
+	OwnerID     string
+	ItemID      string
+	Type        ShareType
+	FolderID    string
+	NoteID      string
+	MasterKeyID string
+	Recursive   bool
+	// Publishing extensions (type 1). Password is a bcrypt hash ("" = none);
+	// ExpiresTime is a unix-ms expiry (0 = never).
+	PasswordHash string
+	ExpiresTime  int64
+	CreatedTime  int64
+	UpdatedTime  int64
+}
+
+// ShareUser is a recipient's membership in a folder share. MasterKey is the
+// E2EE folder key sealed to the recipient's public key (server never reads it).
+// CanWrite is a Noplin extension enforced server-side (read-only shares).
+type ShareUser struct {
+	ID          string
+	ShareID     string
+	UserID      string
+	Status      ShareUserStatus
+	MasterKey   string
+	CanWrite    bool
+	CreatedTime int64
+	UpdatedTime int64
 }
 
 type Lock struct {

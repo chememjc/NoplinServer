@@ -17,9 +17,19 @@ import (
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/service"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 	"curtisanalytical.com/noplin/internal/web"
 )
+
+// dbDescription is a log-friendly, secret-free description of the database
+// target: the file path for sqlite, or just the driver name for external
+// backends (the DSN may contain a password).
+func dbDescription(cfg config.Config) string {
+	if cfg.DB.Driver == "" || cfg.DB.Driver == "sqlite" {
+		return cfg.DBPath()
+	}
+	return cfg.DB.Driver
+}
 
 func newLogger(level string) *slog.Logger {
 	var l slog.Level
@@ -47,7 +57,7 @@ func cmdServe(args []string) error {
 	}
 	logger := newLogger(cfg.LogLevel)
 
-	d, err := db.Open(cfg.DBPath())
+	d, err := db.Open(cfg)
 	if err != nil {
 		return err
 	}
@@ -55,7 +65,7 @@ func cmdServe(args []string) error {
 	if err := d.Migrate(context.Background()); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	defer st.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -109,7 +119,7 @@ func cmdServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("noplin server listening", "addr", cfg.Listen, "version", version, "db", cfg.DBPath())
+		logger.Info("noplin server listening", "addr", cfg.Listen, "version", version, "db", dbDescription(cfg))
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -135,7 +145,7 @@ func cmdMigrate(args []string) error {
 	if err != nil {
 		return err
 	}
-	d, err := db.Open(cfg.DBPath())
+	d, err := db.Open(cfg)
 	if err != nil {
 		return err
 	}

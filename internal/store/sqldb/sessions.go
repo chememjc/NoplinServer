@@ -1,4 +1,4 @@
-package sqlite
+package sqldb
 
 import (
 	"context"
@@ -11,15 +11,15 @@ import (
 const sessionCols = `id, user_id, kind, csrf_token, created_time, updated_time`
 
 func (q *queries) CreateSession(ctx context.Context, s *model.Session) error {
-	_, err := q.db.ExecContext(ctx,
+	_, err := q.exec(ctx,
 		`INSERT INTO sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?)`,
 		s.ID, s.UserID, s.Kind, s.CSRFToken, s.CreatedTime, s.UpdatedTime)
-	return mapErr(err)
+	return q.mapErr(err)
 }
 
 func (q *queries) SessionByID(ctx context.Context, id string) (*model.Session, error) {
 	var s model.Session
-	err := q.db.QueryRowContext(ctx,
+	err := q.queryRow(ctx,
 		`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, id).
 		Scan(&s.ID, &s.UserID, &s.Kind, &s.CSRFToken, &s.CreatedTime, &s.UpdatedTime)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -32,12 +32,19 @@ func (q *queries) SessionByID(ctx context.Context, id string) (*model.Session, e
 }
 
 func (q *queries) DeleteSession(ctx context.Context, id string) error {
-	_, err := q.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	_, err := q.exec(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	return err
+}
+
+// DeleteSessionsByUser revokes every session for a user (on password change /
+// admin reset), so a rotated credential actually evicts existing sessions.
+func (q *queries) DeleteSessionsByUser(ctx context.Context, userID string) error {
+	_, err := q.exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
 	return err
 }
 
 func (q *queries) DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error) {
-	res, err := q.db.ExecContext(ctx, `DELETE FROM sessions WHERE created_time < ?`, cutoff)
+	res, err := q.exec(ctx, `DELETE FROM sessions WHERE created_time < ?`, cutoff)
 	if err != nil {
 		return 0, err
 	}

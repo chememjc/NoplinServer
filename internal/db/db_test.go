@@ -8,7 +8,7 @@ import (
 
 func TestOpenMigrateIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.sqlite")
-	d, err := Open(path)
+	d, err := OpenSQLite(path)
 	if err != nil {
 		t.Fatal(err)
 	}

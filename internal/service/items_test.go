@@ -10,19 +10,19 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
 
 func itemsTestStore(t *testing.T) store.Store {
 	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	s := sqlite.New(d)
+	s := sqldb.New(d)
 	t.Cleanup(func() { s.Close() })
 	return s
 }
