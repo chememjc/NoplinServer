@@ -152,6 +152,21 @@ func (q *queries) ItemMetasByShareID(ctx context.Context, shareID string) ([]mod
 		`SELECT `+itemMetaCols+` FROM items WHERE jop_share_id = ? ORDER BY name`, shareID)
 }
 
+// ItemContentByOwnerName returns the content blob of the item named `name`
+// owned by ownerID, with no access scoping. Returns (nil, nil) when absent.
+func (q *queries) ItemContentByOwnerName(ctx context.Context, ownerID, name string) ([]byte, error) {
+	var content []byte
+	err := q.queryRow(ctx,
+		`SELECT content FROM items WHERE user_id = ? AND name = ? LIMIT 1`, ownerID, name).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return content, nil
+}
+
 func escapeLike(s string) string {
 	var out []byte
 	for i := 0; i < len(s); i++ {

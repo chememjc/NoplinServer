@@ -96,13 +96,20 @@ func cmdServe(args []string) error {
 	retention := service.NewRetention(st, cfg.ChangeTTL(), cfg.SessionTTL(), logger)
 	go retention.Schedule(ctx, time.Hour)
 
+	// The share reconciler keeps user_items fan-out rows in sync with share
+	// membership; item write paths ping its nudge channel for prompt passes.
+	shareSync := service.NewShareSync(st, logger, 0)
+	go shareSync.Schedule(ctx)
+	logger.Info("share reconciler enabled")
+
 	// /api/* is the Joplin sync protocol; everything else is the web UI
 	// (when enabled).
 	root := http.NewServeMux()
-	root.Handle("/api/", api.New(cfg, st, logger, version))
+	root.Handle("/api/", api.New(cfg, st, logger, version, shareSync.Nudge()))
 	if cfg.Web.Enabled {
 		auth := service.NewAuth(st, cfg.SessionTTL())
 		items := service.NewItems(st, cfg.MaxItemSize)
+		items.SetShareSyncNudge(shareSync.Nudge())
 		root.Handle("/", web.New(cfg, st, auth, items, logger, backupNow))
 		logger.Info("web ui enabled")
 	} else {
