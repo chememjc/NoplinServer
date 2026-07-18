@@ -77,6 +77,23 @@ func (q *queries) SharesByOwner(ctx context.Context, ownerID string) ([]model.Sh
 	return out, rows.Err()
 }
 
+func (q *queries) AllShares(ctx context.Context) ([]model.Share, error) {
+	rows, err := q.query(ctx, `SELECT `+shareCols+` FROM shares ORDER BY created_time`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Share
+	for rows.Next() {
+		s, err := scanShare(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *s)
+	}
+	return out, rows.Err()
+}
+
 func (q *queries) DeleteShare(ctx context.Context, id string) error {
 	_, err := q.exec(ctx, `DELETE FROM shares WHERE id = ?`, id)
 	return err

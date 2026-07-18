@@ -223,6 +223,16 @@ func mapServiceErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, service.ErrReadOnlyItem):
+		return &Error{HTTPCode: http.StatusForbidden, Code: CodeIsReadOnly, Message: "You do not have permission to modify this item."}
+	case errors.Is(err, service.ErrNotFound):
+		return errNotFound(err.Error())
+	case errors.Is(err, service.ErrForbidden):
+		return errForbidden(err.Error())
+	case errors.Is(err, service.ErrDuplicate):
+		return errConflict("", err.Error())
+	case errors.Is(err, service.ErrShareNotAllowed):
+		return errUnprocessable(err.Error())
 	case errors.Is(err, service.ErrMalformed):
 		return errUnprocessable(err.Error())
 	case errors.Is(err, service.ErrTooLarge):

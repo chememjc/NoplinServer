@@ -1,0 +1,260 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/store"
+)
+
+func TestPublishNoteCreatesType1Share(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	makeItem(t, st, owner, "note", "notejop", "", model.JopNote, "folderjop")
+
+	const password = "s3cret!"
+	const expiry = int64(1893456000000)
+	share, err := shares.PublishNote(ctx, owner, "notejop", password, expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if share.Type != model.ShareNote {
+		t.Fatalf("type = %d, want ShareNote", share.Type)
+	}
+	if share.ExpiresTime != expiry {
+		t.Fatalf("expiry = %d, want %d", share.ExpiresTime, expiry)
+	}
+	if bcrypt.CompareHashAndPassword([]byte(share.PasswordHash), []byte(password)) != nil {
+		t.Fatal("stored password hash does not verify against the password")
+	}
+	// Type-1 shares create no user_items fan-out.
+	if got := countChangesForUser(t, st, owner.ID, model.ChangeCreate); got != 0 {
+		t.Fatalf("publish should not fan out; got %d create changes", got)
+	}
+
+	// Public fetch returns the note share; folder shares would 404 (nil).
+	pub, err := shares.PublicNoteShare(ctx, share.ID)
+	if err != nil || pub == nil || pub.ID != share.ID {
+		t.Fatalf("PublicNoteShare = %v, %v", pub, err)
+	}
+
+	// Re-publishing is idempotent and updates password/expiry.
+	share2, err := shares.PublishNote(ctx, owner, "notejop", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if share2.ID != share.ID {
+		t.Fatal("re-publish should reuse the same share")
+	}
+	if share2.PasswordHash != "" || share2.ExpiresTime != 0 {
+		t.Fatal("re-publish did not clear password/expiry")
+	}
+}
+
+func TestPublishNoteRejectsFolder(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+
+	if _, err := shares.PublishNote(ctx, owner, "folderjop", "", 0); !errors.Is(err, ErrShareNotAllowed) {
+		t.Fatalf("err = %v, want ErrShareNotAllowed", err)
+	}
+}
+
+func TestCreateFolderShareRootOnlyAndIdempotent(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	// Non-root folder cannot be shared.
+	makeItem(t, st, owner, "sub", "subjop", "", model.JopFolder, "parentjop")
+	if _, err := shares.CreateFolderShare(ctx, owner, "subjop"); !errors.Is(err, ErrShareNotAllowed) {
+		t.Fatalf("non-root share err = %v, want ErrShareNotAllowed", err)
+	}
+
+	// Missing folder is not found.
+	if _, err := shares.CreateFolderShare(ctx, owner, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing folder err = %v, want ErrNotFound", err)
+	}
+
+	// Root folder shares, idempotently.
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+	s1, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.ID != s2.ID {
+		t.Fatal("re-sharing should return the existing share")
+	}
+}
+
+func TestAddRecipientValidation(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	other := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+	share, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-owner cannot add recipients.
+	if _, err := shares.AddRecipient(ctx, other, share.ID, "x@y.z", true, ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-owner add err = %v, want ErrForbidden", err)
+	}
+	// Unknown email is not found.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, "nobody@nowhere", true, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown recipient err = %v, want ErrNotFound", err)
+	}
+	// Self-invite rejected.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, owner.Email, true, ""); !errors.Is(err, ErrShareNotAllowed) {
+		t.Fatalf("self invite err = %v, want ErrShareNotAllowed", err)
+	}
+	// Valid, then duplicate.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate err = %v, want ErrDuplicate", err)
+	}
+}
+
+func TestUnshareRevokesAccess(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	share, items := acceptedFolderShare(t, st, owner, recipient, true, "n1")
+	note := items[1]
+	if !hasUserItem(t, st, recipient.ID, note.ID) {
+		t.Fatal("precondition: recipient has the note")
+	}
+
+	before := countChangesForUser(t, st, recipient.ID, model.ChangeDelete)
+	if err := shares.DeleteShare(ctx, owner, share.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if hasUserItem(t, st, recipient.ID, note.ID) {
+		t.Fatal("unshare should revoke recipient access")
+	}
+	if !hasUserItem(t, st, owner.ID, note.ID) {
+		t.Fatal("owner retains access after unshare")
+	}
+	if countChangesForUser(t, st, recipient.ID, model.ChangeDelete) <= before {
+		t.Fatal("unshare recorded no delete change for recipient")
+	}
+	// Membership and share rows are gone.
+	if su, _ := st.Read().ShareUserByShareAndUser(ctx, share.ID, recipient.ID); su != nil {
+		t.Fatal("membership should be deleted")
+	}
+	if sh, _ := st.Read().ShareByID(ctx, share.ID); sh != nil {
+		t.Fatal("share row should be deleted")
+	}
+}
+
+func TestLeaveRevokesOwnAccess(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	share, items := acceptedFolderShare(t, st, owner, recipient, true, "n1")
+	note := items[1]
+	su, err := st.Read().ShareUserByShareAndUser(ctx, share.ID, recipient.ID)
+	if err != nil || su == nil {
+		t.Fatal("membership lookup failed")
+	}
+
+	before := countChangesForUser(t, st, recipient.ID, model.ChangeDelete)
+	if err := shares.Leave(ctx, recipient, su.ID); err != nil {
+		t.Fatal(err)
+	}
+	if hasUserItem(t, st, recipient.ID, note.ID) {
+		t.Fatal("leave should revoke the recipient's access")
+	}
+	if !hasUserItem(t, st, owner.ID, note.ID) {
+		t.Fatal("owner keeps access after a recipient leaves")
+	}
+	if countChangesForUser(t, st, recipient.ID, model.ChangeDelete) <= before {
+		t.Fatal("leave recorded no delete change")
+	}
+	if got, _ := st.Read().ShareUserByID(ctx, su.ID); got != nil {
+		t.Fatal("membership should be deleted after leaving")
+	}
+}
+
+func TestRemoveShareUserAuthorization(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	stranger := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	share, _ := acceptedFolderShare(t, st, owner, recipient, true, "n1")
+	su, _ := st.Read().ShareUserByShareAndUser(ctx, share.ID, recipient.ID)
+
+	// A stranger cannot remove the membership.
+	if err := shares.RemoveShareUser(ctx, stranger, su.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("stranger remove err = %v, want ErrForbidden", err)
+	}
+	// The owner can (remove-recipient path).
+	if err := shares.RemoveShareUser(ctx, owner, su.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Read().ShareUserByID(ctx, su.ID); got != nil {
+		t.Fatal("owner remove should delete the membership")
+	}
+}
+
+func TestPublicKeyForEmail(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	// info.json with a ppk public key.
+	info := []byte(`{"version":3,"ppk":{"value":{"id":"k1","publicKey":"PUBKEYDATA"}}}`)
+	mustWriteSvc(t, st, func(q store.Q) error {
+		it := &model.Item{ID: model.NewID(), UserID: owner.ID, Name: "info.json",
+			Content: info, ContentSize: int64(len(info)), CreatedTime: 1, UpdatedTime: 1}
+		if err := q.CreateItem(ctx, it); err != nil {
+			return err
+		}
+		_, err := q.CreateUserItem(ctx, owner.ID, it.ID, 1)
+		return err
+	})
+
+	id, pub, err := shares.PublicKeyForEmail(ctx, owner.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != owner.ID || pub != "PUBKEYDATA" {
+		t.Fatalf("got id=%q pub=%q", id, pub)
+	}
+
+	// Unknown email is not found.
+	if _, _, err := shares.PublicKeyForEmail(ctx, "no@one.here"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown email err = %v, want ErrNotFound", err)
+	}
+}

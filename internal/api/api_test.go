@@ -59,7 +59,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	cfg := config.Default()
 	cfg.Env = "dev"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := httptest.NewServer(New(cfg, st, logger, "test"))
+	srv := httptest.NewServer(New(cfg, st, logger, "test", nil))
 	t.Cleanup(srv.Close)
 
 	env := &testEnv{srv: srv, userID: user.ID}

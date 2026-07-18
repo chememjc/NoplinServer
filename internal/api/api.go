@@ -27,19 +27,26 @@ type Server struct {
 	items   *service.Items
 	delta   *service.Delta
 	locks   *service.Locks
+	shares  *service.Shares
 	limiter *loginLimiter
 }
 
 // New builds the root HTTP handler. The web UI mounts alongside /api in a
-// later phase.
-func New(cfg config.Config, st store.Store, log *slog.Logger, version string) http.Handler {
+// later phase. nudge, when non-nil, is the share reconciler's wakeup channel:
+// the item write path pings it after touching a shared item.
+func New(cfg config.Config, st store.Store, log *slog.Logger, version string, nudge chan<- struct{}) http.Handler {
+	items := service.NewItems(st, cfg.MaxItemSize)
+	if nudge != nil {
+		items.SetShareSyncNudge(nudge)
+	}
 	s := &Server{
 		cfg: cfg, st: st, log: log, version: version,
 		mux:     http.NewServeMux(),
 		auth:    service.NewAuth(st, cfg.SessionTTL()),
-		items:   service.NewItems(st, cfg.MaxItemSize),
+		items:   items,
 		delta:   service.NewDelta(st, cfg.DeltaLimit),
 		locks:   service.NewLocks(st, cfg.LockTTL()),
+		shares:  service.NewShares(st),
 		limiter: newLoginLimiter(10),
 	}
 	s.routes()
@@ -61,8 +68,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/locks", s.authed(s.handleLockList))
 	s.mux.HandleFunc("DELETE /api/locks/{name}", s.authed(s.handleLockRelease))
 
+	s.mux.HandleFunc("POST /api/shares", s.authed(s.handleShareCreate))
 	s.mux.HandleFunc("GET /api/shares", s.authed(s.handleSharesList))
+	// Public: fetching a published note's metadata needs no session.
+	s.mux.HandleFunc("GET /api/shares/{id}", s.handleShareGet)
+	s.mux.HandleFunc("DELETE /api/shares/{id}", s.authed(s.handleShareDelete))
+	s.mux.HandleFunc("POST /api/shares/{id}/users", s.authed(s.handleShareUserAdd))
+	s.mux.HandleFunc("GET /api/shares/{id}/users", s.authed(s.handleShareRecipientsList))
+
 	s.mux.HandleFunc("GET /api/share_users", s.authed(s.handleShareUsersList))
+	s.mux.HandleFunc("PATCH /api/share_users/{id}", s.authed(s.handleShareUserRespond))
+	s.mux.HandleFunc("DELETE /api/share_users/{id}", s.authed(s.handleShareUserDelete))
+
+	s.mux.HandleFunc("GET /api/users/{email}/public_key", s.authed(s.handleUserPublicKey))
 
 	s.mux.HandleFunc("POST /api/events", s.authed(s.handleEvents))
 	if s.cfg.Env == "dev" {

@@ -19,4 +19,13 @@ var (
 	ErrInvalidLock = errors.New("invalid lock parameters")
 	// ErrBadCredentials: login failed (403).
 	ErrBadCredentials = errors.New("invalid email or password")
+	// ErrNotFound: a referenced share, recipient or item does not exist (404).
+	ErrNotFound = errors.New("not found")
+	// ErrForbidden: the requester is not permitted to perform the action (403).
+	ErrForbidden = errors.New("forbidden")
+	// ErrShareNotAllowed: the item cannot be shared/published as requested,
+	// e.g. a non-root folder or wrong item type (422).
+	ErrShareNotAllowed = errors.New("share not allowed")
+	// ErrDuplicate: the recipient is already invited to the share (409).
+	ErrDuplicate = errors.New("already exists")
 )

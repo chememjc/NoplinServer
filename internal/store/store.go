@@ -47,6 +47,10 @@ type Q interface {
 	ItemByJopID(ctx context.Context, userID, jopID string) (*model.Item, error)
 	ListItemMetas(ctx context.Context, userID string) ([]model.Item, error)
 	ItemMetasByShareID(ctx context.Context, shareID string) ([]model.Item, error)
+	// ItemContentByOwnerName returns the content blob of the item named `name`
+	// owned by ownerID, with no access scoping. Used to read a user's own
+	// info.json (their published public key). Returns (nil, nil) if absent.
+	ItemContentByOwnerName(ctx context.Context, ownerID, name string) ([]byte, error)
 
 	// User-items (the access-grant fan-out table).
 	CreateUserItem(ctx context.Context, userID, itemID string, now int64) (created bool, err error)
@@ -64,6 +68,9 @@ type Q interface {
 	ShareByFolder(ctx context.Context, ownerID, folderJopID string) (*model.Share, error)
 	ShareByNote(ctx context.Context, ownerID, noteJopID string) (*model.Share, error)
 	SharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error)
+	// AllShares enumerates every share across all owners, for the reconciler's
+	// periodic missing-user_items repair pass.
+	AllShares(ctx context.Context) ([]model.Share, error)
 	DeleteShare(ctx context.Context, id string) error
 
 	// Share-users
