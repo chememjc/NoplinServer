@@ -13,7 +13,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 
 	_ "modernc.org/sqlite"
 )
@@ -31,7 +31,7 @@ func newSourceDB(t *testing.T) (*db.DB, *model.User) {
 		t.Fatal(err)
 	}
 
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	u := &model.User{
 		ID: model.NewID(), Email: "backup@example.com", PasswordHash: "x",
 		Enabled: true, CreatedTime: 1, UpdatedTime: 1,

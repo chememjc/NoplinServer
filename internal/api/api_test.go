@@ -20,7 +20,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
 
 const (
@@ -43,7 +43,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err := d.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	t.Cleanup(func() { st.Close() })
 
 	hash, _ := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)

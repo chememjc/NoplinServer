@@ -15,12 +15,15 @@ import (
 	"path/filepath"
 
 	_ "modernc.org/sqlite"
+
+	"curtisanalytical.com/noplin/internal/store/dialect"
 )
 
 type DB struct {
-	Writer *sql.DB
-	Reader *sql.DB
-	Path   string
+	Writer  *sql.DB
+	Reader  *sql.DB
+	Path    string // SQLite database file path (empty for external backends)
+	Dialect dialect.Dialect
 }
 
 func pragmas() string {
@@ -55,10 +58,17 @@ func Open(path string) (*DB, error) {
 	}
 	reader.SetMaxOpenConns(8)
 
-	d := &DB{Writer: writer, Reader: reader, Path: path}
+	d := &DB{Writer: writer, Reader: reader, Path: path, Dialect: dialect.SQLite{}}
 	if err := d.ping(); err != nil {
 		d.Close()
 		return nil, err
+	}
+	// Defense in depth: the DB holds password hashes and note content, so keep
+	// it owner-only regardless of the process umask (systemd sets 0077, but a
+	// manual run might not).
+	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+		d.Close()
+		return nil, fmt.Errorf("chmod %s: %w", path, err)
 	}
 	return d, nil
 }

@@ -1,4 +1,4 @@
-package sqlite
+package sqldb
 
 import (
 	"context"
@@ -23,20 +23,20 @@ func scanChange(row interface{ Scan(...any) error }) (*model.Change, error) {
 }
 
 func (q *queries) InsertChange(ctx context.Context, ch *model.Change) error {
-	_, err := q.db.ExecContext(ctx,
+	_, err := q.exec(ctx,
 		`INSERT INTO changes (id, user_id, item_id, item_name, type, created_time)
 		 VALUES (?,?,?,?,?,?)`,
 		ch.ID, ch.UserID, ch.ItemID, ch.ItemName, ch.Type, ch.CreatedTime)
-	return mapErr(err)
+	return q.mapErr(err)
 }
 
 func (q *queries) ChangeByID(ctx context.Context, id string) (*model.Change, error) {
-	return scanChange(q.db.QueryRowContext(ctx,
+	return scanChange(q.queryRow(ctx,
 		`SELECT `+changeCols+` FROM changes WHERE id = ?`, id))
 }
 
 func (q *queries) ChangesAfter(ctx context.Context, userID string, afterCounter int64, limit int) ([]model.Change, error) {
-	rows, err := q.db.QueryContext(ctx,
+	rows, err := q.query(ctx,
 		`SELECT `+changeCols+` FROM changes WHERE user_id = ? AND counter > ?
 		 ORDER BY counter LIMIT ?`, userID, afterCounter, limit)
 	if err != nil {
@@ -58,7 +58,7 @@ func (q *queries) ChangesAfter(ctx context.Context, userID string, afterCounter 
 // that have been superseded by any newer change for the same item. Create and
 // delete rows are always kept so full resyncs stay correct.
 func (q *queries) PruneSupersededChanges(ctx context.Context, before int64) (int64, error) {
-	res, err := q.db.ExecContext(ctx,
+	res, err := q.exec(ctx,
 		`DELETE FROM changes WHERE type = ? AND created_time < ?
 		 AND EXISTS (SELECT 1 FROM changes c2
 		             WHERE c2.item_id = changes.item_id AND c2.counter > changes.counter)`,

@@ -11,11 +11,11 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
 
 // newTestStore builds a throwaway migrated SQLite store for this package's
-// tests. It intentionally duplicates internal/store/sqlite's own unexported
+// tests. It intentionally duplicates internal/store/sqldb's own unexported
 // test helper rather than importing it, since test helpers aren't exported
 // across packages.
 func newTestStore(t *testing.T) store.Store {
@@ -27,7 +27,7 @@ func newTestStore(t *testing.T) store.Store {
 	if err := d.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	s := sqlite.New(d)
+	s := sqldb.New(d)
 	t.Cleanup(func() { s.Close() })
 	return s
 }

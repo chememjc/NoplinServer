@@ -17,7 +17,7 @@ import (
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/service"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 	"curtisanalytical.com/noplin/internal/web"
 )
 
@@ -55,7 +55,7 @@ func cmdServe(args []string) error {
 	if err := d.Migrate(context.Background()); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	defer st.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

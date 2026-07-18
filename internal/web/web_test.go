@@ -23,7 +23,7 @@ import (
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
-	"curtisanalytical.com/noplin/internal/store/sqlite"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
 
 const (
@@ -51,7 +51,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err := d.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st := sqlite.New(d)
+	st := sqldb.New(d)
 	t.Cleanup(func() { st.Close() })
 
 	mkUser := func(email, pass string, admin bool) *model.User {
