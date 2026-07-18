@@ -22,7 +22,7 @@ const sqliteMagic = "SQLite format 3\x00"
 
 func newSourceDB(t *testing.T) (*db.DB, *model.User) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "src.sqlite"))
+	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "src.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
