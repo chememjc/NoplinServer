@@ -19,7 +19,7 @@ import (
 
 func newTestStore(t *testing.T) *sqldb.Store {
 	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}

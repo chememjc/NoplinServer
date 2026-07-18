@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean
+.PHONY: build test race lint integration release clean test-pg test-mysql
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -33,3 +33,53 @@ release:
 clean:
 	rm -f noplin
 	rm -rf dist
+
+# test-pg / test-mysql run the store conformance suite (internal/store/...)
+# against a throwaway docker container, then tear it down. Both are no-ops
+# (exit 0) if docker isn't available, so `make test` style CI that doesn't
+# have docker can still call these safely.
+test-pg:
+	@if ! command -v docker >/dev/null 2>&1; then \
+		echo "docker not found; skipping test-pg"; \
+		exit 0; \
+	fi
+	@set -e; \
+	name="noplin-test-pg-$$$$"; \
+	port=$$(( (RANDOM % 5000) + 15432 )); \
+	echo "starting postgres:16 as $$name on port $$port..."; \
+	docker run --rm -d --name "$$name" \
+		-e POSTGRES_USER=noplin -e POSTGRES_PASSWORD=noplin -e POSTGRES_DB=noplin_test \
+		-p "$$port:5432" postgres:16 >/dev/null; \
+	trap "echo stopping $$name...; docker stop $$name >/dev/null 2>&1 || true" EXIT; \
+	echo "waiting for postgres to accept connections..."; \
+	ready=0; \
+	for i in $$(seq 1 60); do \
+		if docker exec "$$name" pg_isready -U noplin >/dev/null 2>&1; then ready=1; break; fi; \
+		sleep 1; \
+	done; \
+	if [ "$$ready" != "1" ]; then echo "postgres did not become ready in time"; exit 1; fi; \
+	NOPLIN_TEST_POSTGRES_DSN="postgres://noplin:noplin@127.0.0.1:$$port/noplin_test?sslmode=disable" \
+		$(GO) test ./internal/store/... -run Conformance -count=1 -v
+
+test-mysql:
+	@if ! command -v docker >/dev/null 2>&1; then \
+		echo "docker not found; skipping test-mysql"; \
+		exit 0; \
+	fi
+	@set -e; \
+	name="noplin-test-mysql-$$$$"; \
+	port=$$(( (RANDOM % 5000) + 13306 )); \
+	echo "starting mariadb:11 as $$name on port $$port..."; \
+	docker run --rm -d --name "$$name" \
+		-e MYSQL_ROOT_PASSWORD=rootpw -e MYSQL_USER=noplin -e MYSQL_PASSWORD=noplin -e MYSQL_DATABASE=noplin_test \
+		-p "$$port:3306" mariadb:11 >/dev/null; \
+	trap "echo stopping $$name...; docker stop $$name >/dev/null 2>&1 || true" EXIT; \
+	echo "waiting for mysql to accept connections..."; \
+	ready=0; \
+	for i in $$(seq 1 60); do \
+		if docker exec "$$name" healthcheck.sh --connect >/dev/null 2>&1; then ready=1; break; fi; \
+		sleep 1; \
+	done; \
+	if [ "$$ready" != "1" ]; then echo "mysql did not become ready in time"; exit 1; fi; \
+	NOPLIN_TEST_MYSQL_DSN="noplin:noplin@tcp(127.0.0.1:$$port)/noplin_test?parseTime=false&collation=utf8mb4_bin" \
+		$(GO) test ./internal/store/... -run Conformance -count=1 -v

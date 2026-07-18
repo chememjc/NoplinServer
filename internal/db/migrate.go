@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-//go:embed migrations/*.sql
+//go:embed migrations/sqlite/*.sql migrations/postgres/*.sql migrations/mysql/*.sql
 var migrationFS embed.FS
 
 type migration struct {
@@ -19,10 +19,11 @@ type migration struct {
 	sql     string
 }
 
-func loadMigrations() ([]migration, error) {
-	entries, err := migrationFS.ReadDir("migrations")
+func loadMigrations(dialectName string) ([]migration, error) {
+	dir := "migrations/" + dialectName
+	entries, err := migrationFS.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("no migrations for dialect %q: %w", dialectName, err)
 	}
 	var ms []migration
 	for _, e := range entries {
@@ -38,7 +39,7 @@ func loadMigrations() ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("migration %s: bad version prefix: %w", name, err)
 		}
-		body, err := migrationFS.ReadFile("migrations/" + name)
+		body, err := migrationFS.ReadFile(dir + "/" + name)
 		if err != nil {
 			return nil, err
 		}
@@ -53,13 +54,81 @@ func loadMigrations() ([]migration, error) {
 	return ms, nil
 }
 
-// Migrate applies all pending migrations, each in its own transaction.
+// splitStatements splits a migration file's SQL on top-level ";" statement
+// terminators. Migrations execute one statement per call rather than as a
+// single multi-statement Exec, since the MySQL and PostgreSQL drivers don't
+// support multiple statements in one query by default.
+//
+// A plain strings.Split on ";" is not safe: migration files have "--" line
+// comments describing the schema, and a comment sentence containing a
+// semicolon (e.g. "... pagination; id is the opaque cursor ...") would be
+// split mid-comment. This scans the text tracking line-comment and
+// single-quoted-string state so only real statement-terminating ";" split.
+func splitStatements(sqlText string) []string {
+	var out []string
+	var cur strings.Builder
+	inLineComment := false
+	inString := false
+	runes := []rune(sqlText)
+	for i := 0; i < len(runes); i++ {
+		c := runes[i]
+		switch {
+		case inLineComment:
+			cur.WriteRune(c)
+			if c == '\n' {
+				inLineComment = false
+			}
+		case inString:
+			cur.WriteRune(c)
+			if c == '\'' {
+				inString = false
+			}
+		case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
+			inLineComment = true
+			cur.WriteRune(c)
+		case c == '\'':
+			inString = true
+			cur.WriteRune(c)
+		case c == ';':
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				out = append(out, s)
+			}
+			cur.Reset()
+		default:
+			cur.WriteRune(c)
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
+	}
+	return out
+}
+
+// schemaMigrationsDDL is the bootstrap table tracking applied migrations,
+// rendered per dialect (the auto-increment/serial styles differ enough that
+// a single canonical statement isn't worth it for one small table).
+func schemaMigrationsDDL(dialectName string) string {
+	switch dialectName {
+	case "postgres":
+		return `CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY, applied_time BIGINT NOT NULL)`
+	case "mysql":
+		return `CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY, applied_time BIGINT NOT NULL) ENGINE=InnoDB`
+	default: // sqlite
+		return `CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY, applied_time INTEGER NOT NULL)`
+	}
+}
+
+// Migrate applies all pending migrations for d.Dialect, each in its own
+// transaction.
 func (d *DB) Migrate(ctx context.Context) error {
-	if _, err := d.Writer.ExecContext(ctx,
-		`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_time INTEGER NOT NULL)`); err != nil {
+	name := d.Dialect.Name()
+	if _, err := d.Writer.ExecContext(ctx, schemaMigrationsDDL(name)); err != nil {
 		return err
 	}
-	ms, err := loadMigrations()
+	ms, err := loadMigrations(name)
 	if err != nil {
 		return err
 	}
@@ -82,6 +151,9 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	rows.Close()
 
+	insertVersion := d.Dialect.Rebind(
+		`INSERT INTO schema_migrations (version, applied_time) VALUES (?, ?)`)
+
 	for _, m := range ms {
 		if applied[m.version] {
 			continue
@@ -90,13 +162,13 @@ func (d *DB) Migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %s: %w", m.name, err)
+		for _, stmt := range splitStatements(m.sql) {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("migration %s: %w", m.name, err)
+			}
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO schema_migrations (version, applied_time) VALUES (?, ?)`,
-			m.version, time.Now().UnixMilli()); err != nil {
+		if _, err := tx.ExecContext(ctx, insertVersion, m.version, time.Now().UnixMilli()); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("migration %s: record: %w", m.name, err)
 		}

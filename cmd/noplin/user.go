@@ -23,7 +23,7 @@ func openStore(cfgPath string) (store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := db.Open(cfg.DBPath())
+	d, err := db.Open(cfg)
 	if err != nil {
 		return nil, err
 	}

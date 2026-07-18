@@ -1,38 +1,41 @@
-package sqldb
+// Package storetest is a backend-agnostic conformance suite for
+// store.Store. Each backend package (e.g. internal/store/sqldb) provides a
+// factory that builds a fresh, empty store.Store against its target
+// database, and calls storetest.RunConformance to exercise every store.Q
+// method the same way regardless of the underlying driver.
+package storetest
 
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
-	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
 )
 
-func newTestStore(t *testing.T) *Store {
-	t.Helper()
-	d, err := db.Open(filepath.Join(t.TempDir(), "test.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.Migrate(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	s := New(d)
-	t.Cleanup(func() { s.Close() })
-	return s
+// RunConformance exercises every store.Q method against the store.Store
+// returned by newStore. newStore is called once per subtest and must return
+// a store.Store backed by a fresh (or at least empty-of-conflicting-rows)
+// database; it is responsible for registering its own cleanup via
+// t.Cleanup, including closing the store.
+func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
+	t.Run("UserCRUD", func(t *testing.T) { testUserCRUD(t, newStore(t)) })
+	t.Run("SessionLifecycle", func(t *testing.T) { testSessionLifecycle(t, newStore(t)) })
+	t.Run("ItemCRUDAndMeta", func(t *testing.T) { testItemCRUDAndMeta(t, newStore(t)) })
+	t.Run("ChangesOrderingAndPrune", func(t *testing.T) { testChangesOrderingAndPrune(t, newStore(t)) })
+	t.Run("LocksUpsertAndExpiry", func(t *testing.T) { testLocksUpsertAndExpiry(t, newStore(t)) })
+	t.Run("WriteTxRollback", func(t *testing.T) { testWriteTxRollback(t, newStore(t)) })
 }
 
-func mustWrite(t *testing.T, s *Store, fn func(store.Q) error) {
+func mustWrite(t *testing.T, s store.Store, fn func(store.Q) error) {
 	t.Helper()
 	if err := s.WriteTx(context.Background(), fn); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func testUser(t *testing.T, s *Store) *model.User {
+func testUser(t *testing.T, s store.Store) *model.User {
 	t.Helper()
 	u := &model.User{
 		ID: model.NewID(), Email: "a@example.com", PasswordHash: "x",
@@ -42,12 +45,11 @@ func testUser(t *testing.T, s *Store) *model.User {
 	return u
 }
 
-func TestUserCRUD(t *testing.T) {
-	s := newTestStore(t)
+func testUserCRUD(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 
-	got, err := s.Read().UserByEmail(ctx, "A@EXAMPLE.COM") // NOCASE collation
+	got, err := s.Read().UserByEmail(ctx, "A@EXAMPLE.COM") // case-insensitive lookup
 	if err != nil || got == nil || got.ID != u.ID {
 		t.Fatalf("UserByEmail case-insensitive lookup failed: %+v err=%v", got, err)
 	}
@@ -72,10 +74,14 @@ func TestUserCRUD(t *testing.T) {
 	if missing, err := s.Read().UserByEmail(ctx, "nobody@example.com"); err != nil || missing != nil {
 		t.Fatalf("missing user should be (nil, nil), got %+v, %v", missing, err)
 	}
+
+	users, err := s.Read().ListUsers(ctx)
+	if err != nil || len(users) != 1 {
+		t.Fatalf("ListUsers: %+v err=%v", users, err)
+	}
 }
 
-func TestSessionLifecycle(t *testing.T) {
-	s := newTestStore(t)
+func testSessionLifecycle(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 
@@ -99,10 +105,16 @@ func TestSessionLifecycle(t *testing.T) {
 	if got, _ := s.Read().SessionByID(ctx, sess.ID); got != nil {
 		t.Fatal("session should be gone")
 	}
+
+	sess2 := &model.Session{ID: model.NewID(), UserID: u.ID, Kind: model.SessionWeb, CreatedTime: 200, UpdatedTime: 200}
+	mustWrite(t, s, func(q store.Q) error { return q.CreateSession(ctx, sess2) })
+	mustWrite(t, s, func(q store.Q) error { return q.DeleteSession(ctx, sess2.ID) })
+	if got, _ := s.Read().SessionByID(ctx, sess2.ID); got != nil {
+		t.Fatal("explicitly deleted session should be gone")
+	}
 }
 
-func TestItemCRUDAndMeta(t *testing.T) {
-	s := newTestStore(t)
+func testItemCRUDAndMeta(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 
@@ -135,6 +147,11 @@ func TestItemCRUDAndMeta(t *testing.T) {
 		t.Fatalf("ItemByJopID: %+v err=%v", byJop, err)
 	}
 
+	byType, err := s.Read().ItemMetasByJopType(ctx, u.ID, model.JopNote)
+	if err != nil || len(byType) != 1 || byType[0].ID != it.ID {
+		t.Fatalf("ItemMetasByJopType: %+v err=%v", byType, err)
+	}
+
 	// Prefix listing must escape LIKE wildcards.
 	mustWrite(t, s, func(q store.Q) error {
 		return q.CreateItem(ctx, &model.Item{ID: model.NewID(), UserID: u.ID, Name: ".resource/xyz", Content: []byte("r"), ContentSize: 1, CreatedTime: 1, UpdatedTime: 1})
@@ -147,14 +164,29 @@ func TestItemCRUDAndMeta(t *testing.T) {
 		t.Fatalf("wildcard must be escaped, got %d rows", len(metas))
 	}
 
+	all, err := s.Read().ListItemMetas(ctx, u.ID)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListItemMetas: %+v err=%v", all, err)
+	}
+
+	mustWrite(t, s, func(q store.Q) error {
+		it.Content = []byte("updated")
+		it.ContentSize = 7
+		it.UpdatedTime = 2
+		return q.UpdateItem(ctx, it)
+	})
+	updated, err := s.Read().ItemByName(ctx, u.ID, it.Name)
+	if err != nil || updated == nil || string(updated.Content) != "updated" {
+		t.Fatalf("update not persisted: %+v err=%v", updated, err)
+	}
+
 	mustWrite(t, s, func(q store.Q) error { return q.DeleteItem(ctx, u.ID, it.Name) })
 	if got, _ := s.Read().ItemByName(ctx, u.ID, it.Name); got != nil {
 		t.Fatal("item should be deleted")
 	}
 }
 
-func TestChangesOrderingAndPrune(t *testing.T) {
-	s := newTestStore(t)
+func testChangesOrderingAndPrune(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 
@@ -201,8 +233,7 @@ func TestChangesOrderingAndPrune(t *testing.T) {
 	}
 }
 
-func TestLocksUpsertAndExpiry(t *testing.T) {
-	s := newTestStore(t)
+func testLocksUpsertAndExpiry(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 
@@ -227,6 +258,15 @@ func TestLocksUpsertAndExpiry(t *testing.T) {
 		t.Fatal("expired locks must be filtered by activeSince")
 	}
 
+	// DeleteLocksBefore removes stale locks for other client ids without
+	// touching the one still active.
+	l3 := &model.Lock{ID: model.NewID(), UserID: u.ID, Type: model.LockSync, ClientType: model.ClientMobile, ClientID: "c2", UpdatedTime: 50}
+	mustWrite(t, s, func(q store.Q) error { return q.UpsertLock(ctx, l3) })
+	mustWrite(t, s, func(q store.Q) error { return q.DeleteLocksBefore(ctx, u.ID, 100) })
+	if locks, _ := s.Read().Locks(ctx, u.ID, 0); len(locks) != 1 || locks[0].ClientID != "c1" {
+		t.Fatalf("DeleteLocksBefore should only remove the stale lock: %+v", locks)
+	}
+
 	mustWrite(t, s, func(q store.Q) error {
 		return q.DeleteLock(ctx, u.ID, model.LockSync, model.ClientDesktop, "c1")
 	})
@@ -235,8 +275,7 @@ func TestLocksUpsertAndExpiry(t *testing.T) {
 	}
 }
 
-func TestWriteTxRollback(t *testing.T) {
-	s := newTestStore(t)
+func testWriteTxRollback(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	u := testUser(t, s)
 

@@ -25,7 +25,7 @@ func cmdBackup(args []string) error {
 		return err
 	}
 
-	d, err := db.Open(cfg.DBPath())
+	d, err := db.Open(cfg)
 	if err != nil {
 		return err
 	}

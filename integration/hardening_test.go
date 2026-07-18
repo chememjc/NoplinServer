@@ -50,7 +50,7 @@ func mustSync(t *testing.T, c *JoplinCLI, label string) string {
 // under WAL) for direct assertions about stored state.
 func openServerDB(t *testing.T, h *Harness) *db.DB {
 	t.Helper()
-	d, err := db.Open(filepath.Join(h.DataDir, "noplin.sqlite"))
+	d, err := db.OpenSQLite(filepath.Join(h.DataDir, "noplin.sqlite"))
 	if err != nil {
 		t.Fatalf("open server db: %v", err)
 	}
