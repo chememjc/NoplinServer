@@ -71,6 +71,10 @@ type Q interface {
 	DeleteItemByID(ctx context.Context, id string) error
 	ItemMetasByPrefix(ctx context.Context, userID, prefix string, limit, offset int) ([]model.Item, error)
 	ItemMetasByJopType(ctx context.Context, userID string, jopType int) ([]model.Item, error)
+	// ItemMetasByJopParent returns the metas of items whose jop_parent_id equals
+	// parentJopID, access-scoped through user_items, ordered by name. Backs the
+	// folder-subtree walk used by scoped JEX export.
+	ItemMetasByJopParent(ctx context.Context, userID, parentJopID string) ([]model.Item, error)
 	ItemByJopID(ctx context.Context, userID, jopID string) (*model.Item, error)
 	ListItemMetas(ctx context.Context, userID string) ([]model.Item, error)
 	ItemMetasByShareID(ctx context.Context, shareID string) ([]model.Item, error)

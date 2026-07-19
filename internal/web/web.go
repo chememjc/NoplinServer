@@ -33,6 +33,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuin/goldmark"
@@ -106,6 +107,11 @@ type Handler struct {
 	// twoFAKey signs the pending-2FA challenge cookie. Random per process, so
 	// a restart simply forces re-entry of the password.
 	twoFAKey []byte
+	// exportMu guards exporting, a set of user ids with a JEX export currently
+	// streaming. One export per user at a time keeps a single account from
+	// spawning many concurrent full-archive streams.
+	exportMu  sync.Mutex
+	exporting map[string]bool
 }
 
 // New builds the web UI handler. backupNow may be nil (hides the backup page);
@@ -161,6 +167,7 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 		trust:     trust,
 		settings:  set,
 		audit:     auditLog,
+		exporting: make(map[string]bool),
 	}
 	if u, err := url.Parse(cfg.BaseURL); err == nil {
 		h.baseHost = u.Host
@@ -202,6 +209,8 @@ func (h *Handler) featureEnabled(name string) bool {
 		return h.settings.Bool(settings.FeatureFolderSharing, h.cfg.Features.FolderSharing)
 	case "web_jex_import":
 		return h.settings.Bool(settings.FeatureWebJEXImport, h.cfg.Features.WebJEXImport)
+	case "web_jex_export":
+		return h.settings.Bool(settings.FeatureWebJEXExport, h.cfg.Features.WebJEXExport)
 	case "metrics":
 		return h.settings.Bool(settings.FeatureMetrics, h.cfg.Metrics.Enabled)
 	default:
@@ -287,6 +296,14 @@ func (h *Handler) routes() {
 	// Web JEX import: any logged-in user, into their own account (gated).
 	h.mux.HandleFunc("GET /import", h.authed(h.handleImportForm))
 	h.mux.HandleFunc("POST /import", h.authed(h.handleImport))
+
+	// Web JEX export: any logged-in user, out of their own account (gated).
+	// The manifest/item endpoints feed a later-phase browser-side decrypted
+	// export; the server stays key-blind, handing out only stored bytes.
+	h.mux.HandleFunc("GET /export", h.authed(h.handleExportForm))
+	h.mux.HandleFunc("POST /export.jex", h.authed(h.handleExport))
+	h.mux.HandleFunc("GET /export/manifest", h.authed(h.handleExportManifest))
+	h.mux.HandleFunc("GET /export/item", h.authed(h.handleExportItem))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +358,7 @@ func webRouteClass(path string) string {
 		return "shares"
 	case strings.HasPrefix(path, "/account"):
 		return "account"
-	case path == "/import" || path == "/export.jex":
+	case path == "/import" || strings.HasPrefix(path, "/export"):
 		return "transfer"
 	default:
 		return "other"
@@ -470,6 +487,7 @@ type pageData struct {
 	TwoFA     bool // 2FA globally available
 	SMTP      bool // email features available
 	WebImport bool // web JEX import available
+	WebExport bool // web JEX export available
 	Data      any
 }
 
@@ -509,6 +527,7 @@ func parseTemplates() map[string]*template.Template {
 		"admin_users.html", "admin_backup.html", "error.html",
 		"account.html", "twofa_codes.html", "forgot.html", "reset.html",
 		"admin_settings.html", "admin_database.html", "admin_audit.html", "import.html",
+		"export.html",
 	}
 	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
@@ -530,7 +549,7 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	}
 	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
 		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp"),
-		WebImport: h.featureEnabled("web_jex_import")}
+		WebImport: h.featureEnabled("web_jex_import"), WebExport: h.featureEnabled("web_jex_export")}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

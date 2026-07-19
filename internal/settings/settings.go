@@ -24,6 +24,7 @@ const (
 	FeaturePublishing        = "feature.publishing"
 	FeatureFolderSharing     = "feature.folder_sharing"
 	FeatureWebJEXImport      = "feature.web_jex_import"
+	FeatureWebJEXExport      = "feature.web_jex_export"
 	FeatureMetrics           = "feature.metrics"
 	QuotaDefaultMaxTotalSize = "quota.default_max_total_size"
 )

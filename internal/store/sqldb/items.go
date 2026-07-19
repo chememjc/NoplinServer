@@ -135,6 +135,15 @@ func (q *queries) ItemMetasByJopType(ctx context.Context, userID string, jopType
 		userID, jopType)
 }
 
+// ItemMetasByJopParent returns metas of the items directly parented at
+// parentJopID, access-scoped through user_items. Used by the subtree walk that
+// backs scoped JEX export.
+func (q *queries) ItemMetasByJopParent(ctx context.Context, userID, parentJopID string) ([]model.Item, error) {
+	return q.scanItems(ctx,
+		`SELECT `+itemMetaColsT+itemJoin+` WHERE items.jop_parent_id = ? ORDER BY items.name`,
+		userID, parentJopID)
+}
+
 func (q *queries) ItemByJopID(ctx context.Context, userID, jopID string) (*model.Item, error) {
 	return scanItem(q.queryRow(ctx,
 		`SELECT `+itemColsT+itemJoin+` WHERE items.jop_id = ? LIMIT 1`, userID, jopID))

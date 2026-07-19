@@ -37,6 +37,7 @@ const (
 	QuotaChange     = "quota.change"
 	MigrationRun    = "db.migration"
 	JEXImport       = "jex.import"
+	JEXExport       = "jex.export"
 	SetupConfigured = "setup.configured"
 )
 

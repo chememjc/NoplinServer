@@ -53,6 +53,7 @@ type Features struct {
 	Publishing    bool `toml:"publishing"`
 	FolderSharing bool `toml:"folder_sharing"`
 	WebJEXImport  bool `toml:"web_jex_import"`
+	WebJEXExport  bool `toml:"web_jex_export"`
 }
 
 // Metrics configures the Prometheus endpoint, served on its own listener so it
@@ -149,7 +150,7 @@ func Default() Config {
 			Driver:   "sqlite",
 			MaxConns: 20,
 		},
-		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true},
+		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true, WebJEXExport: true},
 		Metrics:  Metrics{Enabled: false, Listen: "127.0.0.1:9101"},
 		Quota:    Quota{DefaultMaxTotalSize: 0},
 		Setup:    Setup{RequireWizard: false},
@@ -347,6 +348,7 @@ func applyEnv(c *Config) {
 	boolean("NOPLIN_FEATURES_PUBLISHING", &c.Features.Publishing)
 	boolean("NOPLIN_FEATURES_FOLDER_SHARING", &c.Features.FolderSharing)
 	boolean("NOPLIN_FEATURES_WEB_JEX_IMPORT", &c.Features.WebJEXImport)
+	boolean("NOPLIN_FEATURES_WEB_JEX_EXPORT", &c.Features.WebJEXExport)
 	boolean("NOPLIN_METRICS_ENABLED", &c.Metrics.Enabled)
 	str("NOPLIN_METRICS_LISTEN", &c.Metrics.Listen)
 	str("NOPLIN_METRICS_TOKEN", &c.Metrics.Token)
