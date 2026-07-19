@@ -78,27 +78,76 @@ func TestCreateFolderShareRootOnlyAndIdempotent(t *testing.T) {
 
 	// Non-root folder cannot be shared.
 	makeItem(t, st, owner, "sub", "subjop", "", model.JopFolder, "parentjop")
-	if _, err := shares.CreateFolderShare(ctx, owner, "subjop"); !errors.Is(err, ErrShareNotAllowed) {
+	if _, err := shares.CreateFolderShare(ctx, owner, "subjop", ""); !errors.Is(err, ErrShareNotAllowed) {
 		t.Fatalf("non-root share err = %v, want ErrShareNotAllowed", err)
 	}
 
 	// Missing folder is not found.
-	if _, err := shares.CreateFolderShare(ctx, owner, "nope"); !errors.Is(err, ErrNotFound) {
+	if _, err := shares.CreateFolderShare(ctx, owner, "nope", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing folder err = %v, want ErrNotFound", err)
 	}
 
 	// Root folder shares, idempotently.
 	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
-	s1, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	s1, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	s2, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s1.ID != s2.ID {
 		t.Fatal("re-sharing should return the existing share")
+	}
+}
+
+// TestCreateFolderShareMasterKeyID covers master_key_id persistence:
+// it's set on first creation, updated by a re-share carrying a new non-empty
+// value, and never cleared by a re-share carrying an empty value.
+func TestCreateFolderShareMasterKeyID(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+
+	s1, err := shares.CreateFolderShare(ctx, owner, "folderjop", "mk1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.MasterKeyID != "mk1" {
+		t.Fatalf("master_key_id = %q, want mk1", s1.MasterKeyID)
+	}
+
+	// Re-sharing with a different non-empty master_key_id updates it.
+	s2, err := shares.CreateFolderShare(ctx, owner, "folderjop", "mk2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.ID != s1.ID {
+		t.Fatal("re-sharing should return the existing share")
+	}
+	if s2.MasterKeyID != "mk2" {
+		t.Fatalf("master_key_id after update = %q, want mk2", s2.MasterKeyID)
+	}
+
+	// Re-sharing with an empty master_key_id does not clear the stored one.
+	s3, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.MasterKeyID != "mk2" {
+		t.Fatalf("master_key_id after empty re-share = %q, want mk2 (unchanged)", s3.MasterKeyID)
+	}
+
+	// Persisted, not just in-memory: a fresh read reflects the same value.
+	stored, err := st.Read().ShareByID(ctx, s1.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("reload share: %v", err)
+	}
+	if stored.MasterKeyID != "mk2" {
+		t.Fatalf("stored master_key_id = %q, want mk2", stored.MasterKeyID)
 	}
 }
 
@@ -109,7 +158,7 @@ func TestAddRecipientValidation(t *testing.T) {
 	other := itemsTestUser(t, st, 0)
 	shares := NewShares(st)
 	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
-	share, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	share, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,10 +280,13 @@ func TestPublicKeyForEmail(t *testing.T) {
 	st := itemsTestStore(t)
 	ctx := context.Background()
 	owner := itemsTestUser(t, st, 0)
+	other := itemsTestUser(t, st, 0)
 	shares := NewShares(st)
 
-	// info.json with a ppk public key.
-	info := []byte(`{"version":3,"ppk":{"value":{"id":"k1","publicKey":"PUBKEYDATA"}}}`)
+	// info.json with a ppk: id/keySize/publicKey, per the ppk.value shape the
+	// client itself writes (services/e2ee/ppk/ppk.js generateKeyPairWithAlgorithm).
+	const ppkID = "abcdefghijklmnopqrstuvwxyz012345" // 32-char nanoid-shaped id
+	info := []byte(`{"version":3,"ppk":{"value":{"id":"` + ppkID + `","keySize":2048,"publicKey":"-----BEGIN PUBLIC KEY-----\nFAKE\n-----END PUBLIC KEY-----"}}}`)
 	mustWriteSvc(t, st, func(q store.Q) error {
 		it := &model.Item{ID: model.NewID(), UserID: owner.ID, Name: "info.json",
 			Content: info, ContentSize: int64(len(info)), CreatedTime: 1, UpdatedTime: 1}
@@ -245,16 +297,40 @@ func TestPublicKeyForEmail(t *testing.T) {
 		return err
 	})
 
-	id, pub, err := shares.PublicKeyForEmail(ctx, owner.Email)
+	ppk, err := shares.PublicKeyForEmail(ctx, owner.Email)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != owner.ID || pub != "PUBKEYDATA" {
-		t.Fatalf("got id=%q pub=%q", id, pub)
+	// The response's id must be the ppk's own id (not the account id) since
+	// the client stamps it into the sealed master-key JSON as ppkId and the
+	// recipient's client refuses to unseal on a mismatch.
+	if ppk.UserID != owner.ID {
+		t.Fatalf("got userID=%q, want %q", ppk.UserID, owner.ID)
+	}
+	if ppk.PpkID != ppkID {
+		t.Fatalf("got ppkID=%q, want %q", ppk.PpkID, ppkID)
+	}
+	if ppk.KeySize != 2048 {
+		t.Fatalf("got keySize=%d, want 2048", ppk.KeySize)
+	}
+	if ppk.PublicKey != "-----BEGIN PUBLIC KEY-----\nFAKE\n-----END PUBLIC KEY-----" {
+		t.Fatalf("got publicKey=%q", ppk.PublicKey)
+	}
+
+	// User with no info.json/ppk: today's empty best-effort behavior.
+	empty, err := shares.PublicKeyForEmail(ctx, other.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.UserID != other.ID {
+		t.Fatalf("got userID=%q, want %q", empty.UserID, other.ID)
+	}
+	if empty.PpkID != "" || empty.PublicKey != "" || empty.KeySize != 0 {
+		t.Fatalf("got non-empty ppk for user without one: %+v", empty)
 	}
 
 	// Unknown email is not found.
-	if _, _, err := shares.PublicKeyForEmail(ctx, "no@one.here"); !errors.Is(err, ErrNotFound) {
+	if _, err := shares.PublicKeyForEmail(ctx, "no@one.here"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown email err = %v, want ErrNotFound", err)
 	}
 }

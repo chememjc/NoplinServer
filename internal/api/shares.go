@@ -36,6 +36,7 @@ type shareCreateRequest struct {
 	Password    string `json:"password"`
 	ExpiresTime int64  `json:"expires_time"`
 	Recursive   bool   `json:"recursive"`
+	MasterKeyID string `json:"master_key_id"`
 }
 
 // handleShareCreate: POST /api/shares. A folder_id creates a collaborative
@@ -52,7 +53,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, user 
 	)
 	switch {
 	case req.FolderID != "":
-		share, err = s.shares.CreateFolderShare(r.Context(), user, req.FolderID)
+		share, err = s.shares.CreateFolderShare(r.Context(), user, req.FolderID, req.MasterKeyID)
 	case req.NoteID != "":
 		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime)
 	default:
@@ -222,14 +223,19 @@ func (s *Server) handleShareUserDelete(w http.ResponseWriter, r *http.Request, u
 }
 
 // handleUserPublicKey: GET /api/users/{email}/public_key. Returns the user's
-// published public key (from their info.json), for sealing folder-share keys.
+// published ppk (from their info.json), for sealing folder-share keys. The
+// response's "id" is the ppk's own id, not the user's account id: the client
+// stamps it into the sealed master-key JSON as ppkId and rejects unsealing
+// when it doesn't match the recipient's real ppk id.
 func (s *Server) handleUserPublicKey(w http.ResponseWriter, r *http.Request, _ *model.User) {
-	id, publicKey, err := s.shares.PublicKeyForEmail(r.Context(), r.PathValue("email"))
+	ppk, err := s.shares.PublicKeyForEmail(r.Context(), r.PathValue("email"))
 	if err != nil {
 		s.writeError(w, r, mapServiceErr(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "publicKey": publicKey})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": ppk.PpkID, "keySize": ppk.KeySize, "publicKey": ppk.PublicKey,
+	})
 }
 
 // decodeJSON reads a JSON request body into v. An empty body is treated as an

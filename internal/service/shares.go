@@ -53,9 +53,13 @@ type ShareInfo struct {
 	Recipients  []ShareUserView
 }
 
-// CreateFolderShare shares a root folder. It is idempotent: re-sharing returns
-// the existing share. Only a root folder (JopParentID == "") may be shared.
-func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folderJopID string) (*model.Share, error) {
+// CreateFolderShare shares a root folder. It is idempotent: re-sharing
+// returns the existing share. Only a root folder (JopParentID == "") may be
+// shared. masterKeyID (the E2EE folder key id, empty for unencrypted folders)
+// is stored on the share; re-sharing with a non-empty masterKeyID that
+// differs from the stored one updates it, but an empty masterKeyID never
+// clears a previously stored value.
+func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folderJopID, masterKeyID string) (*model.Share, error) {
 	var out *model.Share
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
 		item, err := q.ItemByJopID(ctx, owner.ID, folderJopID)
@@ -76,13 +80,20 @@ func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folde
 			return err
 		}
 		if existing != nil {
+			if masterKeyID != "" && masterKeyID != existing.MasterKeyID {
+				existing.MasterKeyID = masterKeyID
+				existing.UpdatedTime = s.now()
+				if err := q.UpdateShare(ctx, existing); err != nil {
+					return err
+				}
+			}
 			out = existing
 			return nil
 		}
 		now := s.now()
 		share := &model.Share{
 			ID: model.NewID(), OwnerID: owner.ID, ItemID: item.ID, Type: model.ShareFolder,
-			FolderID: folderJopID, CreatedTime: now, UpdatedTime: now,
+			FolderID: folderJopID, MasterKeyID: masterKeyID, CreatedTime: now, UpdatedTime: now,
 		}
 		if err := q.CreateShare(ctx, share); err != nil {
 			return err
@@ -499,41 +510,58 @@ func (s *Shares) PublicNoteShare(ctx context.Context, shareID string) (*model.Sh
 	return share, nil
 }
 
-// PublicKeyForEmail returns the user id and published public key (from their
-// info.json item's ppk, best-effort) for the given email. A missing user is
-// ErrNotFound; a missing/unparseable key yields an empty publicKey.
-func (s *Shares) PublicKeyForEmail(ctx context.Context, email string) (userID, publicKey string, err error) {
+// RecipientPpk is a user's published public-key-pair (ppk), as read from their
+// info.json item. The client stamps PpkID into the sealed master-key JSON and
+// loads the key with KeySize, so both must be the ppk's own values, not the
+// user's account id.
+type RecipientPpk struct {
+	UserID    string
+	PpkID     string
+	KeySize   int
+	PublicKey string
+}
+
+// PublicKeyForEmail returns the user's published ppk (from their info.json
+// item, best-effort) for the given email. A missing user is ErrNotFound; a
+// missing/unparseable ppk yields zero-valued PpkID/KeySize/PublicKey.
+func (s *Shares) PublicKeyForEmail(ctx context.Context, email string) (RecipientPpk, error) {
 	q := s.st.Read()
 	u, err := q.UserByEmail(ctx, email)
 	if err != nil {
-		return "", "", err
+		return RecipientPpk{}, err
 	}
 	if u == nil {
-		return "", "", fmt.Errorf("%w: no user with email %q", ErrNotFound, email)
+		return RecipientPpk{}, fmt.Errorf("%w: no user with email %q", ErrNotFound, email)
 	}
 	content, err := q.ItemContentByOwnerName(ctx, u.ID, "info.json")
 	if err != nil {
-		return "", "", err
+		return RecipientPpk{}, err
 	}
-	return u.ID, extractPublicKey(content), nil
+	ppk := extractPublicKey(content)
+	ppk.UserID = u.ID
+	return ppk, nil
 }
 
 // extractPublicKey best-effort parses a Joplin info.json blob and returns the
-// public half of the user's published key pair (info.json -> ppk.value.publicKey).
-// Any absence or parse failure yields "".
-func extractPublicKey(content []byte) string {
+// user's published key pair (info.json -> ppk.value.{id,keySize,publicKey}).
+// Any absence or parse failure yields a zero-valued RecipientPpk.
+func extractPublicKey(content []byte) RecipientPpk {
 	if len(content) == 0 {
-		return ""
+		return RecipientPpk{}
 	}
 	var info struct {
 		PPK struct {
 			Value struct {
+				ID        string `json:"id"`
+				KeySize   int    `json:"keySize"`
 				PublicKey string `json:"publicKey"`
 			} `json:"value"`
 		} `json:"ppk"`
 	}
 	if err := json.Unmarshal(content, &info); err != nil {
-		return ""
+		return RecipientPpk{}
 	}
-	return info.PPK.Value.PublicKey
+	return RecipientPpk{
+		PpkID: info.PPK.Value.ID, KeySize: info.PPK.Value.KeySize, PublicKey: info.PPK.Value.PublicKey,
+	}
 }

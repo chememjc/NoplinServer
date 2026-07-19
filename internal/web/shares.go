@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
 )
 
@@ -91,13 +93,33 @@ func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, us
 
 func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID); err != nil {
+	masterKeyID := h.folderMasterKeyID(r.Context(), user.ID, jopID)
+	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID); err != nil {
 		h.shareError(w, r, err, "/notebooks?folder="+jopID)
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareCreate, jopID, "folder", h.clientIP(r))
 	h.setFlash(w, "Notebook shared.")
 	http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+}
+
+// folderMasterKeyID best-effort reads a root folder item's master_key_id prop
+// for a web-initiated share, so E2EE folders shared from the browser carry
+// their key id like client-created shares do. Encrypted folders' props tail
+// isn't readable server-side, so this returns "" for them (browser-side
+// sharing of an already-encrypted folder is a later phase); unencrypted
+// folders with no master_key_id prop also yield "".
+func (h *Handler) folderMasterKeyID(ctx context.Context, userID, jopID string) string {
+	it, err := h.st.Read().ItemByJopID(ctx, userID, jopID)
+	if err != nil || it == nil || it.JopEncryptionApplied {
+		return ""
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		return ""
+	}
+	v, _ := doc.GetProp("master_key_id")
+	return v
 }
 
 func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
