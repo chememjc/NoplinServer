@@ -1,0 +1,11 @@
+{{define "body"}}
+<h1>Recovery codes</h1>
+<div class="card">
+  <p><strong>Save these codes now.</strong> Each can be used once to sign in if you lose access to your authenticator app. They will not be shown again.</p>
+  <ul class="codes">
+    {{range .Data}}<li><code>{{.}}</code></li>{{end}}
+  </ul>
+  <p class="muted">Store them somewhere safe (a password manager, or printed and locked away).</p>
+  <a href="/account">Done</a>
+</div>
+{{end}}

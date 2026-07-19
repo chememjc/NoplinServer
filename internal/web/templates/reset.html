@@ -1,0 +1,16 @@
+{{define "body"}}
+<div class="card auth">
+  <h1>Reset password</h1>
+  {{if .Data.Error}}<p class="error">{{.Data.Error}}</p>{{end}}
+  {{if .Data.Token}}
+    <form method="post" action="/reset/{{.Data.Token}}">
+      <label>New password
+        <input type="password" name="password" autocomplete="new-password" minlength="8" required autofocus>
+      </label>
+      <button type="submit">Set new password</button>
+    </form>
+  {{else}}
+    <p><a href="/forgot">Request a new reset link</a></p>
+  {{end}}
+</div>
+{{end}}

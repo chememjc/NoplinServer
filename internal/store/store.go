@@ -25,6 +25,18 @@ type Q interface {
 	UpdateUser(ctx context.Context, u *model.User) error
 	ListUsers(ctx context.Context) ([]model.User, error)
 
+	// Two-factor recovery codes (bcrypt-hashed, one-time).
+	CreateRecoveryCodes(ctx context.Context, codes []model.RecoveryCode) error
+	RecoveryCodesByUser(ctx context.Context, userID string) ([]model.RecoveryCode, error)
+	MarkRecoveryCodeUsed(ctx context.Context, id string) error
+	DeleteRecoveryCodesByUser(ctx context.Context, userID string) error
+
+	// Password-reset tokens (single-use, expiring).
+	CreatePasswordResetToken(ctx context.Context, t *model.PasswordResetToken) error
+	PasswordResetTokenByHash(ctx context.Context, hash string) (*model.PasswordResetToken, error)
+	MarkPasswordResetTokenUsed(ctx context.Context, id string) error
+	DeletePasswordResetTokensByUser(ctx context.Context, userID string) error
+
 	// Sessions
 	CreateSession(ctx context.Context, s *model.Session) error
 	SessionByID(ctx context.Context, id string) (*model.Session, error)

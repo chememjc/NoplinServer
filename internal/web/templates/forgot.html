@@ -1,0 +1,21 @@
+{{define "body"}}
+<div class="card auth">
+  <h1>Forgot password</h1>
+  {{if .Data.Unconfigured}}
+    <p class="muted">Password reset by email is not configured on this server. Please contact your administrator to reset your password.</p>
+    <p><a href="/login">Back to sign in</a></p>
+  {{else if .Data.Sent}}
+    <p>If an account exists for that address, a password reset link has been sent. Check your email.</p>
+    <p><a href="/login">Back to sign in</a></p>
+  {{else}}
+    <p>Enter your account email and we'll send you a link to reset your password.</p>
+    <form method="post" action="/forgot">
+      <label>Email
+        <input type="email" name="email" autocomplete="username" required autofocus>
+      </label>
+      <button type="submit">Send reset link</button>
+    </form>
+    <p class="muted"><a href="/login">Back to sign in</a></p>
+  {{end}}
+</div>
+{{end}}

@@ -35,7 +35,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	email := r.PostFormValue("email")
 	password := r.PostFormValue("password")
-	sess, _, err := h.auth.Login(r.Context(), email, password, model.SessionWeb)
+	user, err := h.auth.VerifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, service.ErrBadCredentials) {
 			h.renderLoginError(w, r, "Invalid email or password.")
@@ -45,6 +45,27 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 2FA gate: if the user has TOTP enabled, defer the session and run a
+	// second-factor challenge. The password check is remembered only via the
+	// short-lived signed pending cookie.
+	if h.featureEnabled("twofa") && user.TOTPEnabled {
+		h.setPending2FA(w, user.ID)
+		http.Redirect(w, r, "/login/2fa", http.StatusSeeOther)
+		return
+	}
+
+	h.completeWebLogin(w, r, user)
+}
+
+// completeWebLogin issues the real web session cookie and lands the user in
+// the app. Shared by password-only and post-2FA login.
+func (h *Handler) completeWebLogin(w http.ResponseWriter, r *http.Request, user *model.User) {
+	sess, err := h.auth.CreateSession(r.Context(), user, model.SessionWeb)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.clearPending2FA(w)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    sess.ID,

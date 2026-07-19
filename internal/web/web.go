@@ -20,14 +20,19 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"html/template"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yuin/goldmark"
@@ -36,6 +41,7 @@ import (
 	"github.com/yuin/goldmark/util"
 
 	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
@@ -50,6 +56,14 @@ var staticFS embed.FS
 const sessionCookie = "noplin_session"
 const flashCookie = "noplin_flash"
 
+// pending2FACookie carries the signed, short-lived state between a correct
+// password and the TOTP challenge on the web login flow.
+const pending2FACookie = "noplin_2fa"
+
+// pending2FATTL bounds how long the 2FA challenge stays valid after a correct
+// password.
+const pending2FATTL = 5 * time.Minute
+
 // Content-Security-Policy for all HTML responses. script-src falls back to
 // default-src 'self' (no inline scripts; app.js and the vendored EasyMDE load
 // from /static). style-src additionally allows 'unsafe-inline' because
@@ -63,6 +77,8 @@ type Handler struct {
 	auth      *service.Auth
 	items     *service.Items
 	shares    *service.Shares
+	twofa     *service.TwoFA
+	mailer    email.Sender
 	log       *slog.Logger
 	mux       *http.ServeMux
 	templates map[string]*template.Template
@@ -74,17 +90,24 @@ type Handler struct {
 	// unlockKey signs the short-lived per-share "unlocked" cookie for
 	// password-protected publish links. Random per process.
 	unlockKey []byte
+	// twoFAKey signs the pending-2FA challenge cookie. Random per process, so
+	// a restart simply forces re-entry of the password.
+	twoFAKey []byte
 }
 
 // New builds the web UI handler. backupNow may be nil (hides the backup page);
-// shares is the sharing/publishing control plane (must be non-nil).
-func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
+// shares is the sharing/publishing control plane (must be non-nil). twofa is
+// the 2FA service (must be non-nil). mailer may be nil when SMTP is disabled;
+// email-backed features (password reset) then report themselves unconfigured.
+func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, twofa *service.TwoFA, mailer email.Sender, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
 	h := &Handler{
 		cfg:       cfg,
 		st:        st,
 		auth:      auth,
 		items:     items,
 		shares:    shares,
+		twofa:     twofa,
+		mailer:    mailer,
 		log:       log,
 		mux:       http.NewServeMux(),
 		templates: parseTemplates(),
@@ -105,8 +128,26 @@ func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.I
 	if _, err := rand.Read(h.unlockKey); err != nil {
 		panic(err) // crypto/rand failure is not recoverable
 	}
+	h.twoFAKey = make([]byte, 32)
+	if _, err := rand.Read(h.twoFAKey); err != nil {
+		panic(err) // crypto/rand failure is not recoverable
+	}
 	h.routes()
 	return h
+}
+
+// featureEnabled centralizes runtime feature gating. Phase 11 will add a
+// DB-backed settings layer; routing every check through here means that layer
+// can later override the static config in one place.
+func (h *Handler) featureEnabled(name string) bool {
+	switch name {
+	case "smtp":
+		return h.cfg.SMTP.Enabled && h.mailer != nil
+	case "twofa":
+		return h.cfg.TwoFA.Enabled
+	default:
+		return false
+	}
 }
 
 func (h *Handler) routes() {
@@ -115,7 +156,21 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /login", h.handleLoginForm)
 	h.mux.HandleFunc("POST /login", h.handleLogin)
+	h.mux.HandleFunc("GET /login/2fa", h.handleLogin2FAForm)
+	h.mux.HandleFunc("POST /login/2fa", h.handleLogin2FA)
 	h.mux.HandleFunc("POST /logout", h.authed(h.handleLogout))
+
+	// Password reset (email-gated; handlers report unconfigured when SMTP off).
+	h.mux.HandleFunc("GET /forgot", h.handleForgotForm)
+	h.mux.HandleFunc("POST /forgot", h.handleForgot)
+	h.mux.HandleFunc("GET /reset/{token}", h.handleResetForm)
+	h.mux.HandleFunc("POST /reset/{token}", h.handleReset)
+
+	// Self-service account + 2FA enrollment.
+	h.mux.HandleFunc("GET /account", h.authed(h.handleAccount))
+	h.mux.HandleFunc("POST /account/2fa/setup", h.authed(h.handleAccount2FASetup))
+	h.mux.HandleFunc("POST /account/2fa/enable", h.authed(h.handleAccount2FAEnable))
+	h.mux.HandleFunc("POST /account/2fa/disable", h.authed(h.handleAccount2FADisable))
 
 	h.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
@@ -151,6 +206,8 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /admin/users", h.adminOnly(h.handleAdminUserCreate))
 	h.mux.HandleFunc("POST /admin/users/{id}/toggle", h.adminOnly(h.handleAdminUserToggle))
 	h.mux.HandleFunc("POST /admin/users/{id}/password", h.adminOnly(h.handleAdminUserPassword))
+	h.mux.HandleFunc("POST /admin/users/{id}/2fa/reset", h.adminOnly(h.handleAdminUser2FAReset))
+	h.mux.HandleFunc("POST /admin/users/{id}/2fa/require", h.adminOnly(h.handleAdminUser2FARequire))
 
 	h.mux.HandleFunc("GET /admin/backup", h.adminOnly(h.handleAdminBackup))
 	h.mux.HandleFunc("POST /admin/backup/run", h.adminOnly(h.handleAdminBackupRun))
@@ -187,6 +244,12 @@ func (h *Handler) authed(next webHandler) http.HandlerFunc {
 		}
 		if user == nil {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		// Forced enrollment: an admin-required user who hasn't enabled 2FA is
+		// confined to the account/logout pages until they finish setup.
+		if h.featureEnabled("twofa") && user.TOTPRequired && !user.TOTPEnabled && !enrollmentExempt(r.URL.Path) {
+			http.Redirect(w, r, "/account", http.StatusSeeOther)
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -261,6 +324,8 @@ type pageData struct {
 	CSRFToken string
 	Flash     string
 	Backup    bool // backup admin page available (backupNow non-nil)
+	TwoFA     bool // 2FA globally available
+	SMTP      bool // email features available
 	Data      any
 }
 
@@ -296,8 +361,9 @@ func parseTemplates() map[string]*template.Template {
 		},
 	}
 	pages := []string{
-		"login.html", "notebooks.html", "note.html", "note_edit.html",
+		"login.html", "login_2fa.html", "notebooks.html", "note.html", "note_edit.html",
 		"admin_users.html", "admin_backup.html", "error.html",
+		"account.html", "twofa_codes.html", "forgot.html", "reset.html",
 	}
 	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
@@ -317,7 +383,8 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 		h.serverError(w, r, nil)
 		return
 	}
-	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r), Backup: h.backupNow != nil}
+	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
+		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp")}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}
@@ -380,4 +447,78 @@ func (h *Handler) takeFlash(w http.ResponseWriter, r *http.Request) string {
 		return ""
 	}
 	return msg
+}
+
+// --- pending 2FA challenge cookie ------------------------------------------
+
+// enrollmentExempt reports whether a path stays reachable while a
+// forced-enrollment user completes 2FA setup.
+func enrollmentExempt(path string) bool {
+	switch path {
+	case "/account", "/account/2fa/setup", "/account/2fa/enable", "/account/2fa/disable", "/logout":
+		return true
+	}
+	return false
+}
+
+// setPending2FA issues the signed challenge cookie binding a user id and a
+// short expiry. It is consumed by GET/POST /login/2fa to finish the login.
+func (h *Handler) setPending2FA(w http.ResponseWriter, userID string) {
+	exp := h.now() + pending2FATTL.Milliseconds()
+	payload := userID + "|" + strconv.FormatInt(exp, 10)
+	mac := hmac.New(sha256.New, h.twoFAKey)
+	mac.Write([]byte(payload))
+	val := base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	http.SetCookie(w, &http.Cookie{
+		Name:     pending2FACookie,
+		Value:    val,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   h.cfg.Web.SecureCookies,
+		MaxAge:   int(pending2FATTL.Seconds()),
+	})
+}
+
+// readPending2FA validates the challenge cookie and returns the pending user
+// id, or ("", false) if absent, tampered, or expired.
+func (h *Handler) readPending2FA(r *http.Request) (string, bool) {
+	c, err := r.Cookie(pending2FACookie)
+	if err != nil {
+		return "", false
+	}
+	rawPayload, rawMAC, ok := strings.Cut(c.Value, ".")
+	if !ok {
+		return "", false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(rawPayload)
+	if err != nil {
+		return "", false
+	}
+	gotMAC, err := base64.RawURLEncoding.DecodeString(rawMAC)
+	if err != nil {
+		return "", false
+	}
+	mac := hmac.New(sha256.New, h.twoFAKey)
+	mac.Write(payload)
+	if !hmac.Equal(gotMAC, mac.Sum(nil)) {
+		return "", false
+	}
+	userID, expStr, ok := strings.Cut(string(payload), "|")
+	if !ok {
+		return "", false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || h.now() > exp {
+		return "", false
+	}
+	return userID, true
+}
+
+func (h *Handler) clearPending2FA(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: pending2FACookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, Secure: h.cfg.Web.SecureCookies,
+	})
 }

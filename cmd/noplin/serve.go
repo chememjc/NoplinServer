@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,8 +17,10 @@ import (
 	"curtisanalytical.com/noplin/internal/backup"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
+	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
+	"curtisanalytical.com/noplin/internal/twofa"
 	"curtisanalytical.com/noplin/internal/web"
 )
 
@@ -111,8 +114,36 @@ func cmdServe(args []string) error {
 		items := service.NewItems(st, cfg.MaxItemSize)
 		items.SetShareSyncNudge(shareSync.Nudge())
 		shares := service.NewShares(st)
-		root.Handle("/", web.New(cfg, st, auth, items, shares, logger, backupNow))
-		logger.Info("web ui enabled")
+
+		// 2FA: derive the server encryption key and build the manager/service.
+		key, err := twofa.ResolveKey(cfg.SecretKey, cfg.DataDir)
+		if err != nil {
+			return fmt.Errorf("twofa key: %w", err)
+		}
+		mgr, err := twofa.NewManager(key)
+		if err != nil {
+			return err
+		}
+		issuer := cfg.TwoFA.Issuer
+		if issuer == "" {
+			if u, err := url.Parse(cfg.BaseURL); err == nil && u.Host != "" {
+				issuer = u.Host
+			} else {
+				issuer = "Noplin"
+			}
+		}
+		twoFA := service.NewTwoFA(st, mgr, issuer)
+
+		// Email sender (nil-safe: disabled config yields ErrDisabled on send;
+		// web reports email features unconfigured when SMTP is off).
+		var mailer email.Sender
+		if cfg.SMTP.Enabled {
+			mailer = email.NewSender(cfg.SMTP)
+			logger.Info("smtp enabled", "host", cfg.SMTP.Host, "tls_mode", cfg.SMTP.TLSMode)
+		}
+
+		root.Handle("/", web.New(cfg, st, auth, items, shares, twoFA, mailer, logger, backupNow))
+		logger.Info("web ui enabled", "twofa", cfg.TwoFA.Enabled)
 	} else {
 		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)

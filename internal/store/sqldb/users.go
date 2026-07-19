@@ -8,12 +8,14 @@ import (
 	"curtisanalytical.com/noplin/internal/model"
 )
 
-const userCols = `id, email, password_hash, full_name, is_admin, enabled, max_item_size, created_time, updated_time`
+const userCols = `id, email, password_hash, full_name, is_admin, enabled, max_item_size, ` +
+	`totp_secret, totp_enabled, totp_required, created_time, updated_time`
 
 func scanUser(row interface{ Scan(...any) error }) (*model.User, error) {
 	var u model.User
 	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.FullName, &u.IsAdmin,
-		&u.Enabled, &u.MaxItemSize, &u.CreatedTime, &u.UpdatedTime)
+		&u.Enabled, &u.MaxItemSize, &u.TOTPSecret, &u.TOTPEnabled, &u.TOTPRequired,
+		&u.CreatedTime, &u.UpdatedTime)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -25,9 +27,10 @@ func scanUser(row interface{ Scan(...any) error }) (*model.User, error) {
 
 func (q *queries) CreateUser(ctx context.Context, u *model.User) error {
 	_, err := q.exec(ctx,
-		`INSERT INTO users (`+userCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO users (`+userCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		u.ID, u.Email, u.PasswordHash, u.FullName, u.IsAdmin,
-		u.Enabled, u.MaxItemSize, u.CreatedTime, u.UpdatedTime)
+		u.Enabled, u.MaxItemSize, u.TOTPSecret, u.TOTPEnabled, u.TOTPRequired,
+		u.CreatedTime, u.UpdatedTime)
 	return q.mapErr(err)
 }
 
@@ -44,9 +47,9 @@ func (q *queries) UserByID(ctx context.Context, id string) (*model.User, error) 
 func (q *queries) UpdateUser(ctx context.Context, u *model.User) error {
 	_, err := q.exec(ctx,
 		`UPDATE users SET email=?, password_hash=?, full_name=?, is_admin=?, enabled=?,
-		 max_item_size=?, updated_time=? WHERE id=?`,
+		 max_item_size=?, totp_secret=?, totp_enabled=?, totp_required=?, updated_time=? WHERE id=?`,
 		u.Email, u.PasswordHash, u.FullName, u.IsAdmin, u.Enabled,
-		u.MaxItemSize, u.UpdatedTime, u.ID)
+		u.MaxItemSize, u.TOTPSecret, u.TOTPEnabled, u.TOTPRequired, u.UpdatedTime, u.ID)
 	return q.mapErr(err)
 }
 

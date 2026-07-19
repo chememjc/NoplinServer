@@ -1,0 +1,14 @@
+{{define "body"}}
+<div class="card auth">
+  <h1>Two-factor authentication</h1>
+  {{if .Data}}<p class="error">{{.Data}}</p>{{end}}
+  <p>Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p>
+  <form method="post" action="/login/2fa">
+    <label>Code
+      <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" required autofocus>
+    </label>
+    <button type="submit">Verify</button>
+  </form>
+  <p class="muted"><a href="/login">Back to sign in</a></p>
+</div>
+{{end}}

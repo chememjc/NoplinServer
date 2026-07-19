@@ -1,0 +1,46 @@
+{{define "body"}}
+<h1>Account</h1>
+<p class="muted">{{.User.Email}}</p>
+
+<section class="card">
+  <h2>Two-factor authentication</h2>
+
+  {{if not .Data.TwoFAAvailable}}
+    <p class="muted">Two-factor authentication is not currently available on this server.</p>
+  {{else if .Data.Enabled}}
+    <p><strong>Status:</strong> enabled.</p>
+    {{if .Data.Required}}
+      <p class="muted">An administrator requires two-factor authentication on your account, so it cannot be disabled.</p>
+    {{else}}
+      <form class="stack narrow" method="post" action="/account/2fa/disable">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <p>To disable, enter a current authenticator code or your password.</p>
+        <label>Authenticator code <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"></label>
+        <label>or Password <input type="password" name="password" autocomplete="current-password"></label>
+        <button type="submit">Disable two-factor authentication</button>
+      </form>
+    {{end}}
+  {{else if .Data.PendingSetup}}
+    <p>Scan this QR code with your authenticator app (Bitwarden, Aegis, Google Authenticator, 1Password, ...), then enter the 6-digit code it shows to finish.</p>
+    <p><img src="{{.Data.Enrollment.QRDataURI}}" alt="TOTP QR code" width="256" height="256"></p>
+    <p class="muted">Can't scan? Enter this secret manually: <code>{{.Data.Enrollment.Secret}}</code></p>
+    <form class="stack narrow" method="post" action="/account/2fa/enable">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <label>Verification code <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" required autofocus></label>
+      <button type="submit">Enable two-factor authentication</button>
+    </form>
+    <form class="inline" method="post" action="/account/2fa/setup">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <button type="submit" class="linkbtn">Start over with a new secret</button>
+    </form>
+  {{else}}
+    <p><strong>Status:</strong> not enabled.
+    {{if .Data.Required}}<span class="error">An administrator requires you to set this up.</span>{{end}}</p>
+    <p>Add a second factor to protect your account with a one-time code from an authenticator app.</p>
+    <form class="stack narrow" method="post" action="/account/2fa/setup">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <button type="submit">Set up two-factor authentication</button>
+    </form>
+  {{end}}
+</section>
+{{end}}

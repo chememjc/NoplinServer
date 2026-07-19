@@ -27,6 +27,92 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("LocksUpsertAndExpiry", func(t *testing.T) { testLocksUpsertAndExpiry(t, newStore(t)) })
 	t.Run("WriteTxRollback", func(t *testing.T) { testWriteTxRollback(t, newStore(t)) })
 	t.Run("Sharing", func(t *testing.T) { testSharing(t, newStore(t)) })
+	t.Run("TwoFAColumns", func(t *testing.T) { testTwoFAColumns(t, newStore(t)) })
+	t.Run("RecoveryCodes", func(t *testing.T) { testRecoveryCodes(t, newStore(t)) })
+	t.Run("PasswordResetTokens", func(t *testing.T) { testPasswordResetTokens(t, newStore(t)) })
+}
+
+// testTwoFAColumns round-trips the TOTP fields added to users.
+func testTwoFAColumns(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	u := testUser(t, s)
+	if u.TOTPSecret != "" || u.TOTPEnabled || u.TOTPRequired {
+		t.Fatalf("new user should default to no 2FA: %+v", u)
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		u.TOTPSecret = "encrypted-secret"
+		u.TOTPEnabled = true
+		u.TOTPRequired = true
+		u.UpdatedTime = 2
+		return q.UpdateUser(ctx, u)
+	})
+	got, _ := s.Read().UserByID(ctx, u.ID)
+	if got.TOTPSecret != "encrypted-secret" || !got.TOTPEnabled || !got.TOTPRequired {
+		t.Fatalf("2FA columns not persisted: %+v", got)
+	}
+}
+
+func testRecoveryCodes(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	u := testUser(t, s)
+
+	codes := []model.RecoveryCode{
+		{ID: model.NewID(), UserID: u.ID, CodeHash: "h1", CreatedTime: 1},
+		{ID: model.NewID(), UserID: u.ID, CodeHash: "h2", CreatedTime: 1},
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.CreateRecoveryCodes(ctx, codes) })
+
+	got, err := s.Read().RecoveryCodesByUser(ctx, u.ID)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("RecoveryCodesByUser = %v err=%v, want 2", got, err)
+	}
+
+	mustWrite(t, s, func(q store.Q) error { return q.MarkRecoveryCodeUsed(ctx, codes[0].ID) })
+	got, _ = s.Read().RecoveryCodesByUser(ctx, u.ID)
+	usedCount := 0
+	for _, c := range got {
+		if c.Used {
+			usedCount++
+		}
+	}
+	if usedCount != 1 {
+		t.Fatalf("expected exactly 1 used code, got %d", usedCount)
+	}
+
+	mustWrite(t, s, func(q store.Q) error { return q.DeleteRecoveryCodesByUser(ctx, u.ID) })
+	if got, _ := s.Read().RecoveryCodesByUser(ctx, u.ID); len(got) != 0 {
+		t.Fatalf("codes should be gone, got %d", len(got))
+	}
+}
+
+func testPasswordResetTokens(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	u := testUser(t, s)
+
+	tok := &model.PasswordResetToken{
+		ID: model.NewID(), UserID: u.ID, TokenHash: "abc123",
+		ExpiresTime: 1000, CreatedTime: 1,
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.CreatePasswordResetToken(ctx, tok) })
+
+	got, err := s.Read().PasswordResetTokenByHash(ctx, "abc123")
+	if err != nil || got == nil || got.UserID != u.ID {
+		t.Fatalf("PasswordResetTokenByHash = %+v err=%v", got, err)
+	}
+	if missing, _ := s.Read().PasswordResetTokenByHash(ctx, "nope"); missing != nil {
+		t.Fatal("unknown token hash should be nil")
+	}
+
+	mustWrite(t, s, func(q store.Q) error { return q.MarkPasswordResetTokenUsed(ctx, tok.ID) })
+	got, _ = s.Read().PasswordResetTokenByHash(ctx, "abc123")
+	if got == nil || !got.Used {
+		t.Fatalf("token should be marked used: %+v", got)
+	}
+
+	mustWrite(t, s, func(q store.Q) error { return q.DeletePasswordResetTokensByUser(ctx, u.ID) })
+	if got, _ := s.Read().PasswordResetTokenByHash(ctx, "abc123"); got != nil {
+		t.Fatal("token should be deleted")
+	}
 }
 
 func mustWrite(t *testing.T, s store.Store, fn func(store.Q) error) {
