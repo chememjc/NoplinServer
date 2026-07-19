@@ -65,6 +65,11 @@ type User struct {
 	IsAdmin      bool
 	Enabled      bool
 	MaxItemSize  int64 // bytes; 0 = unlimited
+	// MaxTotalSize caps the user's total stored bytes (owner-charged); 0 =
+	// unlimited. TotalSize is the running sum of the user's owned items'
+	// content_size, maintained in the item write path.
+	MaxTotalSize int64
+	TotalSize    int64
 	// TOTPSecret is the AES-GCM encrypted (base64 nonce+ciphertext) TOTP
 	// secret; "" means no secret. The raw secret is never persisted.
 	TOTPSecret string
@@ -201,6 +206,22 @@ type ShareUser struct {
 	CanWrite    bool
 	CreatedTime int64
 	UpdatedTime int64
+}
+
+// AuditEntry is one append-only audit-log row. ID is an autoincrement cursor
+// (0 before insert). ActorUserID/ActorEmail identify who acted (empty for
+// anonymous/failed logins); Action is a stable machine name (e.g.
+// "login.success"); Target/Detail are free-form context; IP is the resolved
+// client address.
+type AuditEntry struct {
+	ID          int64
+	ActorUserID string
+	ActorEmail  string
+	Action      string
+	Target      string
+	Detail      string
+	IP          string
+	CreatedTime int64
 }
 
 type Lock struct {

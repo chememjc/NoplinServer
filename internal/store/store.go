@@ -15,6 +15,16 @@ import (
 // (e.g. creating an item name or user email that already exists).
 var ErrDuplicate = errors.New("store: duplicate")
 
+// AuditFilter narrows an AuditPage query. Zero-valued fields impose no
+// constraint. BeforeID is a keyset cursor: only rows with id < BeforeID are
+// returned (0 = from the newest). Limit caps the page size.
+type AuditFilter struct {
+	Actor    string // matches actor_user_id OR actor_email
+	Action   string // exact action match
+	BeforeID int64
+	Limit    int
+}
+
 // Q is the query set available both on the read pool and inside a write
 // transaction. Lookup methods return (nil, nil) when no row matches.
 type Q interface {
@@ -24,6 +34,10 @@ type Q interface {
 	UserByID(ctx context.Context, id string) (*model.User, error)
 	UpdateUser(ctx context.Context, u *model.User) error
 	ListUsers(ctx context.Context) ([]model.User, error)
+	// AddUserTotalSize atomically adjusts a user's maintained total_size by
+	// delta (bytes; may be negative). Kept in the same tx as the item write so
+	// the owner-charged quota running total stays consistent.
+	AddUserTotalSize(ctx context.Context, userID string, delta int64) error
 
 	// Two-factor recovery codes (bcrypt-hashed, one-time).
 	CreateRecoveryCodes(ctx context.Context, codes []model.RecoveryCode) error
@@ -43,6 +57,7 @@ type Q interface {
 	DeleteSession(ctx context.Context, id string) error
 	DeleteSessionsByUser(ctx context.Context, userID string) error
 	DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error)
+	CountActiveSessions(ctx context.Context, cutoff int64) (int64, error)
 
 	// Items. Reads are access-scoped through user_items (owner or shared);
 	// "Meta" variants omit the content blob. The *ByID / *ByShareID reads are
@@ -106,6 +121,17 @@ type Q interface {
 	// Key-values (reconciler cursor, misc server state).
 	KVGet(ctx context.Context, key string) (value string, ok bool, err error)
 	KVSet(ctx context.Context, key, value string, now int64) error
+
+	// Settings (DB-backed runtime overrides for feature flags/quota defaults).
+	SettingGet(ctx context.Context, key string) (value string, ok bool, err error)
+	SettingAll(ctx context.Context) (map[string]string, error)
+	SettingSet(ctx context.Context, key, value string, now int64) error
+	SettingDelete(ctx context.Context, key string) error
+
+	// Audit log (append-only). AuditPage returns rows newest-first, filtered by
+	// the non-empty fields of AuditFilter and paginated by an id cursor.
+	AppendAudit(ctx context.Context, e *model.AuditEntry) error
+	AuditPage(ctx context.Context, f AuditFilter) ([]model.AuditEntry, error)
 
 	// Locks
 	Locks(ctx context.Context, userID string, activeSince int64) ([]model.Lock, error)

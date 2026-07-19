@@ -1,0 +1,28 @@
+{{define "body"}}
+<h1>Audit log</h1>
+<form class="inline" method="get" action="/admin/audit">
+  <label>Actor <input name="actor" value="{{.Data.Actor}}" placeholder="email or user id"></label>
+  <label>Action <input name="action" value="{{.Data.Action}}" placeholder="e.g. login.success"></label>
+  <button type="submit">Filter</button>
+</form>
+<table class="grid">
+  <thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th><th>IP</th></tr></thead>
+  <tbody>
+  {{range .Data.Rows}}
+    <tr>
+      <td>{{.Time}}</td>
+      <td>{{.Actor}}</td>
+      <td>{{.Action}}</td>
+      <td>{{.Target}}</td>
+      <td>{{.Detail}}</td>
+      <td>{{.IP}}</td>
+    </tr>
+  {{else}}
+    <tr><td colspan="6" class="muted">No matching audit entries.</td></tr>
+  {{end}}
+  </tbody>
+</table>
+{{if .Data.NextBefore}}
+  <p><a href="/admin/audit?actor={{.Data.Actor}}&action={{.Data.Action}}&before={{.Data.NextBefore}}">Older &raquo;</a></p>
+{{end}}
+{{end}}

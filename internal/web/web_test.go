@@ -17,11 +17,13 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
 	"curtisanalytical.com/noplin/internal/twofa"
@@ -88,13 +90,18 @@ func newTestEnv(t *testing.T) *testEnv {
 	mkUser(adminEmail, adminPass, true)
 
 	cfg := config.Default()
+	// Dev env: the test harness posts without Origin/Referer headers, which the
+	// M6 fail-closed rule permits only in dev.
+	cfg.Env = "dev"
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
 	twoFA := newTestTwoFA(t, st)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	set := settings.NewService(st)
+	aud := audit.New(st, log)
 	backup := func(ctx context.Context) (string, error) { return "/backups/test.sqlite.gz", nil }
-	handler := New(cfg, st, auth, items, shares, twoFA, nil, log, backup)
+	handler := New(cfg, st, auth, items, shares, twoFA, nil, set, aud, log, backup)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 

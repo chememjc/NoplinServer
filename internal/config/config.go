@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -45,6 +46,53 @@ type DBConfig struct {
 	MaxConns int    `toml:"max_conns"` // pool size for postgres/mysql
 }
 
+// Features holds the config defaults for the toggleable feature flags Phase 11
+// exposes through DB-backed settings. A stored settings override wins at
+// runtime; these are the fallback defaults.
+type Features struct {
+	Publishing    bool `toml:"publishing"`
+	FolderSharing bool `toml:"folder_sharing"`
+	WebJEXImport  bool `toml:"web_jex_import"`
+}
+
+// Metrics configures the Prometheus endpoint, served on its own listener so it
+// is never exposed on the public app port. Enabled is the config default for
+// the feature.metrics setting; Token, when set, guards /metrics with a bearer.
+type Metrics struct {
+	Enabled bool   `toml:"enabled"`
+	Listen  string `toml:"listen"`
+	Token   string `toml:"token"`
+}
+
+// Quota holds the global default per-user storage quota (owner-charged bytes,
+// 0 = unlimited). It is the config default for the quota.default_max_total_size
+// setting.
+type Quota struct {
+	DefaultMaxTotalSize int64 `toml:"default_max_total_size"`
+}
+
+// Setup controls the first-run wizard. RequireWizard forces setup mode even
+// when a usable DB is configured.
+type Setup struct {
+	RequireWizard bool `toml:"require_wizard"`
+}
+
+// Security holds trusted-proxy and rate-limit hardening knobs. TrustedProxies
+// lists CIDRs whose X-Real-IP/X-Forwarded-For headers are honored; when empty
+// (and TrustedProxyCount is 0) proxy headers are ignored and RemoteAddr is used.
+type Security struct {
+	TrustedProxies    []string `toml:"trusted_proxies"`
+	TrustedProxyCount int      `toml:"trusted_proxy_count"`
+	LoginMaxAttempts  int      `toml:"login_max_attempts"`
+	LoginWindow       string   `toml:"login_window"`
+	MaxWebRequestSize int64    `toml:"max_web_request_size"`
+}
+
+// JEX configures the web JEX import path.
+type JEX struct {
+	MaxImportBytes int64 `toml:"max_import_bytes"`
+}
+
 type Config struct {
 	Listen          string `toml:"listen"`
 	BaseURL         string `toml:"base_url"` // public URL behind the reverse proxy
@@ -66,6 +114,12 @@ type Config struct {
 	SMTP      email.Config `toml:"smtp"`
 	Backup    Backup       `toml:"backup"`
 	DB        DBConfig     `toml:"db"`
+	Features  Features     `toml:"features"`
+	Metrics   Metrics      `toml:"metrics"`
+	Quota     Quota        `toml:"quota"`
+	Setup     Setup        `toml:"setup"`
+	Security  Security     `toml:"security"`
+	JEX       JEX          `toml:"jex"`
 }
 
 // Default returns the built-in defaults, suitable for development.
@@ -95,6 +149,16 @@ func Default() Config {
 			Driver:   "sqlite",
 			MaxConns: 20,
 		},
+		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true},
+		Metrics:  Metrics{Enabled: false, Listen: "127.0.0.1:9101"},
+		Quota:    Quota{DefaultMaxTotalSize: 0},
+		Setup:    Setup{RequireWizard: false},
+		Security: Security{
+			LoginMaxAttempts:  20,
+			LoginWindow:       "15m",
+			MaxWebRequestSize: 4 << 20,
+		},
+		JEX: JEX{MaxImportBytes: 100 << 20},
 	}
 }
 
@@ -163,14 +227,45 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.DB.Driver != "sqlite" {
-		if c.DB.DSN == "" {
-			return fmt.Errorf("db.dsn is required when db.driver is %q", c.DB.Driver)
-		}
-		if c.DB.MaxConns <= 0 {
+		// An empty external DSN is intentionally NOT an error: the serve boot
+		// flow enters the first-run setup wizard, which collects and persists
+		// the connection string (see cmd/noplin/serve.go). A non-empty DSN
+		// still requires a positive pool size.
+		if c.DB.DSN != "" && c.DB.MaxConns <= 0 {
 			return fmt.Errorf("db.max_conns must be positive")
 		}
 	}
+	// L-series: never run with insecure cookies in production.
+	if c.Env == "prod" && c.Web.Enabled && !c.Web.SecureCookies {
+		return fmt.Errorf("web.secure_cookies must be true when env is \"prod\"")
+	}
+	if c.Security.LoginMaxAttempts <= 0 {
+		return fmt.Errorf("security.login_max_attempts must be positive")
+	}
+	if _, err := c.LoginWindow(); err != nil {
+		return err
+	}
+	if c.Security.MaxWebRequestSize <= 0 {
+		return fmt.Errorf("security.max_web_request_size must be positive")
+	}
+	if c.JEX.MaxImportBytes <= 0 {
+		return fmt.Errorf("jex.max_import_bytes must be positive")
+	}
+	for _, cidr := range c.Security.TrustedProxies {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("security.trusted_proxies: %q is not a valid CIDR", cidr)
+		}
+	}
 	return nil
+}
+
+// LoginWindow parses the login rate-limit window duration.
+func (c Config) LoginWindow() (time.Duration, error) {
+	d, err := time.ParseDuration(c.Security.LoginWindow)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("security.login_window %q must be a positive duration (e.g. \"15m\")", c.Security.LoginWindow)
+	}
+	return d, nil
 }
 
 // BackupInterval parses the backup interval duration.
@@ -249,4 +344,21 @@ func applyEnv(c *Config) {
 	str("NOPLIN_SMTP_PASSWORD", &c.SMTP.Password)
 	str("NOPLIN_SMTP_FROM", &c.SMTP.From)
 	str("NOPLIN_SMTP_TLS_MODE", &c.SMTP.TLSMode)
+	boolean("NOPLIN_FEATURES_PUBLISHING", &c.Features.Publishing)
+	boolean("NOPLIN_FEATURES_FOLDER_SHARING", &c.Features.FolderSharing)
+	boolean("NOPLIN_FEATURES_WEB_JEX_IMPORT", &c.Features.WebJEXImport)
+	boolean("NOPLIN_METRICS_ENABLED", &c.Metrics.Enabled)
+	str("NOPLIN_METRICS_LISTEN", &c.Metrics.Listen)
+	str("NOPLIN_METRICS_TOKEN", &c.Metrics.Token)
+	i64("NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE", &c.Quota.DefaultMaxTotalSize)
+	boolean("NOPLIN_SETUP_REQUIRE_WIZARD", &c.Setup.RequireWizard)
+	num("NOPLIN_SECURITY_TRUSTED_PROXY_COUNT", &c.Security.TrustedProxyCount)
+	num("NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS", &c.Security.LoginMaxAttempts)
+	str("NOPLIN_SECURITY_LOGIN_WINDOW", &c.Security.LoginWindow)
+	i64("NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE", &c.Security.MaxWebRequestSize)
+	i64("NOPLIN_JEX_MAX_IMPORT_BYTES", &c.JEX.MaxImportBytes)
 }
+
+// BootstrapPath is the encrypted first-run bootstrap file location, holding the
+// connection string chosen through the setup wizard.
+func (c Config) BootstrapPath() string { return c.DataDir + "/bootstrap.json.enc" }

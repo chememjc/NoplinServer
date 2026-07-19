@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/twofa"
 )
@@ -80,6 +81,7 @@ func (h *Handler) handleAccount2FAEnable(w http.ResponseWriter, r *http.Request,
 	// Show the recovery codes exactly once. Reload the user so nav reflects the
 	// now-enabled state.
 	user.TOTPEnabled = true
+	h.audit.Record(r.Context(), user, user.Email, audit.TwoFAEnroll, "", "", h.clientIP(r))
 	h.render(w, r, http.StatusOK, "twofa_codes.html", "Recovery codes", user, sess, codes)
 }
 
@@ -120,6 +122,7 @@ func (h *Handler) handleAccount2FADisable(w http.ResponseWriter, r *http.Request
 		h.serverError(w, r, err)
 		return
 	}
+	h.audit.Record(r.Context(), user, user.Email, audit.TwoFADisable, "", "", h.clientIP(r))
 	h.setFlash(w, "Two-factor authentication disabled.")
 	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }

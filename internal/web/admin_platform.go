@@ -1,0 +1,283 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"time"
+
+	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/settings"
+	"curtisanalytical.com/noplin/internal/store"
+)
+
+// featureItem describes one toggleable setting on the admin settings page.
+type featureItem struct {
+	Key       string
+	Label     string
+	Effective bool
+	Source    string // "db" or "default"
+}
+
+// featureDefs lists the boolean feature settings and how to read their config
+// default, in display order.
+func (h *Handler) featureDefs() []struct {
+	Key, Label string
+	ConfigDef  bool
+} {
+	return []struct {
+		Key, Label string
+		ConfigDef  bool
+	}{
+		{settings.FeatureSMTP, "Email (SMTP)", h.cfg.SMTP.Enabled},
+		{settings.FeatureTwoFA, "Two-factor authentication", h.cfg.TwoFA.Enabled},
+		{settings.FeaturePublishing, "Note publishing", h.cfg.Features.Publishing},
+		{settings.FeatureFolderSharing, "Folder sharing", h.cfg.Features.FolderSharing},
+		{settings.FeatureWebJEXImport, "Web JEX import", h.cfg.Features.WebJEXImport},
+		{settings.FeatureMetrics, "Prometheus metrics", h.cfg.Metrics.Enabled},
+	}
+}
+
+type adminSettingsData struct {
+	Features []featureItem
+	Quota    int64
+	QuotaSrc string
+}
+
+func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	var feats []featureItem
+	for _, d := range h.featureDefs() {
+		_, fromDB := h.settings.Lookup(d.Key)
+		src := "default"
+		if fromDB {
+			src = "db"
+		}
+		feats = append(feats, featureItem{
+			Key: d.Key, Label: d.Label,
+			Effective: h.settings.Bool(d.Key, d.ConfigDef),
+			Source:    src,
+		})
+	}
+	_, quotaFromDB := h.settings.Lookup(settings.QuotaDefaultMaxTotalSize)
+	quotaSrc := "default"
+	if quotaFromDB {
+		quotaSrc = "db"
+	}
+	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
+		Features: feats,
+		Quota:    h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize),
+		QuotaSrc: quotaSrc,
+	})
+}
+
+// knownSettingKey reports whether key is a setting the admin UI may change.
+func knownSettingKey(key string) bool {
+	switch key {
+	case settings.FeatureSMTP, settings.FeatureTwoFA, settings.FeaturePublishing,
+		settings.FeatureFolderSharing, settings.FeatureWebJEXImport, settings.FeatureMetrics,
+		settings.QuotaDefaultMaxTotalSize:
+		return true
+	}
+	return false
+}
+
+func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	key := r.PathValue("key")
+	if !knownSettingKey(key) {
+		h.notFound(w, r, "Unknown setting.")
+		return
+	}
+	action := r.PostFormValue("action")
+	var detail string
+	var err error
+	switch {
+	case action == "reset":
+		err = h.settings.Delete(r.Context(), key)
+		detail = key + " = (config default)"
+	case key == settings.QuotaDefaultMaxTotalSize:
+		n, perr := strconv.ParseInt(r.PostFormValue("value"), 10, 64)
+		if perr != nil || n < 0 {
+			h.setFlash(w, "Quota must be a non-negative integer (bytes).")
+			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+			return
+		}
+		err = h.settings.SetInt(r.Context(), key, n)
+		detail = key + " = " + strconv.FormatInt(n, 10)
+	default:
+		v := r.PostFormValue("value") == "true"
+		err = h.settings.SetBool(r.Context(), key, v)
+		detail = key + " = " + strconv.FormatBool(v)
+	}
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	act := audit.SettingsChange
+	if key == settings.QuotaDefaultMaxTotalSize {
+		act = audit.QuotaChange
+	}
+	h.audit.Record(r.Context(), user, "", act, key, detail, h.clientIP(r))
+	h.setFlash(w, "Setting updated: "+detail)
+	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+}
+
+// auditTables is the fixed set of tables the database page counts.
+var auditTables = []string{
+	"users", "items", "sessions", "changes", "shares", "share_users",
+	"user_items", "audit_log", "settings",
+}
+
+type tableCount struct {
+	Table string
+	Count int64
+}
+
+type adminDatabaseData struct {
+	Driver        string
+	Reachable     bool
+	LatencyMillis int64
+	SchemaVersion int
+	Tables        []tableCount
+	Error         string
+}
+
+func (h *Handler) handleAdminDatabase(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	data := adminDatabaseData{Driver: h.cfg.DB.Driver}
+	if data.Driver == "" {
+		data.Driver = "sqlite"
+	}
+	if h.dbHandle == nil {
+		data.Error = "database handle unavailable"
+		h.render(w, r, http.StatusOK, "admin_database.html", "Database", user, sess, data)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := h.dbHandle.Reader.PingContext(ctx); err != nil {
+		data.Error = err.Error()
+		h.render(w, r, http.StatusOK, "admin_database.html", "Database", user, sess, data)
+		return
+	}
+	data.Reachable = true
+	data.LatencyMillis = time.Since(start).Milliseconds()
+
+	if v, err := h.schemaVersion(ctx); err == nil {
+		data.SchemaVersion = v
+	}
+	for _, tbl := range auditTables {
+		var n int64
+		// Table names are from a fixed internal allowlist, never user input.
+		if err := h.dbHandle.Reader.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&n); err == nil {
+			data.Tables = append(data.Tables, tableCount{Table: tbl, Count: n})
+		}
+	}
+	h.render(w, r, http.StatusOK, "admin_database.html", "Database", user, sess, data)
+}
+
+func (h *Handler) schemaVersion(ctx context.Context) (int, error) {
+	var v int
+	err := h.dbHandle.Reader.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v)
+	return v, err
+}
+
+func (h *Handler) handleAdminDatabaseMigrate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if h.dbHandle == nil {
+		h.notFound(w, r, "Database handle unavailable.")
+		return
+	}
+	if err := h.dbHandle.Migrate(r.Context()); err != nil {
+		h.setFlash(w, "Migration failed: "+err.Error())
+		http.Redirect(w, r, "/admin/database", http.StatusSeeOther)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.MigrationRun, "database", "ran pending migrations", h.clientIP(r))
+	h.setFlash(w, "Pending migrations applied.")
+	http.Redirect(w, r, "/admin/database", http.StatusSeeOther)
+}
+
+type auditRow struct {
+	Time   string
+	Actor  string
+	Action string
+	Target string
+	Detail string
+	IP     string
+}
+
+type adminAuditData struct {
+	Rows       []auditRow
+	Actor      string
+	Action     string
+	NextBefore int64 // id cursor for the next page (0 = no more)
+}
+
+const auditPageSize = 50
+
+func (h *Handler) handleAdminAudit(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	f := store.AuditFilter{
+		Actor:  r.URL.Query().Get("actor"),
+		Action: r.URL.Query().Get("action"),
+		Limit:  auditPageSize,
+	}
+	if b, err := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64); err == nil {
+		f.BeforeID = b
+	}
+	entries, err := h.audit.Query(r.Context(), f)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	data := adminAuditData{Actor: f.Actor, Action: f.Action}
+	for _, e := range entries {
+		actor := e.ActorEmail
+		if actor == "" {
+			actor = e.ActorUserID
+		}
+		data.Rows = append(data.Rows, auditRow{
+			Time:   time.UnixMilli(e.CreatedTime).UTC().Format("2006-01-02 15:04:05"),
+			Actor:  actor,
+			Action: e.Action,
+			Target: e.Target,
+			Detail: e.Detail,
+			IP:     e.IP,
+		})
+	}
+	if len(entries) == auditPageSize {
+		data.NextBefore = entries[len(entries)-1].ID
+	}
+	h.render(w, r, http.StatusOK, "admin_audit.html", "Audit log", user, sess, data)
+}
+
+func (h *Handler) handleAdminUserQuota(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	n, err := strconv.ParseInt(r.PostFormValue("max_total_size"), 10, 64)
+	if err != nil || n < 0 {
+		h.setFlash(w, "Quota must be a non-negative integer (bytes; 0 = unlimited).")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	var email string
+	err = h.st.WriteTx(r.Context(), func(q store.Q) error {
+		target, err := q.UserByID(r.Context(), id)
+		if err != nil {
+			return err
+		}
+		if target == nil {
+			return nil
+		}
+		email = target.Email
+		target.MaxTotalSize = n
+		target.UpdatedTime = h.now()
+		return q.UpdateUser(r.Context(), target)
+	})
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.QuotaChange, email,
+		"max_total_size = "+strconv.FormatInt(n, 10), h.clientIP(r))
+	h.setFlash(w, "Quota updated.")
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}

@@ -11,6 +11,11 @@ import (
 // batchPutMaxBytes caps the summed body sizes of one batch upload.
 const batchPutMaxBytes = 1 << 20
 
+// batchBodyMaxBytes is a hard cap on the raw request body of a batch call,
+// enforced before JSON decoding so a malicious client can't force the server to
+// buffer an oversized document into memory (M2).
+const batchBodyMaxBytes = 2 << 20
+
 // batchDeleteMaxItems caps the number of names in one batch delete.
 const batchDeleteMaxItems = 100
 
@@ -43,6 +48,7 @@ func toBatchError(err error) *batchEntryError {
 }
 
 func (s *Server) handleBatchPut(w http.ResponseWriter, r *http.Request, user *model.User) {
+	r.Body = http.MaxBytesReader(w, r.Body, batchBodyMaxBytes)
 	var req batchPutRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, r, errBadRequest("invalid request body"))
@@ -75,6 +81,7 @@ type batchDeleteRequest struct {
 }
 
 func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request, user *model.User) {
+	r.Body = http.MaxBytesReader(w, r.Body, batchBodyMaxBytes)
 	var req batchDeleteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, r, errBadRequest("invalid request body"))

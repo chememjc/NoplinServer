@@ -40,10 +40,15 @@ import (
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/util"
 
+	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/clientip"
 	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/email"
+	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 )
 
@@ -67,8 +72,11 @@ const pending2FATTL = 5 * time.Minute
 // Content-Security-Policy for all HTML responses. script-src falls back to
 // default-src 'self' (no inline scripts; app.js and the vendored EasyMDE load
 // from /static). style-src additionally allows 'unsafe-inline' because
-// EasyMDE/CodeMirror set inline style attributes on editor elements.
-const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+// EasyMDE/CodeMirror set inline style attributes on editor elements. The
+// object-src/base-uri/frame-ancestors/form-action tighten the policy against
+// plugin embeds, base-tag hijacking, framing and cross-origin form posts (L).
+const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+	"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 // Handler serves the web UI.
 type Handler struct {
@@ -87,6 +95,11 @@ type Handler struct {
 	baseHost  string
 	backupNow func(ctx context.Context) (string, error)
 	now       func() int64
+	trust     clientip.Trust
+	settings  *settings.Service
+	audit     *audit.Logger
+	metrics   *metrics.Metrics
+	dbHandle  *db.DB
 	// unlockKey signs the short-lived per-share "unlocked" cookie for
 	// password-protected publish links. Random per process.
 	unlockKey []byte
@@ -99,7 +112,32 @@ type Handler struct {
 // shares is the sharing/publishing control plane (must be non-nil). twofa is
 // the 2FA service (must be non-nil). mailer may be nil when SMTP is disabled;
 // email-backed features (password reset) then report themselves unconfigured.
-func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, twofa *service.TwoFA, mailer email.Sender, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
+// New builds the web UI handler as an http.Handler. See NewHandler for the
+// concrete type (used by the serve boot flow to attach metrics).
+func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, twofa *service.TwoFA, mailer email.Sender, set *settings.Service, auditLog *audit.Logger, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
+	return NewHandler(cfg, st, auth, items, shares, twofa, mailer, set, auditLog, log, backupNow)
+}
+
+// NewHandler builds the web UI handler. backupNow may be nil (hides the backup
+// page); shares/twofa must be non-nil; mailer may be nil when SMTP is disabled.
+// set carries DB-backed runtime settings (feature toggles/quota defaults);
+// auditLog records security events (may be a no-op audit.New(nil, ...)).
+func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, twofa *service.TwoFA, mailer email.Sender, set *settings.Service, auditLog *audit.Logger, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) *Handler {
+	if set == nil {
+		set = settings.NewService(st)
+	}
+	if auditLog == nil {
+		auditLog = audit.New(st, log)
+	}
+	loginMax := cfg.Security.LoginMaxAttempts
+	if loginMax <= 0 {
+		loginMax = 20
+	}
+	loginWindow, err := cfg.LoginWindow()
+	if err != nil {
+		loginWindow = 15 * time.Minute
+	}
+	trust, _ := clientip.NewTrust(cfg.Security.TrustedProxies, cfg.Security.TrustedProxyCount)
 	h := &Handler{
 		cfg:       cfg,
 		st:        st,
@@ -117,9 +155,12 @@ func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.I
 			goldmark.WithParserOptions(parser.WithASTTransformers(
 				util.Prioritized(urlSanitizer{}, 100))),
 		),
-		limiter:   newLoginLimiter(10, 15*time.Minute),
+		limiter:   newLoginLimiter(loginMax, loginWindow),
 		backupNow: backupNow,
 		now:       func() int64 { return time.Now().UnixMilli() },
+		trust:     trust,
+		settings:  set,
+		audit:     auditLog,
 	}
 	if u, err := url.Parse(cfg.BaseURL); err == nil {
 		h.baseHost = u.Host
@@ -136,15 +177,33 @@ func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.I
 	return h
 }
 
-// featureEnabled centralizes runtime feature gating. Phase 11 will add a
-// DB-backed settings layer; routing every check through here means that layer
-// can later override the static config in one place.
+// SetMetrics attaches a metrics recorder; nil disables instrumentation.
+func (h *Handler) SetMetrics(m *metrics.Metrics) { h.metrics = m }
+
+// SetDBHandle wires the live database handle so the admin database page can
+// report health, schema version and table counts, and run pending migrations.
+func (h *Handler) SetDBHandle(d *db.DB) { h.dbHandle = d }
+
+// clientIP resolves the request's client IP honoring only trusted proxies.
+func (h *Handler) clientIP(r *http.Request) string { return h.trust.From(r) }
+
+// featureEnabled centralizes runtime feature gating. It consults the DB-backed
+// settings layer first (settings.Service), falling back to the static config
+// default. Runtime preconditions (e.g. a configured mailer) are ANDed in.
 func (h *Handler) featureEnabled(name string) bool {
 	switch name {
 	case "smtp":
-		return h.cfg.SMTP.Enabled && h.mailer != nil
+		return h.settings.Bool(settings.FeatureSMTP, h.cfg.SMTP.Enabled) && h.mailer != nil
 	case "twofa":
-		return h.cfg.TwoFA.Enabled
+		return h.settings.Bool(settings.FeatureTwoFA, h.cfg.TwoFA.Enabled)
+	case "publishing":
+		return h.settings.Bool(settings.FeaturePublishing, h.cfg.Features.Publishing)
+	case "folder_sharing":
+		return h.settings.Bool(settings.FeatureFolderSharing, h.cfg.Features.FolderSharing)
+	case "web_jex_import":
+		return h.settings.Bool(settings.FeatureWebJEXImport, h.cfg.Features.WebJEXImport)
+	case "metrics":
+		return h.settings.Bool(settings.FeatureMetrics, h.cfg.Metrics.Enabled)
 	default:
 		return false
 	}
@@ -213,15 +272,80 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /admin/users/{id}/2fa/reset", h.adminOnly(h.handleAdminUser2FAReset))
 	h.mux.HandleFunc("POST /admin/users/{id}/2fa/require", h.adminOnly(h.handleAdminUser2FARequire))
 
+	h.mux.HandleFunc("POST /admin/users/{id}/quota", h.adminOnly(h.handleAdminUserQuota))
+
 	h.mux.HandleFunc("GET /admin/backup", h.adminOnly(h.handleAdminBackup))
 	h.mux.HandleFunc("POST /admin/backup/run", h.adminOnly(h.handleAdminBackupRun))
+
+	// Phase 11 admin platform: runtime settings, database health, audit log.
+	h.mux.HandleFunc("GET /admin/settings", h.adminOnly(h.handleAdminSettings))
+	h.mux.HandleFunc("POST /admin/settings/{key}", h.adminOnly(h.handleAdminSettingSet))
+	h.mux.HandleFunc("GET /admin/database", h.adminOnly(h.handleAdminDatabase))
+	h.mux.HandleFunc("POST /admin/database/migrate", h.adminOnly(h.handleAdminDatabaseMigrate))
+	h.mux.HandleFunc("GET /admin/audit", h.adminOnly(h.handleAdminAudit))
+
+	// Web JEX import: any logged-in user, into their own account (gated).
+	h.mux.HandleFunc("GET /import", h.authed(h.handleImportForm))
+	h.mux.HandleFunc("POST /import", h.authed(h.handleImport))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	h.mux.ServeHTTP(w, r)
+	// M3: bound the request body for every mutating request so a single POST
+	// can't force the server to buffer an oversized form/upload. The JEX import
+	// route gets the larger, dedicated jex.max_import_bytes cap instead.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		limit := h.cfg.Security.MaxWebRequestSize
+		if r.URL.Path == "/import" {
+			limit = h.cfg.JEX.MaxImportBytes
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	if h.metrics == nil {
+		h.mux.ServeHTTP(w, r)
+		return
+	}
+	start := time.Now()
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	h.mux.ServeHTTP(rec, r)
+	h.metrics.ObserveHTTP("web", webRouteClass(r.URL.Path), r.Method, rec.status, time.Since(start))
+}
+
+// statusRecorder captures the response status for metrics.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// webRouteClass maps a path to a low-cardinality metric label.
+func webRouteClass(path string) string {
+	switch {
+	case path == "/login" || path == "/login/2fa" || path == "/logout":
+		return "auth"
+	case strings.HasPrefix(path, "/static/"):
+		return "static"
+	case strings.HasPrefix(path, "/admin/"):
+		return "admin"
+	case strings.HasPrefix(path, "/notes"):
+		return "notes"
+	case strings.HasPrefix(path, "/notebooks"):
+		return "notebooks"
+	case strings.HasPrefix(path, "/shares") || strings.HasPrefix(path, "/share_users"):
+		return "shares"
+	case strings.HasPrefix(path, "/account"):
+		return "account"
+	case path == "/import" || path == "/export.jex":
+		return "transfer"
+	default:
+		return "other"
+	}
 }
 
 // --- auth middleware -------------------------------------------------------
@@ -257,7 +381,18 @@ func (h *Handler) authed(next webHandler) http.HandlerFunc {
 			return
 		}
 		if r.Method != http.MethodGet {
-			if err := r.ParseForm(); err != nil {
+			// Multipart forms (the JEX import upload) must be parsed with
+			// ParseMultipartForm so the csrf field is available to the CSRF
+			// check; ParseForm alone leaves PostForm empty for multipart, and
+			// then PostFormValue never re-parses. A small in-memory budget
+			// spills large file parts to private temp files on disk.
+			var perr error
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+				perr = r.ParseMultipartForm(1 << 20)
+			} else {
+				perr = r.ParseForm()
+			}
+			if perr != nil {
 				h.forbidden(w, r, "Malformed form submission.")
 				return
 			}
@@ -296,8 +431,11 @@ func (h *Handler) checkCSRF(r *http.Request, sess *model.Session) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(sess.CSRFToken)) == 1
 }
 
-// sameOrigin reports whether the request's Origin/Referer (if any) matches the
-// configured BaseURL host. A missing header passes (non-browser clients).
+// sameOrigin reports whether the request's Origin/Referer matches the
+// configured BaseURL host. When a header is present it must match. When BOTH
+// are absent it fails closed (M6) — except in dev, where the test harness and
+// non-browser tools post without these headers. Real browsers always send at
+// least one on a cross-document POST, so prod loses nothing.
 func (h *Handler) sameOrigin(r *http.Request) bool {
 	check := func(header string) (bool, bool) {
 		v := r.Header.Get(header)
@@ -316,7 +454,8 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 	if present, ok := check("Referer"); present {
 		return ok
 	}
-	return true
+	// Both absent: fail closed unless running in dev.
+	return h.cfg.Env == "dev"
 }
 
 // --- rendering -------------------------------------------------------------
@@ -330,6 +469,7 @@ type pageData struct {
 	Backup    bool // backup admin page available (backupNow non-nil)
 	TwoFA     bool // 2FA globally available
 	SMTP      bool // email features available
+	WebImport bool // web JEX import available
 	Data      any
 }
 
@@ -368,6 +508,7 @@ func parseTemplates() map[string]*template.Template {
 		"login.html", "login_2fa.html", "notebooks.html", "note.html", "note_edit.html",
 		"admin_users.html", "admin_backup.html", "error.html",
 		"account.html", "twofa_codes.html", "forgot.html", "reset.html",
+		"admin_settings.html", "admin_database.html", "admin_audit.html", "import.html",
 	}
 	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
@@ -388,7 +529,8 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 		return
 	}
 	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
-		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp")}
+		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp"),
+		WebImport: h.featureEnabled("web_jex_import")}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}
@@ -399,6 +541,9 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// L-series: authenticated pages may carry personal note content; keep them
+	// out of shared/proxy caches and browser back-forward disk cache.
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(status)
 	buf.WriteTo(w)
 }

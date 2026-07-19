@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
 )
@@ -28,7 +29,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		h.forbidden(w, r, "Request origin rejected.")
 		return
 	}
-	if !h.limiter.allow(clientIP(r)) {
+	if !h.limiter.allow(h.clientIP(r)) {
 		h.renderLoginError(w, r, "Too many attempts. Please wait a few minutes and try again.")
 		return
 	}
@@ -38,6 +39,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := h.auth.VerifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, service.ErrBadCredentials) {
+			h.audit.Record(r.Context(), nil, email, audit.LoginFailure, "web", "bad credentials", h.clientIP(r))
 			h.renderLoginError(w, r, "Invalid email or password.")
 			return
 		}
@@ -74,6 +76,7 @@ func (h *Handler) completeWebLogin(w http.ResponseWriter, r *http.Request, user 
 		SameSite: http.SameSiteLaxMode,
 		Secure:   h.cfg.Web.SecureCookies,
 	})
+	h.audit.Record(r.Context(), user, user.Email, audit.LoginSuccess, "web", "", h.clientIP(r))
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
@@ -86,6 +89,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, user *mod
 	if err := h.auth.Logout(r.Context(), sess.ID); err != nil {
 		h.log.Error("web: logout failed", "err", err)
 	}
+	h.audit.Record(r.Context(), user, user.Email, audit.Logout, "web", "", h.clientIP(r))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: h.cfg.Web.SecureCookies,

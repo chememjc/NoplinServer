@@ -43,6 +43,14 @@ func (q *queries) DeleteSessionsByUser(ctx context.Context, userID string) error
 	return err
 }
 
+// CountActiveSessions returns the number of sessions created at or after
+// cutoff (i.e. not yet expired), for the active-sessions metric gauge.
+func (q *queries) CountActiveSessions(ctx context.Context, cutoff int64) (int64, error) {
+	var n int64
+	err := q.queryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE created_time >= ?`, cutoff).Scan(&n)
+	return n, err
+}
+
 func (q *queries) DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error) {
 	res, err := q.exec(ctx, `DELETE FROM sessions WHERE created_time < ?`, cutoff)
 	if err != nil {

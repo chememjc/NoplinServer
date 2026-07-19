@@ -124,3 +124,58 @@ dsn = ""
 # uses a 1-writer/8-reader pool pair). Must be positive when driver is not
 # sqlite. Env: NOPLIN_DB_MAX_CONNS
 max_conns = 20
+
+
+# --- Phase 11 admin platform -------------------------------------------------
+#
+# Feature flags below are CONFIG DEFAULTS. Any of them (plus the quota default)
+# can be overridden live from the admin UI (/admin/settings), which stores the
+# override in the database; a stored value wins over the config default and
+# takes effect within a few seconds without a restart.
+
+[features]
+# Config defaults for the toggleable features. Env:
+#   NOPLIN_FEATURES_PUBLISHING, NOPLIN_FEATURES_FOLDER_SHARING,
+#   NOPLIN_FEATURES_WEB_JEX_IMPORT
+publishing = true
+folder_sharing = true
+web_jex_import = true
+
+[metrics]
+# Prometheus /metrics endpoint, served on its OWN listener (never the public
+# app port). "enabled" is the config default for the feature.metrics setting.
+# Env: NOPLIN_METRICS_ENABLED, NOPLIN_METRICS_LISTEN, NOPLIN_METRICS_TOKEN
+enabled = false
+listen = "127.0.0.1:9101"
+# Optional bearer token; when set, /metrics requires "Authorization: Bearer <token>".
+token = ""
+
+[quota]
+# Global default per-user storage quota in bytes (owner-charged; 0 = unlimited).
+# A user's own max_total_size overrides this. Config default for the
+# quota.default_max_total_size setting. Env: NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE
+default_max_total_size = 0
+
+[setup]
+# Force the first-run setup wizard even when a database is configured. Normally
+# the wizard triggers only for an external driver with an empty DSN and no
+# bootstrap file. Env: NOPLIN_SETUP_REQUIRE_WIZARD
+require_wizard = false
+
+[security]
+# Trusted reverse-proxy policy. X-Real-IP / X-Forwarded-For are honored ONLY
+# when the direct peer is trusted; otherwise the peer address is used. Configure
+# EITHER a list of proxy CIDRs OR a count of proxies in front.
+trusted_proxies = []       # e.g. ["127.0.0.1/32", "10.0.0.0/8"]
+trusted_proxy_count = 0
+# Login rate limit (per client IP). Env: NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS,
+# NOPLIN_SECURITY_LOGIN_WINDOW
+login_max_attempts = 20
+login_window = "15m"
+# Max body size for web (non-import) requests, bytes. Env:
+# NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE
+max_web_request_size = 4194304
+
+[jex]
+# Max size of a web JEX import upload, bytes. Env: NOPLIN_JEX_MAX_IMPORT_BYTES
+max_import_bytes = 104857600

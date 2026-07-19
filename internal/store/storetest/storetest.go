@@ -30,6 +30,106 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("TwoFAColumns", func(t *testing.T) { testTwoFAColumns(t, newStore(t)) })
 	t.Run("RecoveryCodes", func(t *testing.T) { testRecoveryCodes(t, newStore(t)) })
 	t.Run("PasswordResetTokens", func(t *testing.T) { testPasswordResetTokens(t, newStore(t)) })
+	t.Run("Settings", func(t *testing.T) { testSettings(t, newStore(t)) })
+	t.Run("AuditLog", func(t *testing.T) { testAuditLog(t, newStore(t)) })
+	t.Run("QuotaColumns", func(t *testing.T) { testQuotaColumns(t, newStore(t)) })
+}
+
+// testSettings round-trips the settings table (get/all/set/delete).
+func testSettings(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	if _, ok, err := s.Read().SettingGet(ctx, "feature.x"); err != nil || ok {
+		t.Fatalf("absent setting should be (_, false, nil), got ok=%v err=%v", ok, err)
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.SettingSet(ctx, "feature.x", "true", 10) })
+	mustWrite(t, s, func(q store.Q) error { return q.SettingSet(ctx, "quota.default", "42", 10) })
+	v, ok, err := s.Read().SettingGet(ctx, "feature.x")
+	if err != nil || !ok || v != "true" {
+		t.Fatalf("SettingGet feature.x = %q ok=%v err=%v", v, ok, err)
+	}
+	// Update in place.
+	mustWrite(t, s, func(q store.Q) error { return q.SettingSet(ctx, "feature.x", "false", 20) })
+	v, _, _ = s.Read().SettingGet(ctx, "feature.x")
+	if v != "false" {
+		t.Fatalf("SettingSet did not update in place, got %q", v)
+	}
+	all, err := s.Read().SettingAll(ctx)
+	if err != nil || len(all) != 2 || all["feature.x"] != "false" || all["quota.default"] != "42" {
+		t.Fatalf("SettingAll = %v err=%v", all, err)
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.SettingDelete(ctx, "feature.x") })
+	if _, ok, _ := s.Read().SettingGet(ctx, "feature.x"); ok {
+		t.Fatal("SettingDelete did not remove the key")
+	}
+	// Deleting a missing key is a no-op.
+	mustWrite(t, s, func(q store.Q) error { return q.SettingDelete(ctx, "feature.x") })
+}
+
+// testAuditLog exercises append + filtered, paginated query.
+func testAuditLog(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	entries := []model.AuditEntry{
+		{ActorUserID: "u1", ActorEmail: "a@x", Action: "login.success", Target: "web", IP: "1.1.1.1", CreatedTime: 100},
+		{ActorUserID: "u1", ActorEmail: "a@x", Action: "login.failure", Target: "web", IP: "1.1.1.1", CreatedTime: 200},
+		{ActorUserID: "u2", ActorEmail: "b@x", Action: "login.success", Target: "api", IP: "2.2.2.2", CreatedTime: 300},
+	}
+	for i := range entries {
+		e := entries[i]
+		mustWrite(t, s, func(q store.Q) error { return q.AppendAudit(ctx, &e) })
+	}
+	// Newest first, no filter.
+	all, err := s.Read().AuditPage(ctx, store.AuditFilter{Limit: 10})
+	if err != nil || len(all) != 3 || all[0].CreatedTime != 300 {
+		t.Fatalf("AuditPage all = %+v err=%v", all, err)
+	}
+	// Filter by action.
+	byAction, _ := s.Read().AuditPage(ctx, store.AuditFilter{Action: "login.success", Limit: 10})
+	if len(byAction) != 2 {
+		t.Fatalf("filter by action: want 2, got %d", len(byAction))
+	}
+	// Filter by actor (email or user id).
+	byActor, _ := s.Read().AuditPage(ctx, store.AuditFilter{Actor: "u1", Limit: 10})
+	if len(byActor) != 2 {
+		t.Fatalf("filter by actor id: want 2, got %d", len(byActor))
+	}
+	byEmail, _ := s.Read().AuditPage(ctx, store.AuditFilter{Actor: "b@x", Limit: 10})
+	if len(byEmail) != 1 {
+		t.Fatalf("filter by actor email: want 1, got %d", len(byEmail))
+	}
+	// Keyset pagination: first page of 2, then before cursor.
+	page1, _ := s.Read().AuditPage(ctx, store.AuditFilter{Limit: 2})
+	if len(page1) != 2 {
+		t.Fatalf("page1 want 2, got %d", len(page1))
+	}
+	page2, _ := s.Read().AuditPage(ctx, store.AuditFilter{Limit: 2, BeforeID: page1[len(page1)-1].ID})
+	if len(page2) != 1 || page2[0].CreatedTime != 100 {
+		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+// testQuotaColumns round-trips max_total_size and the maintained total_size.
+func testQuotaColumns(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	u := testUser(t, s)
+	if u.MaxTotalSize != 0 || u.TotalSize != 0 {
+		t.Fatalf("new user should default to zero quota/usage: %+v", u)
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		u.MaxTotalSize = 1000
+		u.UpdatedTime = 2
+		return q.UpdateUser(ctx, u)
+	})
+	mustWrite(t, s, func(q store.Q) error { return q.AddUserTotalSize(ctx, u.ID, 250) })
+	mustWrite(t, s, func(q store.Q) error { return q.AddUserTotalSize(ctx, u.ID, 100) })
+	got, _ := s.Read().UserByID(ctx, u.ID)
+	if got.MaxTotalSize != 1000 || got.TotalSize != 350 {
+		t.Fatalf("quota columns = max %d total %d, want 1000/350", got.MaxTotalSize, got.TotalSize)
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.AddUserTotalSize(ctx, u.ID, -350) })
+	got, _ = s.Read().UserByID(ctx, u.ID)
+	if got.TotalSize != 0 {
+		t.Fatalf("total_size should return to 0, got %d", got.TotalSize)
+	}
 }
 
 // testTwoFAColumns round-trips the TOTP fields added to users.

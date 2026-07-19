@@ -151,3 +151,92 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadPhase11Sections(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	body := `
+base_url = "https://notes.example.com"
+[features]
+publishing = false
+folder_sharing = false
+web_jex_import = false
+[metrics]
+enabled = true
+listen = "127.0.0.1:9200"
+token = "abc"
+[quota]
+default_max_total_size = 1048576
+[setup]
+require_wizard = true
+[security]
+trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16"]
+trusted_proxy_count = 2
+login_max_attempts = 50
+login_window = "30m"
+max_web_request_size = 8388608
+[jex]
+max_import_bytes = 52428800
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Features.Publishing || cfg.Features.FolderSharing || cfg.Features.WebJEXImport {
+		t.Errorf("features not parsed: %+v", cfg.Features)
+	}
+	if !cfg.Metrics.Enabled || cfg.Metrics.Listen != "127.0.0.1:9200" || cfg.Metrics.Token != "abc" {
+		t.Errorf("metrics not parsed: %+v", cfg.Metrics)
+	}
+	if cfg.Quota.DefaultMaxTotalSize != 1048576 {
+		t.Errorf("quota not parsed: %d", cfg.Quota.DefaultMaxTotalSize)
+	}
+	if !cfg.Setup.RequireWizard {
+		t.Errorf("setup not parsed")
+	}
+	if len(cfg.Security.TrustedProxies) != 2 || cfg.Security.TrustedProxyCount != 2 ||
+		cfg.Security.LoginMaxAttempts != 50 || cfg.Security.MaxWebRequestSize != 8388608 {
+		t.Errorf("security not parsed: %+v", cfg.Security)
+	}
+	if w, _ := cfg.LoginWindow(); w.Minutes() != 30 {
+		t.Errorf("login_window = %v", w)
+	}
+	if cfg.JEX.MaxImportBytes != 52428800 {
+		t.Errorf("jex not parsed: %d", cfg.JEX.MaxImportBytes)
+	}
+}
+
+func TestValidateRejectsPhase11BadValues(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"insecure cookies in prod": func(c *Config) { c.Env = "prod"; c.Web.SecureCookies = false },
+		"zero login attempts":      func(c *Config) { c.Security.LoginMaxAttempts = 0 },
+		"bad login window":         func(c *Config) { c.Security.LoginWindow = "soon" },
+		"zero web request size":    func(c *Config) { c.Security.MaxWebRequestSize = 0 },
+		"zero jex import bytes":    func(c *Config) { c.JEX.MaxImportBytes = 0 },
+		"bad trusted proxy cidr":   func(c *Config) { c.Security.TrustedProxies = []string{"not-a-cidr"} },
+	} {
+		cfg := Default()
+		mutate(&cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
+
+func TestEnvOverridesPhase11(t *testing.T) {
+	t.Setenv("NOPLIN_METRICS_ENABLED", "true")
+	t.Setenv("NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE", "999")
+	t.Setenv("NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS", "7")
+	t.Setenv("NOPLIN_JEX_MAX_IMPORT_BYTES", "123")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Metrics.Enabled || cfg.Quota.DefaultMaxTotalSize != 999 ||
+		cfg.Security.LoginMaxAttempts != 7 || cfg.JEX.MaxImportBytes != 123 {
+		t.Errorf("phase 11 env overrides not applied: %+v", cfg)
+	}
+}

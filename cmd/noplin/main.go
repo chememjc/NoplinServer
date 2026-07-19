@@ -15,6 +15,8 @@ const usage = `Noplin Server - Joplin-compatible sync server
 Usage:
   noplin serve   --config <file>            Run the server
   noplin migrate --config <file>            Apply database migrations and exit
+  noplin db      <init|status> --config <file>
+                                            Initialize or inspect the database
   noplin user    <add|list|enable|disable|reset-password> [flags]
                                             Manage user accounts
   noplin backup  --config <file> [--dir <dir>] [--no-gzip]
@@ -39,6 +41,8 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "migrate":
 		err = cmdMigrate(os.Args[2:])
+	case "db":
+		err = cmdDB(os.Args[2:])
 	case "user":
 		err = cmdUser(os.Args[2:])
 	case "backup":

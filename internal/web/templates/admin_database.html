@@ -1,0 +1,23 @@
+{{define "body"}}
+<h1>Database</h1>
+<div class="card">
+  <p><strong>Driver:</strong> {{.Data.Driver}}</p>
+  <p><strong>Reachable:</strong> {{if .Data.Reachable}}yes ({{.Data.LatencyMillis}} ms ping){{else}}no{{end}}</p>
+  {{if .Data.Error}}<p class="muted">Error: {{.Data.Error}}</p>{{end}}
+  <p><strong>Schema version:</strong> {{.Data.SchemaVersion}}</p>
+  <form class="inline" method="post" action="/admin/database/migrate">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <button type="submit">Run pending migrations</button>
+  </form>
+</div>
+
+{{if .Data.Tables}}
+<h2>Table counts</h2>
+<table class="grid">
+  <thead><tr><th>Table</th><th>Rows</th></tr></thead>
+  <tbody>
+  {{range .Data.Tables}}<tr><td>{{.Table}}</td><td>{{.Count}}</td></tr>{{end}}
+  </tbody>
+</table>
+{{end}}
+{{end}}

@@ -3,7 +3,7 @@
 
 <table class="grid">
   <thead>
-    <tr><th>Email</th><th>Admin</th><th>Enabled</th>{{if .Data.TwoFA}}<th>2FA</th>{{end}}<th>Created</th><th></th></tr>
+    <tr><th>Email</th><th>Admin</th><th>Enabled</th>{{if .Data.TwoFA}}<th>2FA</th>{{end}}<th>Usage / Quota</th><th>Created</th><th></th></tr>
   </thead>
   <tbody>
     {{range .Data.Users}}
@@ -16,6 +16,14 @@
             {{if .TOTPEnabled}}on{{else}}off{{end}}{{if .TOTPRequired}} <span class="muted">(required)</span>{{end}}
           </td>
         {{end}}
+        <td>
+          {{.TotalSize}} / {{if .MaxTotalSize}}{{.MaxTotalSize}}{{else}}&infin;{{end}} bytes
+          <form class="inline" method="post" action="/admin/users/{{.ID}}/quota">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="number" name="max_total_size" min="0" value="{{.MaxTotalSize}}" style="width:8rem">
+            <button type="submit" class="linkbtn">Set</button>
+          </form>
+        </td>
         <td>{{.CreatedTime}}</td>
         <td class="rowactions">
           {{if ne .ID $.Data.Self}}

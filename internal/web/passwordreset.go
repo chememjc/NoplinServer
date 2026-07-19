@@ -58,7 +58,7 @@ func (h *Handler) handleForgot(w http.ResponseWriter, r *http.Request) {
 			forgotData{Unconfigured: true})
 		return
 	}
-	if !h.limiter.allow(clientIP(r)) {
+	if !h.limiter.allow(h.clientIP(r)) {
 		h.render(w, r, http.StatusTooManyRequests, "forgot.html", "Forgot password", nil, nil,
 			forgotData{Sent: true}) // don't reveal rate-limit state distinctly
 		return

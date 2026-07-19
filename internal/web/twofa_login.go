@@ -30,7 +30,7 @@ func (h *Handler) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Rate-limit second-factor guesses per IP, same budget as password login.
-	if !h.limiter.allow(clientIP(r)) {
+	if !h.limiter.allow(h.clientIP(r)) {
 		h.render(w, r, http.StatusTooManyRequests, "login_2fa.html", "Two-factor authentication",
 			nil, nil, "Too many attempts. Please wait a few minutes and try again.")
 		return

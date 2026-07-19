@@ -4,8 +4,12 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
+	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/clientip"
 	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
@@ -29,15 +33,30 @@ type Server struct {
 	locks   *service.Locks
 	shares  *service.Shares
 	limiter *loginLimiter
+	trust   clientip.Trust
+	audit   *audit.Logger
+	metrics *metrics.Metrics
 }
 
 // New builds the root HTTP handler. The web UI mounts alongside /api in a
 // later phase. nudge, when non-nil, is the share reconciler's wakeup channel:
 // the item write path pings it after touching a shared item.
 func New(cfg config.Config, st store.Store, log *slog.Logger, version string, nudge chan<- struct{}) http.Handler {
+	return NewServer(cfg, st, log, version, nudge).Handler()
+}
+
+// NewServer builds the API server. Handler() returns the wrapped http.Handler.
+// It is exported so the serve boot flow can attach a metrics recorder and share
+// one items/quota configuration.
+func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version string, nudge chan<- struct{}) *Server {
 	items := service.NewItems(st, cfg.MaxItemSize)
 	if nudge != nil {
 		items.SetShareSyncNudge(nudge)
+	}
+	trust, _ := clientip.NewTrust(cfg.Security.TrustedProxies, cfg.Security.TrustedProxyCount)
+	window, err := cfg.LoginWindow()
+	if err != nil {
+		window = 15 * time.Minute // fallback; config is validated before New
 	}
 	s := &Server{
 		cfg: cfg, st: st, log: log, version: version,
@@ -47,11 +66,23 @@ func New(cfg config.Config, st store.Store, log *slog.Logger, version string, nu
 		delta:   service.NewDelta(st, cfg.DeltaLimit),
 		locks:   service.NewLocks(st, cfg.LockTTL()),
 		shares:  service.NewShares(st),
-		limiter: newLoginLimiter(10),
+		limiter: newLoginLimiter(cfg.Security.LoginMaxAttempts, window),
+		trust:   trust,
+		audit:   audit.New(st, log),
 	}
 	s.routes()
-	return s.withMiddleware(s.mux)
+	return s
 }
+
+// Items exposes the server's item write path so the boot flow can wire the
+// quota provider once and reuse it.
+func (s *Server) Items() *service.Items { return s.items }
+
+// SetMetrics attaches a metrics recorder; nil disables instrumentation.
+func (s *Server) SetMetrics(m *metrics.Metrics) { s.metrics = m }
+
+// Handler returns the middleware-wrapped API handler.
+func (s *Server) Handler() http.Handler { return s.withMiddleware(s.mux) }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/ping", s.handlePing)

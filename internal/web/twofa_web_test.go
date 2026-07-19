@@ -17,11 +17,13 @@ import (
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
 )
@@ -178,6 +180,7 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.Env = "dev"
 	cfg.SMTP.Enabled = true
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
@@ -185,7 +188,7 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	twoFA := newTestTwoFA(t, st)
 	sender := &captureSender{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := New(cfg, st, auth, items, shares, twoFA, sender, log, nil)
+	handler := New(cfg, st, auth, items, shares, twoFA, sender, settings.NewService(st), audit.New(st, log), log, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
