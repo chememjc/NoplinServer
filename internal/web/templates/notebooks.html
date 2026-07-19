@@ -31,7 +31,10 @@
       {{if .Data.Notes}}
         <ul class="notelist">
           {{range .Data.Notes}}
-            <li><a href="/notes/{{.JopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a></li>
+            <li>
+              <a href="/notes/{{.JopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a>
+              {{if .Published}}<span class="badge badge-pub" title="Published: this note has a public link">🌐 Published</span>{{end}}
+            </li>
           {{end}}
         </ul>
       {{else}}
@@ -50,6 +53,95 @@
       </details>
     {{else}}
       <p class="muted">Select a notebook to see its notes.</p>
+    {{end}}
+
+    {{if .Data.FolderShares}}
+    <section class="sharing">
+      <h2>Shared notebooks</h2>
+      <ul class="sharelist">
+        {{range .Data.FolderShares}}
+          <li class="shareitem">
+            <div class="sharehead">
+              <strong>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</strong>
+              {{if .Share}}<span class="badge badge-shared" title="Shared with {{len .Recipients}} recipient(s)">👥 Shared · {{len .Recipients}}</span>{{end}}
+            </div>
+            {{if .Share}}
+              {{if .Recipients}}
+                <table class="grid recipients">
+                  <thead><tr><th>Recipient</th><th>Status</th><th>Access</th><th></th></tr></thead>
+                  <tbody>
+                  {{range .Recipients}}
+                    <tr>
+                      <td>{{.UserEmail}}</td>
+                      <td>{{shareStatus .ShareUser.Status}}</td>
+                      <td>{{accessLabel .ShareUser.CanWrite}}</td>
+                      <td>
+                        <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/remove" data-confirm="Remove this recipient?">
+                          <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                          <button type="submit" class="linkbtn danger">Remove</button>
+                        </form>
+                      </td>
+                    </tr>
+                  {{end}}
+                  </tbody>
+                </table>
+              {{else}}
+                <p class="muted">No recipients yet.</p>
+              {{end}}
+              <form class="rowform" method="post" action="/shares/{{.Share.ID}}/invite">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <input type="email" name="email" placeholder="recipient@example.com" required>
+                <label class="inline"><input type="checkbox" name="can_write" value="1"> can edit</label>
+                <button type="submit">Invite</button>
+              </form>
+              <form class="inline" method="post" action="/shares/{{.Share.ID}}/unshare" data-confirm="Stop sharing this notebook?">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <button type="submit" class="linkbtn danger">Unshare notebook</button>
+              </form>
+            {{else}}
+              <form class="inline" method="post" action="/notebooks/{{.JopID}}/share">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <button type="submit">Share this notebook</button>
+              </form>
+            {{end}}
+          </li>
+        {{end}}
+      </ul>
+    </section>
+    {{end}}
+
+    {{if .Data.Invitations}}
+    <section class="invitations">
+      <h2>Shared with you</h2>
+      <ul class="sharelist">
+        {{range .Data.Invitations}}
+          <li class="shareitem">
+            <div class="sharehead">
+              <strong>Notebook from {{.OwnerEmail}}</strong>
+              <span class="badge">{{shareStatus .ShareUser.Status}}</span>
+              <span class="muted">{{accessLabel .ShareUser.CanWrite}}</span>
+            </div>
+            <div class="rowactions">
+              {{if eq (shareStatus .ShareUser.Status) "pending"}}
+                <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/accept">
+                  <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                  <button type="submit">Accept</button>
+                </form>
+                <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/reject">
+                  <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                  <button type="submit" class="linkbtn danger">Reject</button>
+                </form>
+              {{else}}
+                <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/leave" data-confirm="Leave this shared notebook?">
+                  <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                  <button type="submit" class="linkbtn danger">Leave</button>
+                </form>
+              {{end}}
+            </div>
+          </li>
+        {{end}}
+      </ul>
+    </section>
     {{end}}
   </section>
 </div>

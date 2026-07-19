@@ -2,6 +2,8 @@
 <article class="note">
   <div class="notehead">
     <h1>{{if .Data.Title}}{{.Data.Title}}{{else}}(untitled){{end}}</h1>
+    {{if .Data.Share}}<span class="badge badge-pub" title="Published: this note has a public link">🌐 Published</span>{{end}}
+    {{if .Data.FolderShared}}<span class="badge badge-shared" title="In a shared notebook with {{.Data.FolderRecipients}} recipient(s)">👥 Shared · {{.Data.FolderRecipients}}</span>{{end}}
     <div class="actions">
       {{if not .Data.Encrypted}}<a class="btn" href="/notes/{{.Data.JopID}}/edit">Edit</a>{{end}}
       <a class="btn" href="/notebooks{{if .Data.FolderID}}?folder={{.Data.FolderID}}{{end}}">Back</a>
@@ -17,5 +19,46 @@
   {{else}}
     <div class="rendered">{{.Data.Body}}</div>
   {{end}}
+
+  <section class="sharepanel">
+    <h2>Sharing</h2>
+    {{if .Data.Share}}
+      <p>This note is <strong>published</strong>. Anyone with the link can view it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
+      <p class="publiclink">
+        <label>Public link
+          <input type="text" readonly value="{{.Data.Share.PublicURL}}" onclick="this.select()" size="60">
+        </label>
+        <span class="muted">Copy this link to share it.</span>
+      </p>
+      <ul class="sharemeta">
+        <li>Password protection: {{if .Data.Share.PasswordProtected}}<strong>on</strong>{{else}}off{{end}}</li>
+        <li>Expiry: {{if .Data.Share.HasExpiry}}{{.Data.Share.ExpiresLabel}}{{if .Data.Share.Expired}} <strong class="danger">(expired)</strong>{{end}}{{else}}never{{end}}</li>
+      </ul>
+      <form class="inline" method="post" action="/notes/{{.Data.JopID}}/unpublish" data-confirm="Unpublish this note? The public link will stop working.">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <button type="submit" class="btn danger">Unpublish</button>
+      </form>
+    {{else if .Data.Encrypted}}
+      <p class="muted">Encrypted notes cannot be published from the web UI.</p>
+    {{else}}
+      <p class="muted">This note is not published.</p>
+      <form class="stack" method="post" action="/notes/{{.Data.JopID}}/publish">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <label>Password (optional)
+          <input type="password" name="password" autocomplete="new-password" placeholder="Leave blank for no password">
+        </label>
+        <label>Expires
+          <select name="expiry">
+            <option value="never">Never</option>
+            <option value="1h">In 1 hour</option>
+            <option value="1d">In 1 day</option>
+            <option value="7d">In 7 days</option>
+            <option value="30d">In 30 days</option>
+          </select>
+        </label>
+        <button type="submit">Publish note</button>
+      </form>
+    {{end}}
+  </section>
 </article>
 {{end}}

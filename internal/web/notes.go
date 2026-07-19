@@ -9,6 +9,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/serial"
+	"curtisanalytical.com/noplin/internal/service"
 )
 
 // folderNode is a notebook in the sidebar tree.
@@ -21,8 +22,9 @@ type folderNode struct {
 
 // noteRef is a note entry in a notebook's note list.
 type noteRef struct {
-	JopID string
-	Title string
+	JopID     string
+	Title     string
+	Published bool // has a public publish link (globe badge)
 }
 
 // loadFolders lists every folder (jop_type=2) and parses its content once to
@@ -87,10 +89,28 @@ func (h *Handler) notesInFolder(ctx context.Context, userID, folderJopID string)
 		}
 		refs = append(refs, noteRef{JopID: m.JopID, Title: title})
 	}
+	// Annotate each note with its publish status for the row badge (personal
+	// scale: one cheap lookup per visible note).
+	for i := range refs {
+		pub, err := h.st.Read().ShareByNote(ctx, userID, refs[i].JopID)
+		if err != nil {
+			return nil, err
+		}
+		refs[i].Published = pub != nil
+	}
 	sort.Slice(refs, func(i, j int) bool {
 		return strings.ToLower(refs[i].Title) < strings.ToLower(refs[j].Title)
 	})
 	return refs, nil
+}
+
+// folderShareView is a root notebook plus its (optional) folder-share state,
+// driving the "Sharing" section on the notebooks page.
+type folderShareView struct {
+	JopID      string
+	Title      string
+	Share      *model.Share            // nil => not shared yet
+	Recipients []service.ShareUserView // recipients when shared
 }
 
 type notebooksData struct {
@@ -98,6 +118,9 @@ type notebooksData struct {
 	SelectedID    string
 	SelectedTitle string
 	Notes         []noteRef
+	// Sharing (deliverable 4).
+	FolderShares []folderShareView
+	Invitations  []service.InvitationView
 }
 
 func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -107,6 +130,26 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 	data := notebooksData{Tree: buildTree(folders)}
+
+	// Folder-share status for each root notebook (only roots can be shared).
+	for _, root := range data.Tree {
+		fv := folderShareView{JopID: root.JopID, Title: root.Title}
+		info, err := h.shares.ShareInfoByJopID(r.Context(), user, root.JopID)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		fv.Share = info.FolderShare
+		fv.Recipients = info.Recipients
+		data.FolderShares = append(data.FolderShares, fv)
+	}
+	// Incoming folder-share invitations addressed to this user.
+	invs, err := h.shares.IncomingInvitations(r.Context(), user)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	data.Invitations = invs
 
 	if sel := r.URL.Query().Get("folder"); sel != "" {
 		for _, f := range folders {
@@ -134,6 +177,10 @@ type noteViewData struct {
 	FolderID  string
 	Encrypted bool
 	Body      template.HTML
+	// Sharing status (deliverable 3 & 5).
+	Share            *shareView // non-nil when this note is published
+	FolderShared     bool       // the note's parent notebook is shared
+	FolderRecipients int        // number of recipients on that folder share
 }
 
 func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -148,6 +195,25 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 	data := noteViewData{JopID: jopID, FolderID: it.JopParentID, Encrypted: it.JopEncryptionApplied}
+
+	// Publish status for this note.
+	if info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID); err != nil {
+		h.serverError(w, r, err)
+		return
+	} else {
+		data.Share = h.newShareView(info.NoteShare)
+	}
+	// Shared-with-users status inherited from the (root) parent notebook.
+	if it.JopParentID != "" {
+		if pinfo, err := h.shares.ShareInfoByJopID(r.Context(), user, it.JopParentID); err != nil {
+			h.serverError(w, r, err)
+			return
+		} else if pinfo.FolderShare != nil {
+			data.FolderShared = true
+			data.FolderRecipients = len(pinfo.Recipients)
+		}
+	}
+
 	if it.JopEncryptionApplied {
 		h.render(w, r, http.StatusOK, "note.html", "Note", user, sess, data)
 		return

@@ -34,12 +34,15 @@ const (
 )
 
 type testEnv struct {
-	t      *testing.T
-	srv    *httptest.Server
-	st     store.Store
-	items  *service.Items
-	client *http.Client
-	userID string
+	t       *testing.T
+	srv     *httptest.Server
+	st      store.Store
+	items   *service.Items
+	shares  *service.Shares
+	client  *http.Client
+	userID  string
+	user    *model.User
+	handler *Handler
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -72,9 +75,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	cfg := config.Default()
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
+	shares := service.NewShares(st)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	backup := func(ctx context.Context) (string, error) { return "/backups/test.sqlite.gz", nil }
-	srv := httptest.NewServer(New(cfg, st, auth, items, log, backup))
+	handler := New(cfg, st, auth, items, shares, log, backup)
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
 	jar, _ := cookiejar.New(nil)
@@ -84,7 +89,7 @@ func newTestEnv(t *testing.T) *testEnv {
 			return http.ErrUseLastResponse // never follow, so we can assert on 3xx + Location
 		},
 	}
-	return &testEnv{t: t, srv: srv, st: st, items: items, client: client, userID: user.ID}
+	return &testEnv{t: t, srv: srv, st: st, items: items, shares: shares, client: client, userID: user.ID, user: user, handler: handler.(*Handler)}
 }
 
 func (e *testEnv) get(path string) (*http.Response, string) {

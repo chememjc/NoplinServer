@@ -1,0 +1,346 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"curtisanalytical.com/noplin/internal/model"
+)
+
+// createNote posts a new note into folderID and returns its jop id.
+func (e *testEnv) createNote(folderID, title, body, csrf string) string {
+	e.t.Helper()
+	resp := e.postForm("/notes", url.Values{
+		"folder": {folderID}, "title": {title}, "body": {body}, "csrf": {csrf},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		e.t.Fatalf("create note: status %d", resp.StatusCode)
+	}
+	return strings.TrimPrefix(resp.Header.Get("Location"), "/notes/")
+}
+
+// publicClient returns a fresh cookie-jarred client with no session, for
+// hitting the unauthenticated public publish endpoints.
+func (e *testEnv) publicClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func (e *testEnv) publicGet(client *http.Client, path string) (*http.Response, string) {
+	e.t.Helper()
+	resp, err := client.Get(e.srv.URL + path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	b, _ := readAll(resp)
+	return resp, b
+}
+
+func readAll(resp *http.Response) (string, error) {
+	defer resp.Body.Close()
+	var sb strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := resp.Body.Read(buf)
+		sb.Write(buf[:n])
+		if err != nil {
+			return sb.String(), nil
+		}
+	}
+}
+
+// TestMarkdownSanitizerM9 asserts dangerous link/image URLs are neutralized.
+func TestMarkdownSanitizerM9(t *testing.T) {
+	e := newTestEnv(t)
+	body := "[x](javascript:alert(1)) and ![y](data:text/html,<script>alert(2)</script>) " +
+		"and [ok](https://example.com) and ![img](data:image/png;base64,AAAA)"
+	out := string(e.handler.renderMarkdown(body))
+
+	if strings.Contains(out, "javascript:") {
+		t.Errorf("javascript: URL survived sanitization:\n%s", out)
+	}
+	if strings.Contains(out, "data:text/html") {
+		t.Errorf("data:text/html URL survived sanitization:\n%s", out)
+	}
+	// The visible link text stays; only the destination is neutralized.
+	if !strings.Contains(out, ">x<") {
+		t.Errorf("link text lost:\n%s", out)
+	}
+	// Safe URLs pass through untouched.
+	if !strings.Contains(out, "https://example.com") {
+		t.Errorf("safe https URL was stripped:\n%s", out)
+	}
+	if !strings.Contains(out, "data:image/png;base64,AAAA") {
+		t.Errorf("data:image URL should be allowed:\n%s", out)
+	}
+}
+
+// TestPublishAndUnpublish covers the happy path: publish -> public 200 with
+// the rendered body -> unpublish -> public 404.
+func TestPublishAndUnpublish(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Public Note", "Hello **world** body", token)
+
+	// Publish (no password, never expires).
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+	if err != nil || share == nil {
+		t.Fatalf("share not created: %v", err)
+	}
+
+	// Public page (no session) renders the body.
+	pub := e.publicClient()
+	presp, pbody := e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("public share status %d", presp.StatusCode)
+	}
+	if !strings.Contains(pbody, "<strong>world</strong>") {
+		t.Fatalf("public page missing rendered body:\n%s", pbody)
+	}
+	// The public page must be standalone (no authenticated nav/session leak).
+	if strings.Contains(pbody, "Log out") || strings.Contains(pbody, userEmail) {
+		t.Fatalf("public page leaked authenticated chrome:\n%s", pbody)
+	}
+	if got := presp.Header.Get("Content-Security-Policy"); got != publicCSP {
+		t.Fatalf("public CSP = %q, want %q", got, publicCSP)
+	}
+
+	// Unpublish -> public 404.
+	resp = e.postForm("/notes/"+noteID+"/unpublish", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("unpublish status %d", resp.StatusCode)
+	}
+	presp, _ = e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusNotFound {
+		t.Fatalf("after unpublish public status = %d, want 404", presp.StatusCode)
+	}
+}
+
+func TestPublishPasswordProtected(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Secret", "top secret body text", token)
+
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{
+		"csrf": {token}, "password": {"letmein"}, "expiry": {"never"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+
+	pub := e.publicClient()
+	// Locked: shows prompt, not the body.
+	presp, pbody := e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("locked page status %d", presp.StatusCode)
+	}
+	if !strings.Contains(pbody, "Password required") || strings.Contains(pbody, "top secret body") {
+		t.Fatalf("locked page should hide body:\n%s", pbody)
+	}
+
+	// Wrong password: stays locked.
+	presp, pbody = e.publicPost(pub, "/shares/"+share.ID+"/unlock", url.Values{"password": {"wrong"}})
+	if presp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password status %d", presp.StatusCode)
+	}
+	if strings.Contains(pbody, "top secret body") {
+		t.Fatalf("wrong password leaked body:\n%s", pbody)
+	}
+
+	// Correct password: sets unlock cookie, redirect, then body renders.
+	presp, _ = e.publicPost(pub, "/shares/"+share.ID+"/unlock", url.Values{"password": {"letmein"}})
+	if presp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("correct password status %d", presp.StatusCode)
+	}
+	presp, pbody = e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK || !strings.Contains(pbody, "top secret body") {
+		t.Fatalf("unlocked page should render body, got %d:\n%s", presp.StatusCode, pbody)
+	}
+}
+
+// publicPost posts a form on the public client (no CSRF token; the public
+// unlock route is same-origin-checked, not session-CSRF-checked).
+func (e *testEnv) publicPost(client *http.Client, path string, form url.Values) (*http.Response, string) {
+	e.t.Helper()
+	// No Origin/Referer header: the same-origin check passes for header-less
+	// clients (the test server's port differs from the configured BaseURL).
+	req, _ := http.NewRequest(http.MethodPost, e.srv.URL+path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	b, _ := readAll(resp)
+	return resp, b
+}
+
+func TestPublishExpired(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Old", "this body has expired away", token)
+
+	// Publish directly through the service with a past expiry.
+	past := time.Now().Add(-time.Hour).UnixMilli()
+	share, err := e.shares.PublishNote(context.Background(), e.user, noteID, "", past)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pub := e.publicClient()
+	presp, pbody := e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("expired page status %d", presp.StatusCode)
+	}
+	if !strings.Contains(pbody, "This link has expired.") {
+		t.Fatalf("expired page missing message:\n%s", pbody)
+	}
+	if strings.Contains(pbody, "expired away") {
+		t.Fatalf("expired page leaked body:\n%s", pbody)
+	}
+}
+
+func TestEncryptedPublishGraceful(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+
+	noteID := model.NewID()
+	content := []byte("id: " + noteID + "\nparent_id: \nencryption_applied: 1\ntype_: 1")
+	if _, err := e.items.Save(context.Background(), e.user, noteID+".md", content, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Publishing an encrypted note is allowed server-side.
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+
+	pub := e.publicClient()
+	presp, pbody := e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK {
+		t.Fatalf("encrypted public status %d", presp.StatusCode)
+	}
+	if !strings.Contains(pbody, "end-to-end encrypted and cannot be displayed") {
+		t.Fatalf("encrypted page missing graceful message:\n%s", pbody)
+	}
+}
+
+func TestPublishBadgeOnNoteRow(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Rowtest", "body", token)
+
+	// Before publishing: no badge on the row.
+	_, body := e.get("/notebooks?folder=" + folderID)
+	if strings.Contains(body, "🌐 Published") {
+		t.Fatalf("badge present before publish:\n%s", body)
+	}
+	// Publish, then the row shows the published badge.
+	e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	_, body = e.get("/notebooks?folder=" + folderID)
+	if !strings.Contains(body, "🌐 Published") {
+		t.Fatalf("published badge missing on note row:\n%s", body)
+	}
+}
+
+func TestFolderShareInviteAndAccept(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+
+	// Share the notebook.
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+
+	// Invite the admin user (read-only).
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {adminEmail},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d", resp.StatusCode)
+	}
+
+	// The notebooks page (owner) lists the recipient with pending/read-only.
+	_, body := e.get("/notebooks")
+	if !strings.Contains(body, adminEmail) {
+		t.Fatalf("recipient not listed on notebooks page:\n%s", body)
+	}
+	if !strings.Contains(body, "pending") || !strings.Contains(body, "read-only") {
+		t.Fatalf("recipient status/access missing:\n%s", body)
+	}
+
+	// The invitee accepts via the handler.
+	adminUser, _ := e.st.Read().UserByEmail(context.Background(), adminEmail)
+	invs, _ := e.shares.IncomingInvitations(context.Background(), adminUser)
+	if len(invs) != 1 {
+		t.Fatalf("expected 1 incoming invitation, got %d", len(invs))
+	}
+	suID := invs[0].ShareUser.ID
+
+	e2 := &testEnv{t: t, srv: e.srv, st: e.st, items: e.items, shares: e.shares,
+		client: e.publicClient(), userID: adminUser.ID, user: adminUser, handler: e.handler}
+	e2.login(adminEmail, adminPass)
+	atoken := e2.csrf()
+	resp = e2.postForm("/share_users/"+suID+"/accept", url.Values{"csrf": {atoken}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("accept status %d", resp.StatusCode)
+	}
+	su, _ := e.st.Read().ShareUserByID(context.Background(), suID)
+	if su == nil || su.Status != model.ShareAccepted {
+		t.Fatalf("invitation not accepted: %+v", su)
+	}
+}
+
+func TestSharingPostsRequireCSRF(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "N", "b", token)
+
+	// Every new authenticated POST route must reject a missing CSRF token.
+	for _, path := range []string{
+		"/notes/" + noteID + "/publish",
+		"/notes/" + noteID + "/unpublish",
+		"/notebooks/" + folderID + "/share",
+		"/shares/anyid/invite",
+		"/shares/anyid/unshare",
+		"/share_users/anyid/accept",
+		"/share_users/anyid/reject",
+		"/share_users/anyid/leave",
+		"/share_users/anyid/remove",
+	} {
+		resp := e.postForm(path, url.Values{}) // no csrf
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST %s without csrf = %d, want 403", path, resp.StatusCode)
+		}
+	}
+}
