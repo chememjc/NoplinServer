@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-jopitem
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -36,6 +36,19 @@ test-e2ee:
 		exit 0; \
 	fi
 	node testdata/e2ee/conformance.mjs
+
+# test-jopitem runs the jopItem builder oracle: it boots the real Joplin 3.6.2
+# client (@joplin/lib) against in-memory SQLite and prints what
+# BaseItem.unserialize returns for every testdata/serialized fixture. The Go
+# test (internal/serial TestBuildJopItemOracleNode) consumes this and also runs
+# as part of `make test`; this target invokes the harness directly for
+# inspection. Prints "SKIP: ..." (exit 0) when @joplin/lib isn't installed.
+test-jopitem:
+	@if ! command -v node >/dev/null 2>&1; then \
+		echo "node not found; skipping test-jopitem"; \
+		exit 0; \
+	fi
+	node testdata/jopitem/oracle.mjs | head -c 2000; echo
 
 release:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o dist/noplin ./cmd/noplin

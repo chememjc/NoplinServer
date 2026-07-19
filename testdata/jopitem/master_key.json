@@ -1,0 +1,10 @@
+{
+  "checksum": "",
+  "content": "{\"encryptionMethod\":4,\"checksum\":\"\",\"content\":\"fake-wrapped-key-material\",\"id\":\"aabbccddeeff00112233445566778899\"}",
+  "created_time": 1700000000000,
+  "encryption_method": 4,
+  "id": "aabbccddeeff00112233445566778899",
+  "source_application": "net.cozic.joplin-desktop",
+  "type_": 9,
+  "updated_time": 1700003600000
+}
