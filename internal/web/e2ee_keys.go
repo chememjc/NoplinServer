@@ -29,6 +29,10 @@ type e2eeKeysResponse struct {
 // handleE2EEKeys (GET /e2ee/keys) returns the caller's own ppk (public key +
 // password-encrypted private key) and master-key entries from their info.json.
 func (h *Handler) handleE2EEKeys(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !h.featureEnabled("folder_sharing") {
+		http.NotFound(w, r)
+		return
+	}
 	resp := e2eeKeysResponse{PPK: json.RawMessage("null"), MasterKeys: json.RawMessage("[]")}
 	it, err := h.st.Read().ItemByName(r.Context(), user.ID, "info.json")
 	if err != nil {
@@ -74,14 +78,14 @@ func (h *Handler) handleE2EERecipientKey(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	ppk, err := h.shares.PublicKeyForEmail(r.Context(), email)
-	if err != nil {
-		if errors.Is(err, service.ErrNotFound) {
-			http.Error(w, "no such user", http.StatusNotFound)
-			return
-		}
+	if err != nil && !errors.Is(err, service.ErrNotFound) {
 		h.serverError(w, r, err)
 		return
 	}
+	// An unknown email answers exactly like a known user without a ppk
+	// (empty fields), so this endpoint cannot be used to enumerate accounts.
+	// The invite itself still reports unknown recipients — that check happens
+	// against a submitted invitation, not a free probe.
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -125,6 +129,10 @@ func validSealedOrReencryptedEntry(raw string) (string, bool) {
 // the recipient's master password) so all their devices pick it up via sync.
 // The server never creates info.json — a client must have set the account up.
 func (h *Handler) handleE2EEMasterKeyAdd(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !h.featureEnabled("folder_sharing") {
+		http.NotFound(w, r)
+		return
+	}
 	raw := r.PostFormValue("master_key")
 	entryID, ok := validSealedOrReencryptedEntry(raw)
 	if !ok {
@@ -132,28 +140,55 @@ func (h *Handler) handleE2EEMasterKeyAdd(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	it, err := h.st.Read().ItemByName(r.Context(), user.ID, "info.json")
-	if err != nil {
-		h.serverError(w, r, err)
-		return
-	}
-	if it == nil || it.UserID != user.ID {
-		http.Error(w, "no sync data yet: set this account up with a Joplin client first", http.StatusNotFound)
-		return
-	}
+	// Read-modify-write with optimistic concurrency: a syncing client may
+	// rewrite info.json between our read and write, and a lost update here
+	// would silently drop master-key material. SaveIfUnchanged detects that
+	// and we retry against the fresh content.
+	for attempt := 0; ; attempt++ {
+		it, err := h.st.Read().ItemByName(r.Context(), user.ID, "info.json")
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		if it == nil || it.UserID != user.ID {
+			http.Error(w, "no sync data yet: set this account up with a Joplin client first", http.StatusNotFound)
+			return
+		}
 
-	// Surgical upsert: touch only the masterKeys array, keep every other
-	// info.json key byte-verbatim.
-	var info map[string]json.RawMessage
-	if err := json.Unmarshal(it.Content, &info); err != nil {
-		http.Error(w, "info.json is not valid JSON", http.StatusConflict)
+		newContent, httpErr := upsertMasterKeyEntry(it.Content, entryID, raw)
+		if httpErr != "" {
+			http.Error(w, httpErr, http.StatusConflict)
+			return
+		}
+
+		_, err = h.items.SaveIfUnchanged(r.Context(), user, "info.json", newContent, "", it.UpdatedTime)
+		if err == nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+		if errors.Is(err, service.ErrConflict) && attempt < 3 {
+			continue // info.json moved under us; re-read and re-apply
+		}
+		// Persistent conflicts or a client sync holding a write lock.
+		h.log.Warn("web: master-key install failed", "user", user.ID, "err", err)
+		http.Error(w, "could not update sync data (a client may be syncing — retry): "+err.Error(), http.StatusConflict)
 		return
+	}
+}
+
+// upsertMasterKeyEntry surgically upserts one masterKeys[] entry (by id) into
+// an info.json document, preserving every other key's bytes verbatim. It
+// returns the new content, or a non-empty user-facing error string.
+func upsertMasterKeyEntry(content []byte, entryID, raw string) ([]byte, string) {
+	var info map[string]json.RawMessage
+	if err := json.Unmarshal(content, &info); err != nil {
+		return nil, "info.json is not valid JSON"
 	}
 	var keys []json.RawMessage
 	if mkRaw, ok := info["masterKeys"]; ok && len(mkRaw) > 0 {
 		if err := json.Unmarshal(mkRaw, &keys); err != nil {
-			http.Error(w, "info.json masterKeys is not a list", http.StatusConflict)
-			return
+			return nil, "info.json masterKeys is not a list"
 		}
 	}
 	replaced := false
@@ -172,22 +207,12 @@ func (h *Handler) handleE2EEMasterKeyAdd(w http.ResponseWriter, r *http.Request,
 	}
 	mkBytes, err := json.Marshal(keys)
 	if err != nil {
-		h.serverError(w, r, err)
-		return
+		return nil, "could not encode master keys"
 	}
 	info["masterKeys"] = mkBytes
 	newContent, err := json.Marshal(info)
 	if err != nil {
-		h.serverError(w, r, err)
-		return
+		return nil, "could not encode info.json"
 	}
-
-	if _, err := h.items.Save(r.Context(), user, "info.json", newContent, ""); err != nil {
-		// A concurrent client sync holding a lock is the expected failure here.
-		h.log.Warn("web: master-key install failed", "user", user.ID, "err", err)
-		http.Error(w, "could not update sync data (a client may be syncing — retry): "+err.Error(), http.StatusConflict)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	return newContent, ""
 }

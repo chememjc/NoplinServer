@@ -251,6 +251,14 @@ func (h *Handler) handleExportManifest(w http.ResponseWriter, r *http.Request, u
 		h.notFound(w, r, "JEX export is disabled.")
 		return
 	}
+	// The subtree/scope resolution can be expensive; share the one-export-per-
+	// user guard so concurrent manifest requests cannot multiply that work.
+	if !h.acquireExport(user.ID) {
+		http.Error(w, "an export is already running", http.StatusTooManyRequests)
+		return
+	}
+	defer h.releaseExport(user.ID)
+
 	scope := r.URL.Query().Get("scope")
 	folder := r.URL.Query().Get("folder")
 	metas, ok, err := h.scopeMetas(r, user.ID, scope, folder)

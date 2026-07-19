@@ -96,6 +96,19 @@ func validateName(name string) error {
 // and recording the matching change row. shareID is the optional
 // ?share_id= query value clients send for resource blobs.
 func (s *Items) Save(ctx context.Context, user *model.User, name string, content []byte, shareID string) (*model.Item, error) {
+	return s.save(ctx, user, name, content, shareID, false, 0)
+}
+
+// SaveIfUnchanged is Save with optimistic concurrency for read-modify-write
+// callers: the write applies only if the stored item's UpdatedTime still
+// equals expectedUpdatedTime (as read before building content); otherwise it
+// returns ErrConflict so the caller can re-read and retry. A concurrent
+// delete (item now missing) is also a conflict.
+func (s *Items) SaveIfUnchanged(ctx context.Context, user *model.User, name string, content []byte, shareID string, expectedUpdatedTime int64) (*model.Item, error) {
+	return s.save(ctx, user, name, content, shareID, true, expectedUpdatedTime)
+}
+
+func (s *Items) save(ctx context.Context, user *model.User, name string, content []byte, shareID string, cas bool, expectedUpdatedTime int64) (*model.Item, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
@@ -132,6 +145,19 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 		existing, err := q.ItemMetaByNameLocked(ctx, user.ID, name)
 		if err != nil {
 			return err
+		}
+		if cas {
+			// Optimistic-concurrency check under the row lock: the item must
+			// be exactly as the caller last read it.
+			if existing == nil || existing.UpdatedTime != expectedUpdatedTime {
+				return ErrConflict
+			}
+		}
+		// Keep updated_time strictly monotonic per item: two writes within
+		// the same millisecond would otherwise be indistinguishable to the
+		// CAS check above (and to any updated_time-based caching).
+		if existing != nil && now <= existing.UpdatedTime {
+			now = existing.UpdatedTime + 1
 		}
 		if existing == nil {
 			// Create. The uploader owns the new item and gets an access row.

@@ -122,7 +122,15 @@ func SubtreeMetas(ctx context.Context, q store.Q, userID, folderJopID string) ([
 	}
 
 	// Resource pass: scan each collected note's full content for 32-hex ids and
-	// pull in any that resolve to an accessible resource item.
+	// pull in any that resolve to an accessible resource item. checked memoizes
+	// every candidate (hit or miss) so a body stuffed with hex tokens costs at
+	// most one lookup per DISTINCT token, and maxResourceLookups caps the total
+	// so a crafted giant note cannot amplify into unbounded DB round-trips
+	// (legitimate notes reference nowhere near that many resources; anything
+	// beyond the cap is simply not auto-included).
+	const maxResourceLookups = 4096
+	checked := map[string]bool{}
+	lookups := 0
 	for jopID := range noteJopIDs {
 		note, err := q.ItemByJopID(ctx, userID, jopID)
 		if err != nil {
@@ -132,9 +140,11 @@ func SubtreeMetas(ctx context.Context, q store.Q, userID, folderJopID string) ([
 			continue
 		}
 		for _, cand := range scanHexRe.FindAllString(string(note.Content), -1) {
-			if seen[cand] {
+			if seen[cand] || checked[cand] || lookups >= maxResourceLookups {
 				continue
 			}
+			checked[cand] = true
+			lookups++
 			res, err := q.ItemByJopID(ctx, userID, cand)
 			if err != nil {
 				return nil, fmt.Errorf("jex: read resource %s: %w", cand, err)

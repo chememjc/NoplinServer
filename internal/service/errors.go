@@ -31,4 +31,8 @@ var (
 	ErrShareNotAllowed = errors.New("share not allowed")
 	// ErrDuplicate: the recipient is already invited to the share (409).
 	ErrDuplicate = errors.New("already exists")
+
+	// ErrConflict is returned by SaveIfUnchanged when the item was modified
+	// (or deleted) after the caller read it — retry with a fresh read.
+	ErrConflict = errors.New("item changed concurrently")
 )

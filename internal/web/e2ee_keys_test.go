@@ -111,8 +111,15 @@ func TestE2EERecipientKey(t *testing.T) {
 		t.Fatalf("wrong recipient key payload: %s", body)
 	}
 
-	if resp, _ := e.get("/e2ee/recipient_key?email=nobody@test.local"); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("unknown email: status %d, want 404", resp.StatusCode)
+	// Anti-enumeration: an unknown email answers exactly like a known user
+	// without a ppk — 200 with empty fields.
+	respUnknown, bodyUnknown := e.get("/e2ee/recipient_key?email=nobody@test.local")
+	if respUnknown.StatusCode != http.StatusOK {
+		t.Fatalf("unknown email: status %d, want 200", respUnknown.StatusCode)
+	}
+	respNoPpk, bodyNoPpk := e.get("/e2ee/recipient_key?email=" + url.QueryEscape(userEmail))
+	if respNoPpk.StatusCode != http.StatusOK || bodyUnknown != bodyNoPpk {
+		t.Fatalf("unknown email must be indistinguishable from no-ppk user: %q vs %q", bodyUnknown, bodyNoPpk)
 	}
 	if resp, _ := e.get("/e2ee/recipient_key"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("missing email: status %d, want 400", resp.StatusCode)

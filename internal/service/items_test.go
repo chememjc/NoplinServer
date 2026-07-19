@@ -69,3 +69,38 @@ func TestSaveSizeLimits(t *testing.T) {
 		t.Fatalf("unlimited save failed: %v", err)
 	}
 }
+
+func TestSaveIfUnchanged(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	items := NewItems(st, 0)
+	u := itemsTestUser(t, st, 0)
+
+	it, err := items.Save(ctx, u, "info.json", []byte(`{"v":1}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Matching expected time: applies.
+	it2, err := items.SaveIfUnchanged(ctx, u, "info.json", []byte(`{"v":2}`), "", it.UpdatedTime)
+	if err != nil {
+		t.Fatalf("clean CAS save failed: %v", err)
+	}
+
+	// Stale expected time (the first version's): conflict, content untouched.
+	if _, err := items.SaveIfUnchanged(ctx, u, "info.json", []byte(`{"v":3}`), "", it.UpdatedTime); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale CAS save: err = %v, want ErrConflict", err)
+	}
+	got, err := st.Read().ItemByName(ctx, u.ID, "info.json")
+	if err != nil || got == nil {
+		t.Fatal(err)
+	}
+	if string(got.Content) != `{"v":2}` {
+		t.Fatalf("conflicted write must not apply, content = %s", got.Content)
+	}
+
+	// Missing item counts as a conflict too (concurrent delete).
+	if _, err := items.SaveIfUnchanged(ctx, u, "missing.bin", []byte("x"), "", it2.UpdatedTime); !errors.Is(err, ErrConflict) {
+		t.Fatalf("missing-item CAS save: err = %v, want ErrConflict", err)
+	}
+}
