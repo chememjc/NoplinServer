@@ -2,10 +2,12 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -419,5 +421,168 @@ func TestSharingPostsRequireCSRF(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("POST %s without csrf = %d, want 403", path, resp.StatusCode)
 		}
+	}
+}
+
+// fakeSender records email sends for testing.
+type fakeSender struct {
+	mu    sync.Mutex
+	sends []fakeEmail
+	err   error // if set, Send returns this error
+}
+
+type fakeEmail struct {
+	to      string
+	subject string
+	body    string
+}
+
+func (f *fakeSender) Send(to, subject, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.sends = append(f.sends, fakeEmail{to: to, subject: subject, body: body})
+	return nil
+}
+
+func (f *fakeSender) getSends() []fakeEmail {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeEmail(nil), f.sends...)
+}
+
+// TestShareInviteNoEmailWhenDisabled verifies that no panic occurs and
+// the recipient row is created when mailer is nil.
+func TestShareInviteNoEmailWhenDisabled(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+
+	// Share the notebook.
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+
+	// Invite a recipient. With mailer=nil, it should still succeed and create the row.
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {adminEmail},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d", resp.StatusCode)
+	}
+
+	// Verify the recipient was created.
+	adminUser, _ := e.st.Read().UserByEmail(context.Background(), adminEmail)
+	su, _ := e.st.Read().ShareUserByShareAndUser(context.Background(), share.ID, adminUser.ID)
+	if su == nil {
+		t.Fatalf("expected share user to be created")
+	}
+}
+
+// TestShareInviteEmailSentWhenSMTPEnabled verifies that an email is sent
+// with the folder title and /notebooks URL.
+func TestShareInviteEmailSentWhenSMTPEnabled(t *testing.T) {
+	e := newTestEnv(t)
+	// Enable SMTP by wiring a fake sender and enabling it in the config.
+	fake := &fakeSender{}
+	e.handler.mailer = fake
+	e.handler.cfg.SMTP.Enabled = true
+
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Marketing", token)
+
+	// Share the notebook.
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+
+	// Invite a recipient.
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {adminEmail},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d", resp.StatusCode)
+	}
+
+	// Wait briefly for the async send to complete.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sends := fake.getSends()
+		if len(sends) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sends := fake.getSends()
+	if len(sends) != 1 {
+		t.Fatalf("expected 1 email sent, got %d", len(sends))
+	}
+
+	email := sends[0]
+	if email.to != adminEmail {
+		t.Fatalf("email.to = %q, want %q", email.to, adminEmail)
+	}
+	if !strings.Contains(email.body, "Marketing") {
+		t.Fatalf("email body missing folder title 'Marketing':\n%s", email.body)
+	}
+	if !strings.Contains(email.body, "/notebooks") {
+		t.Fatalf("email body missing /notebooks URL:\n%s", email.body)
+	}
+	if !strings.Contains(email.body, userEmail) {
+		t.Fatalf("email body missing inviter email %q:\n%s", userEmail, email.body)
+	}
+}
+
+// TestShareInviteEmailSendFailureDoesNotFailInvite verifies that
+// email send errors do not fail the invitation response.
+func TestShareInviteEmailSendFailureDoesNotFailInvite(t *testing.T) {
+	e := newTestEnv(t)
+	// Enable SMTP with a sender that fails.
+	fake := &fakeSender{err: fmt.Errorf("SMTP error")}
+	e.handler.mailer = fake
+	e.handler.cfg.SMTP.Enabled = true
+
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+
+	// Share the notebook.
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+
+	// Invite a recipient. Even though the email will fail, the invite should succeed.
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {adminEmail},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d (should be 303 even if email fails)", resp.StatusCode)
+	}
+
+	// Verify the recipient was created despite email failure.
+	adminUser, _ := e.st.Read().UserByEmail(context.Background(), adminEmail)
+	su, _ := e.st.Read().ShareUserByShareAndUser(context.Background(), share.ID, adminUser.ID)
+	if su == nil {
+		t.Fatalf("expected share user to be created")
 	}
 }

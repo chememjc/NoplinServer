@@ -1,13 +1,16 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
 )
 
@@ -124,6 +127,10 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
 	h.setFlash(w, "Invitation sent to "+email+".")
+	// Send invitation email asynchronously (best-effort, never fails the response).
+	if h.featureEnabled("smtp") {
+		go h.sendShareInviteEmail(shareID, email, user.Email)
+	}
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
@@ -182,4 +189,53 @@ func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, 
 		return
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// sendShareInviteEmail sends a share invitation email to the recipient.
+// It loads the share and folder title asynchronously and is always best-effort.
+func (h *Handler) sendShareInviteEmail(shareID, recipientEmail, inviterEmail string) {
+	// Guard against nil mailer (although featureEnabled should have caught this).
+	if h.mailer == nil {
+		return
+	}
+
+	// Create a context with a timeout for this async operation.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Load the share to get the folder ID.
+	share, err := h.st.Read().ShareByID(ctx, shareID)
+	if err != nil {
+		h.log.Warn("sendShareInviteEmail: failed to load share", "shareID", shareID, "err", err)
+		return
+	}
+	if share == nil {
+		h.log.Warn("sendShareInviteEmail: share not found", "shareID", shareID)
+		return
+	}
+
+	// Load the folder item to extract the title.
+	folderTitle := ""
+	item, err := h.st.Read().ItemByJopID(ctx, share.OwnerID, share.FolderID)
+	if err != nil {
+		h.log.Warn("sendShareInviteEmail: failed to load folder item", "folderID", share.FolderID, "err", err)
+	} else if item != nil {
+		// Check if the item is encrypted or parse fails; if so, use default "a notebook".
+		if !item.JopEncryptionApplied && len(item.Content) > 0 {
+			doc, err := serial.ParseDoc(item.Content)
+			if err != nil {
+				h.log.Warn("sendShareInviteEmail: failed to parse folder item", "itemID", item.ID, "err", err)
+			} else if doc != nil && doc.HasTitle {
+				folderTitle = doc.Title
+			}
+		}
+	}
+
+	// Build the accept URL.
+	acceptURL := strings.TrimRight(h.cfg.BaseURL, "/") + "/notebooks"
+
+	// Send the email.
+	if err := email.SendShareInvite(h.mailer, recipientEmail, inviterEmail, folderTitle, acceptURL); err != nil {
+		h.log.Warn("sendShareInviteEmail: failed to send email", "to", recipientEmail, "err", err)
+	}
 }
