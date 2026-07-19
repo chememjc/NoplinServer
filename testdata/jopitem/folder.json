@@ -1,0 +1,18 @@
+{
+  "created_time": 1700000000000,
+  "deleted_time": 0,
+  "encryption_applied": 0,
+  "encryption_cipher_text": "",
+  "icon": "",
+  "id": "0123456789abcdef0123456789abcdef",
+  "is_shared": 0,
+  "master_key_id": "",
+  "parent_id": "",
+  "share_id": "",
+  "title": "My Notebook",
+  "type_": 2,
+  "updated_time": 1700003600000,
+  "user_created_time": 1699999000000,
+  "user_data": "",
+  "user_updated_time": 1700003500000
+}

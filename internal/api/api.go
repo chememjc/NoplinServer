@@ -12,6 +12,7 @@ import (
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 )
 
@@ -58,12 +59,17 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 	if err != nil {
 		window = 15 * time.Minute // fallback; config is validated before New
 	}
+	delta := service.NewDelta(st, cfg.DeltaLimit)
+	delta.SetMaxResponseBytes(cfg.DeltaMaxResponseBytes)
+	// Delta-with-items defaults to the static config; SetSettings upgrades the
+	// toggle to the DB-backed runtime setting (the admin kill switch).
+	delta.SetWithItems(func() bool { return cfg.Features.DeltaWithItems })
 	s := &Server{
 		cfg: cfg, st: st, log: log, version: version,
 		mux:     http.NewServeMux(),
 		auth:    service.NewAuth(st, cfg.SessionTTL()),
 		items:   items,
-		delta:   service.NewDelta(st, cfg.DeltaLimit),
+		delta:   delta,
 		locks:   service.NewLocks(st, cfg.LockTTL()),
 		shares:  service.NewShares(st),
 		limiter: newLoginLimiter(cfg.Security.LoginMaxAttempts, window),
@@ -77,6 +83,17 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 // Items exposes the server's item write path so the boot flow can wire the
 // quota provider once and reuse it.
 func (s *Server) Items() *service.Items { return s.items }
+
+// SetSettings upgrades runtime toggles to the DB-backed settings layer: the
+// admin UI's "Delta with items" switch takes effect without a restart.
+func (s *Server) SetSettings(set *settings.Service) {
+	if set == nil {
+		return
+	}
+	s.delta.SetWithItems(func() bool {
+		return set.Bool(settings.FeatureDeltaWithItems, s.cfg.Features.DeltaWithItems)
+	})
+}
 
 // SetMetrics attaches a metrics recorder; nil disables instrumentation.
 func (s *Server) SetMetrics(m *metrics.Metrics) { s.metrics = m }

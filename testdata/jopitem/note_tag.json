@@ -1,0 +1,13 @@
+{
+  "created_time": 1700000000000,
+  "encryption_applied": 0,
+  "encryption_cipher_text": "",
+  "id": "99990000aaaabbbbccccddddeeeeffff",
+  "is_shared": 0,
+  "note_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "tag_id": "11112222333344445555666677778888",
+  "type_": 6,
+  "updated_time": 1700003600000,
+  "user_created_time": 1699999000000,
+  "user_updated_time": 1700003500000
+}
