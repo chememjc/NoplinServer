@@ -36,6 +36,12 @@ type testEnv struct {
 }
 
 func newTestEnv(t *testing.T) *testEnv {
+	return newTestEnvWithConfig(t, nil)
+}
+
+// newTestEnvWithConfig builds a test env with an optional config mutation
+// applied before the server is constructed.
+func newTestEnvWithConfig(t *testing.T, mutate func(*config.Config)) *testEnv {
 	t.Helper()
 	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
 	if err != nil {
@@ -59,6 +65,9 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	cfg := config.Default()
 	cfg.Env = "dev"
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := httptest.NewServer(New(cfg, st, logger, "test", nil))
 	t.Cleanup(srv.Close)
@@ -385,6 +394,76 @@ func TestDeltaLifecycle(t *testing.T) {
 	if status != 400 || errResp.Code != "resyncRequired" {
 		t.Fatalf("bogus cursor must be 400/resyncRequired, got %d %s", status, body)
 	}
+}
+
+// TestDeltaWithItemsWire asserts the delta-with-items wire contract end to
+// end: with the feature on (the default) every entry carries a jopItem key —
+// an unserialized object for jop items, null for deletes — and with it off
+// the key is absent everywhere (its presence is the client's mode switch).
+func TestDeltaWithItemsWire(t *testing.T) {
+	run := func(t *testing.T, e *testEnv, wantKey bool) {
+		id := strings.Repeat("aa", 16)
+		content := serializedNote(id, "", "wired title", "wired body", time.Now())
+		if status, body, _ := e.request(t, "PUT", "/api/items/root:/"+id+".md:/content",
+			"application/octet-stream", content, nil); status != 200 {
+			t.Fatalf("PUT: %d %s", status, body)
+		}
+		delID := strings.Repeat("bb", 16)
+		e.request(t, "PUT", "/api/items/root:/"+delID+".md:/content",
+			"application/octet-stream", serializedNote(delID, "", "gone", "soon", time.Now()), nil)
+		e.request(t, "DELETE", "/api/items/root:/"+delID+".md:", "", nil, nil)
+
+		status, body, _ := e.request(t, "GET", "/api/items/root:/:/delta", "", nil, nil)
+		if status != 200 {
+			t.Fatalf("delta status %d", status)
+		}
+		var page struct {
+			Items []map[string]json.RawMessage `json:"items"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 2 {
+			t.Fatalf("want 2 entries, got %d: %s", len(page.Items), body)
+		}
+		for _, obj := range page.Items {
+			raw, present := obj["jopItem"]
+			if present != wantKey {
+				t.Fatalf("jopItem presence = %v, want %v (%s)", present, wantKey, body)
+			}
+			if !wantKey {
+				continue
+			}
+			var name string
+			_ = json.Unmarshal(obj["item_name"], &name)
+			var typ int
+			_ = json.Unmarshal(obj["type"], &typ)
+			if typ == 3 {
+				if string(raw) != "null" {
+					t.Fatalf("delete entry jopItem must be null: %s", raw)
+				}
+				continue
+			}
+			var jop map[string]any
+			if err := json.Unmarshal(raw, &jop); err != nil {
+				t.Fatalf("jopItem not an object: %v", err)
+			}
+			if jop["title"] != "wired title" || jop["body"] != "wired body" || jop["id"] != id {
+				t.Fatalf("jopItem content wrong: %v", jop)
+			}
+			if _, isNum := jop["updated_time"].(float64); !isNum {
+				t.Fatalf("updated_time must be a number: %#v", jop["updated_time"])
+			}
+		}
+	}
+
+	t.Run("on by default", func(t *testing.T) {
+		run(t, newTestEnv(t), true)
+	})
+	t.Run("config off", func(t *testing.T) {
+		e := newTestEnvWithConfig(t, func(c *config.Config) { c.Features.DeltaWithItems = false })
+		run(t, e, false)
+	})
 }
 
 func TestLockProtocol(t *testing.T) {

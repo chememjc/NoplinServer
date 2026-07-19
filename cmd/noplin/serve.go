@@ -214,6 +214,7 @@ func cmdServe(args []string) error {
 	root := http.NewServeMux()
 	apiSrv := api.NewServer(cfg, st, logger, version, shareSync.Nudge())
 	apiSrv.SetMetrics(met)
+	apiSrv.SetSettings(set)
 	// The API and web share one quota provider (global default from settings).
 	quotaProvider := func() int64 {
 		return set.Int(settings.QuotaDefaultMaxTotalSize, cfg.Quota.DefaultMaxTotalSize)
