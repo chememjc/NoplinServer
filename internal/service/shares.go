@@ -378,6 +378,35 @@ func (s *Shares) RemoveShareUser(ctx context.Context, requester *model.User, sha
 	})
 }
 
+// SetRecipientMasterKey stores a sealed E2EE folder key on an existing share
+// membership (owner-only). The value is the recipient-sealed master-key JSON
+// produced in the owner's browser; the server never interprets it beyond the
+// caller's shape check.
+func (s *Shares) SetRecipientMasterKey(ctx context.Context, owner *model.User, shareUserID, masterKey string) error {
+	if masterKey == "" {
+		return fmt.Errorf("%w: empty sealed key", ErrShareNotAllowed)
+	}
+	return s.st.WriteTx(ctx, func(q store.Q) error {
+		su, err := q.ShareUserByID(ctx, shareUserID)
+		if err != nil {
+			return err
+		}
+		if su == nil {
+			return fmt.Errorf("%w: membership %q", ErrNotFound, shareUserID)
+		}
+		share, err := q.ShareByID(ctx, su.ShareID)
+		if err != nil {
+			return err
+		}
+		if share == nil || share.OwnerID != owner.ID {
+			return fmt.Errorf("%w: not the share owner", ErrForbidden)
+		}
+		su.MasterKey = masterKey
+		su.UpdatedTime = s.now()
+		return q.UpdateShareUser(ctx, su)
+	})
+}
+
 // revokeUserFromShare removes every user_items row linking userID to an item in
 // shareID and records a delete change for each. It does not touch the
 // membership row (callers decide whether to delete it).

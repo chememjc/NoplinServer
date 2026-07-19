@@ -24,6 +24,7 @@ const (
 	TwoFARequire    = "twofa.require"
 	ShareCreate     = "share.create"
 	ShareInvite     = "share.invite"
+	ShareReseal     = "share.reseal"
 	ShareAccept     = "share.accept"
 	ShareReject     = "share.reject"
 	ShareUnshare    = "share.unshare"
