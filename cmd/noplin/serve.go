@@ -168,7 +168,17 @@ func cmdServe(args []string) error {
 	// backupNow doubles as the scheduler's job and the web UI's
 	// "backup now" action; nil when backups are disabled.
 	var backupNow func(context.Context) (string, error)
-	if cfg.Backup.Enabled {
+	// The built-in scheduler snapshots via SQLite's VACUUM INTO, which only
+	// applies to the SQLite backend. For PostgreSQL/MySQL, use that database's
+	// native tooling (pg_dump / mysqldump); a scheduled external-DB dump is a
+	// planned follow-up. Gate the scheduler so it never runs an invalid
+	// VACUUM against an external server.
+	backupIsSQLite := cfg.DB.Driver == "" || cfg.DB.Driver == "sqlite"
+	if cfg.Backup.Enabled && !backupIsSQLite {
+		logger.Warn("built-in backup scheduler is SQLite-only; disable it and use pg_dump/mysqldump for external databases",
+			"driver", cfg.DB.Driver)
+	}
+	if cfg.Backup.Enabled && backupIsSQLite {
 		interval, err := cfg.BackupInterval()
 		if err != nil {
 			return err
