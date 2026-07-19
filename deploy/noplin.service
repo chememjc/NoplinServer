@@ -71,3 +71,27 @@ ReadWritePaths=/var/lib/noplin
 
 [Install]
 WantedBy=multi-user.target
+
+# --- Metrics port: no change needed here ------------------------------------
+#
+# The sandboxing above (RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX,
+# CapabilityBoundingSet=) already permits binding any unprivileged TCP port,
+# so enabling metrics.enabled/metrics.listen in config.toml (default
+# 127.0.0.1:9101, a second, separate listener from the main app port) needs
+# no unit changes. To override metrics settings without editing this file
+# (e.g. per-host in a fleet), use a systemd drop-in instead:
+#
+#   sudo systemctl edit noplin
+#
+# which opens an editor for /etc/systemd/system/noplin.service.d/override.conf.
+# Example drop-in enabling metrics and exposing them beyond loopback (only do
+# this on a private/firewalled network interface — Noplin's metrics endpoint
+# has no network ACL of its own beyond the optional metrics.token bearer
+# check, see README.md#metrics):
+#
+#   [Service]
+#   Environment=NOPLIN_METRICS_ENABLED=true
+#   Environment=NOPLIN_METRICS_LISTEN=10.0.0.5:9101
+#   Environment=NOPLIN_METRICS_TOKEN=a-long-random-bearer-token
+#
+# Then: sudo systemctl daemon-reload && sudo systemctl restart noplin

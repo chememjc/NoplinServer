@@ -73,6 +73,15 @@ delta_limit = 200
 # this must do a full re-sync. Must be positive. Env: NOPLIN_CHANGE_TTL_DAYS
 change_ttl_days = 180
 
+# Seeds the server key that encrypts TOTP secrets at rest and the first-run
+# setup wizard's bootstrap.json.enc. Leave empty to auto-generate and persist
+# a random key at <data_dir>/secret.key on first run (fine for a single
+# instance). Set this explicitly if you need the key to survive a restore
+# onto a fresh data_dir, or to share it across multiple instances pointed at
+# the same external database. Keep it secret — treat it like a password.
+# Env: NOPLIN_SECRET_KEY
+secret_key = ""
+
 
 [web]
 # Enable the built-in web UI. When false, only the /api sync endpoints are
@@ -84,6 +93,46 @@ enabled = true
 # browser will never send the cookie back and login will appear to fail.
 # Env: NOPLIN_WEB_SECURE_COOKIES
 secure_cookies = true
+
+
+[twofa]
+# Admin-level "allow 2FA" switch. Enrollment itself is still opt-in per user
+# unless an admin sets a specific account's "require 2FA" flag from
+# Admin -> Users. Also live-toggleable as feature.twofa from /admin/settings.
+# Env: NOPLIN_TWOFA_ENABLED
+enabled = true
+
+# Issuer label shown in authenticator apps (Google Authenticator, Aegis,
+# Bitwarden, 1Password, ...). Empty = use the base_url host, falling back to
+# "Noplin" if base_url doesn't parse. Env: NOPLIN_TWOFA_ISSUER
+issuer = ""
+
+
+[smtp]
+# Enable outbound email. Currently used for password-reset links only.
+# Also live-toggleable as feature.smtp from /admin/settings (informational —
+# actually sending still requires host/port/from below to be set).
+# Env: NOPLIN_SMTP_ENABLED
+enabled = false
+
+# SMTP server hostname and port. Required when smtp.enabled.
+# Env: NOPLIN_SMTP_HOST, NOPLIN_SMTP_PORT
+host = ""
+port = 587
+
+# SMTP auth credentials (optional; leave blank for an unauthenticated relay).
+# Env: NOPLIN_SMTP_USERNAME, NOPLIN_SMTP_PASSWORD
+username = ""
+password = ""
+
+# "From:" header value, e.g. "Noplin <noplin@example.com>". Required when
+# smtp.enabled. Env: NOPLIN_SMTP_FROM
+from = ""
+
+# starttls (default; upgrade to TLS if the server offers it, typical for port
+# 587) | tls (implicit/full TLS from connect, typical for port 465) | none
+# (cleartext throughout; only for a trusted local relay). Env: NOPLIN_SMTP_TLS_MODE
+tls_mode = "starttls"
 
 
 [backup]
@@ -118,12 +167,43 @@ driver = "sqlite"
 # The mysql DSN must not set parseTime=true (timestamps are read as int64
 # unix-ms, not time.Time) and, if it sets a collation at all, it must be
 # utf8mb4_bin; both are enforced at startup. Env: NOPLIN_DB_DSN
+#
+# Leaving this empty with driver = "postgres"/"mysql" is NOT an error: Noplin
+# instead runs a first-run setup wizard (serving ONLY a small setup UI on
+# `listen` until you finish it) to collect and persist the connection string.
+# Set it here instead if you'd rather configure it up front / for
+# infrastructure-as-code deployments.
 dsn = ""
 
 # Connection pool size for postgres/mysql (ignored for sqlite, which always
 # uses a 1-writer/8-reader pool pair). Must be positive when driver is not
 # sqlite. Env: NOPLIN_DB_MAX_CONNS
 max_conns = 20
+
+# --- PostgreSQL quick-start ---------------------------------------------
+#   sudo -u postgres createuser --pwprompt noplin
+#   sudo -u postgres createdb --owner=noplin noplin
+#   # dsn = "postgres://noplin:<password>@127.0.0.1:5432/noplin?sslmode=disable"
+#   # (use sslmode=require or a full TLS config for a remote Postgres server)
+#   noplin db init   --config /etc/noplin/config.toml   # apply migrations
+#   noplin db status --config /etc/noplin/config.toml   # verify connectivity
+#
+# --- MySQL / MariaDB quick-start ----------------------------------------
+#   mysql -u root -p <<'SQL'
+#   CREATE DATABASE noplin CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+#   CREATE USER 'noplin'@'%' IDENTIFIED BY '<password>';
+#   GRANT ALL PRIVILEGES ON noplin.* TO 'noplin'@'%';
+#   FLUSH PRIVILEGES;
+#   SQL
+#   # dsn = "noplin:<password>@tcp(127.0.0.1:3306)/noplin?parseTime=false&collation=utf8mb4_bin"
+#   noplin db init   --config /etc/noplin/config.toml
+#   noplin db status --config /etc/noplin/config.toml
+#
+# Either way, `noplin db init` is idempotent — safe to run again after a
+# version upgrade that ships new migrations. The built-in backup scheduler
+# ([backup] above) is SQLite-only; set backup.enabled = false on postgres/
+# mysql and use that database's own backup tooling (pg_dump/pg_basebackup,
+# mysqldump/mariabackup) instead.
 
 
 # --- Phase 11 admin platform -------------------------------------------------

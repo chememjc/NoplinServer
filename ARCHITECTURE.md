@@ -11,8 +11,17 @@ server. It speaks the Joplin sync HTTP protocol well enough that the official
 desktop/mobile/CLI clients sync against it unmodified, adds a server-rendered
 web UI that is itself a first-class sync client, and ships operational
 niceties (scheduled SQLite backups, JEX import/export, a CLI). It is written
-in Go with a pure-Go SQLite driver (`modernc.org/sqlite`), so `CGO_ENABLED=0`
-static builds work everywhere.
+in Go with pure-Go database drivers (`modernc.org/sqlite`,
+`github.com/jackc/pgx/v5`, `github.com/go-sql-driver/mysql`), so
+`CGO_ENABLED=0` static builds work everywhere regardless of which of the
+three supported database backends (§8) is in use.
+
+This document's sections 1-7 describe the Round 1 core (protocol, data
+model, request flow) and remain accurate; §8-§13 cover everything Round 2
+added on top of it — multi-database support, folder sharing and note
+publishing, browser-side E2EE, TOTP 2FA, and the admin platform (settings,
+setup wizard, quotas, metrics, audit log). §14 is a running list of
+observed inconsistencies across both rounds.
 
 The protocol was reconstructed by reading the Joplin client library and
 writing down its observable behavior; no Joplin code is vendored or copied.
@@ -35,39 +44,48 @@ rather than restating.
                                     │        ├── /api/  → internal/api        │
   Browser (web UI)                  │        │            (Joplin sync API)   │
   ─────────────────────────────►    │        │                                │
-   nginx (TLS, X-Real-IP)  HTTP     │        └── /      → internal/web        │
+   nginx (TLS, trusted-proxy IP)    │        └── /      → internal/web        │
                                     │                     (server-rendered UI)│
                                     │                                         │
                                     │   both call ─► internal/service ◄─ JEX  │
+                                    │           (access, shares, twofa, ...)  │
                                     │                     │                   │
                                     │               internal/store (interface)│
                                     │                     │                   │
-                                    │               internal/store/sqlite     │
+                                    │               internal/store/sqldb      │
+                                    │               (+ store/dialect, §8)     │
                                     │                     │                   │
-                                    │            internal/db  (two pools)     │
+                                    │            internal/db  (dialect-aware) │
                                     │                     │                   │
                                     └─────────────────────┼───────────────────┘
                                                           ▼
-                                                  noplin.sqlite (WAL)
+                                        sqlite (WAL) | postgres | mysql
+
+     Metrics: a SEPARATE listener (metrics.listen, §13.4) — never the app port.
 ```
 
 Noplin terminates plain HTTP and is designed to sit behind a reverse proxy
-(nginx) that handles TLS and sets `X-Real-IP`/`X-Forwarded-For` (the login
-rate limiters read those headers, see §4). A single `http.ServeMux` in
-`serve.go` splits traffic:
+(nginx) that handles TLS and, when configured as a trusted proxy (§13.6),
+forwards the real client IP. A single `http.ServeMux` in `serve.go` splits
+traffic:
 
 - **`/api/...`** is the Joplin sync protocol, served by `internal/api`. Sync
-  clients authenticate with an `X-API-AUTH` session header.
+  clients authenticate with an `X-API-AUTH` session header. No 2FA at this
+  layer, ever — see §12.4.
 - **everything else** is the web UI, served by `internal/web` (when
-  `web.enabled`), using a cookie session and CSRF protection.
+  `web.enabled`), using a cookie session, CSRF protection, and (optionally)
+  a 2FA login gate (§12.3). The one exception is the public `/shares/{id}`
+  publish page (§10.2), which serves unauthenticated.
 
 Both front ends are thin: they parse HTTP, then call the **`internal/service`**
 domain layer, which is the *only* place items are mutated. The service layer
 talks to persistence through the **`internal/store`** interface, implemented
-today by **`internal/store/sqlite`** over the two-pool **`internal/db`**
-handle. JEX import/export (`internal/jex`) and the CLI (`cmd/noplin`) reuse
-the same service layer, so data written by any path is immediately visible to
-all the others.
+today by the dialect-agnostic **`internal/store/sqldb`** (backed by
+**`internal/store/dialect`**, §8) over the dialect-aware **`internal/db`**
+handle, which opens SQLite, PostgreSQL, or MySQL/MariaDB depending on
+`[db] driver`. JEX import/export (`internal/jex`) and the CLI (`cmd/noplin`)
+reuse the same service layer, so data written by any path is immediately
+visible to all the others.
 
 ### 1.2 Design principles
 
@@ -125,10 +143,26 @@ Everything in this section lives under `internal/api` (HTTP surface) and
 | POST | `/api/locks` | `handleLockAcquire` | session | Acquire/refresh a sync lock |
 | GET | `/api/locks` | `handleLockList` | session | List active locks |
 | DELETE | `/api/locks/{name}` | `handleLockRelease` | session | Release lock `<type>_<clientType>_<clientId>` |
-| GET | `/api/shares` | `handleSharesList` | session | Always empty (sharing unimplemented) |
-| GET | `/api/share_users` | `handleShareUsersList` | session | Always empty |
+| POST | `/api/shares` | `handleShareCreate` | session | Create a folder share (`folder_id`) or publish a note (`note_id` + optional `password`/`expires_time`) |
+| GET | `/api/shares` | `handleSharesList` | session | The caller's own owned shares |
+| GET | `/api/shares/{id}` | `handleShareGet` | **none** | Published-note metadata only; folder shares 404 regardless of ownership |
+| DELETE | `/api/shares/{id}` | `handleShareDelete` | session | Unshare / unpublish (owner only) |
+| POST | `/api/shares/{id}/users` | `handleShareUserAdd` | session | Invite a recipient by email (folder shares only) |
+| GET | `/api/shares/{id}/users` | `handleShareRecipientsList` | session | List a share's recipients (owner only) |
+| GET | `/api/share_users` | `handleShareUsersList` | session | The caller's own **incoming** invitations |
+| PATCH | `/api/share_users/{id}` | `handleShareUserRespond` | session | Accept (`status:1`) or reject (`status:2`) an invitation |
+| DELETE | `/api/share_users/{id}` | `handleShareUserDelete` | session | Leave (invitee) or remove a recipient (owner) |
+| GET | `/api/users/{email}/public_key` | `handleUserPublicKey` | session | A user's E2EE public key, for sealing a folder-share key to them client-side |
 | POST | `/api/events` | `handleEvents` | session | Only `syncStart` accepted (no-op) |
 | POST | `/api/debug` | `handleDebug` | session | Dev builds only (`env="dev"`); `clearKeyValues` drops locks |
+
+Round 2 fully implements sharing at this layer — see §9 and §10 for the
+service logic and §13.5 for the audit trail these endpoints leave. The frozen
+`CodeIsReadOnly`/`isReadOnly` error (§2.8) is now actually emitted: a
+read-only recipient's `PUT`/`DELETE` on a shared item is rejected with
+**403 `isReadOnly`** by the ordinary item-write path (`itemPutContent`/
+`itemDelete` → `service.Items.Put`/`Delete` → `access.canWriteItem`, §9.2),
+not by a separate sharing-specific code path.
 
 ### 2.1 Sessions and `X-API-AUTH`
 
@@ -263,15 +297,22 @@ sessions.
 
 ### 2.6 E2EE passthrough
 
-Noplin has no key material and never decrypts. When a client encrypts an item,
-the serialized `.md` it uploads has `encryption_applied: 1` and the ciphertext
-in `encryption_cipher_text`, with the routing props (`id`, `parent_id`,
-`share_id`, `updated_time`, `type_`, …) still in plaintext (the reduced
-`serializeForSync` shape, `FORMAT.md` §6). Noplin stores the bytes verbatim,
-extracts `jop_encryption_applied` into its index, and serves them back
-unchanged. `TestE2EEPassthrough` asserts the server stores opaque ciphertext,
-flags every note encrypted, and never leaks the plaintext marker. The web UI
-refuses to render or edit an encrypted note (§4).
+Noplin's server has no key material and never decrypts. When a client
+encrypts an item, the serialized `.md` it uploads has `encryption_applied: 1`
+and the ciphertext in `encryption_cipher_text`, with the routing props (`id`,
+`parent_id`, `share_id`, `updated_time`, `type_`, …) still in plaintext (the
+reduced `serializeForSync` shape, `FORMAT.md` §6). Noplin stores the bytes
+verbatim, extracts `jop_encryption_applied` into its index, and serves them
+back unchanged. `TestE2EEPassthrough` asserts the server stores opaque
+ciphertext, flags every note encrypted, and never leaks the plaintext marker.
+
+**Round 2 note:** the *legacy* web editor (`GET/POST /notes/{id}/edit`) still
+refuses encrypted notes outright — that plaintext-only code path is
+permanently retired for E2EE items, not extended. Instead, a **separate**
+browser-side decrypt/re-encrypt path was added (`GET/POST /notes/{id}/raw`),
+which lets the web UI view and edit E2EE notes without changing this
+paragraph's invariant: the *server* still never decrypts anything, at rest or
+in transit. See §11.
 
 ### 2.7 info.json
 
@@ -292,7 +333,7 @@ status (`api/errors.go`, `errorBody`). The `code` strings are matched
 | `CodeResyncRequired` | `resyncRequired` | 400, bad/old delta cursor |
 | `CodeHasExclusiveLock` | `hasExclusiveLock` | 409, lock conflict |
 | `CodeHasSyncLock` | `hasSyncLock` | 409, lock conflict |
-| `CodeIsReadOnly` | `isReadOnly` | defined for share/read-only rejection (not yet emitted) |
+| `CodeIsReadOnly` | `isReadOnly` | 403, a read-only share recipient's write rejected by `access.canWriteItem` (§9.2) |
 
 `mapServiceErr` translates the service layer's sentinel errors into these wire
 errors, keeping the HTTP-status/`code` policy in one place. Unknown/internal
@@ -303,15 +344,37 @@ line, so implementation detail never leaks to clients.
 
 ## 3. Data model
 
-Schema lives in `internal/db/migrations/0001_init.sql`; Go structs in
-`internal/model/model.go`. All `*_time` columns are **unix milliseconds**.
+Schema lives in `internal/db/migrations/{sqlite,postgres,mysql}/0001_init.sql`
+(base schema) plus three Round-2 migrations, `0002_sharing.sql` (§3.8-3.10),
+`0003_twofa.sql` (§3.14-3.15 and the `users` 2FA columns), and
+`0004_platform.sql` (§3.11-3.13 and the `users` quota columns) — each present,
+in parallel, under all three dialect directories (§8.2). Go structs in
+`internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
+every backend (stored as `INTEGER` on SQLite, `BIGINT` on Postgres/MySQL —
+never a native timestamp type, so the Go code always scans `int64`; see §8.4).
 
 ### 3.1 `users`
-`id` (32-hex), `email` (unique, `COLLATE NOCASE`), `password_hash` (bcrypt
-cost 12), `full_name`, `is_admin`, `enabled`, `max_item_size` (per-user upload
-cap in bytes, 0 = unlimited), `created_time`, `updated_time`. Disabled users
-fail login identically to unknown emails. `email` collation is case-insensitive
-so `A@x` and `a@x` are the same account.
+`id` (32-hex), `email` (unique, case-insensitive — `COLLATE NOCASE` on
+SQLite, `CITEXT` on Postgres, `COLLATE utf8mb4_general_ci` on MySQL, so `A@x`
+and `a@x` are always the same account regardless of backend), `password_hash`
+(bcrypt cost 12), `full_name`, `is_admin`, `enabled`, `max_item_size`
+(per-user upload cap in bytes, 0 = unlimited), `created_time`, `updated_time`.
+Disabled users fail login identically to unknown emails.
+
+Round 2 added five columns (migrations `0003_twofa.sql`, `0004_platform.sql`):
+
+- **`totp_secret`** (TEXT, `""` = none) — the TOTP secret, AES-256-GCM
+  encrypted at rest (base64 nonce+ciphertext); the raw secret is never
+  persisted. See §12.
+- **`totp_enabled`** (bool) — set once the user confirms a code during
+  enrollment.
+- **`totp_required`** (bool) — an admin-set flag forcing enrollment; combined
+  with `!totp_enabled` it drives the forced-enrollment redirect in
+  `web.Handler.authed` (§4, `internal/web/web.go`).
+- **`max_total_size`** (bigint, 0 = unlimited) — per-user storage quota
+  ceiling, admin-settable.
+- **`total_size`** (bigint) — a **maintained running counter** of the user's
+  owned items' `content_size`, not computed on demand. See §13.3.
 
 ### 3.2 `sessions`
 `id`, `user_id` (FK, `ON DELETE CASCADE`), `kind` (1 = API, 2 = web),
@@ -375,6 +438,76 @@ retention and the delta cursor contract are two halves of one design:
 Noplin can bound change-log growth precisely because clients can always
 recover a lost cursor by resyncing.
 
+### 3.8 `user_items` (Round 2 — `0002_sharing.sql`)
+
+`id` (autoincrement PK), `user_id`, `item_id`, `created_time`, `updated_time`;
+`UNIQUE (user_id, item_id)`, indexed on `item_id`. **A user "has" an item iff
+a `user_items` row exists for them.** Every item read path (stat, content,
+delta re-resolution, prefix/children listing — all in
+`internal/store/sqldb/items.go`) joins through `user_items` on
+`(item_id, user_id)`, so "can this user see this item" collapses to one
+indexed join regardless of how many folders/shares/recipients are involved,
+instead of every read path re-deriving visibility from share membership. See
+§9 for how rows are created/removed and the reconciler that keeps them
+correct.
+
+### 3.9 `shares`
+
+`id`, `owner_id`, `item_id`, `type` (`1` = note publish, `3` = folder share —
+Noplin's `ShareType` enum is not contiguous; it mirrors the official Joplin
+Server's own share-type numbering so the wire shape is familiar, though
+Noplin doesn't need to match it byte-for-byte since sharing wasn't part of
+Round 1's frozen wire surface), `folder_id`, `note_id`, `master_key_id`,
+`recursive`, `password_hash` (bcrypt, `""` = no password — publish links
+only), `expires_time` (unix-ms, `0` = never — publish links only),
+`created_time`, `updated_time`. One `shares` row per shared folder or
+published note; `items.jop_share_id` on every item under a folder share
+points back at this row's `id`. See §10 for the service layer.
+
+### 3.10 `share_users`
+
+`id`, `share_id` (FK → `shares`), `user_id` (the recipient), `status` (`0`
+waiting, `1` accepted, `2` rejected), `master_key` (the folder's E2EE key,
+sealed to the recipient's public key client-side — the server stores and
+relays this opaque blob but never reads or generates it; see §11's note on
+the currently-unwired invite-time key sealing), `can_write` (a Noplin
+extension, not part of the official protocol — the server-enforced read-only
+flag), `created_time`, `updated_time`. One row per (share, recipient) pair.
+
+### 3.11 `settings`
+
+`skey` (PK), `svalue`, `updated_time`. A present row's value overrides the
+matching config default; absence means "use config". See §13.1.
+
+### 3.12 `audit_log`
+
+`id` (autoincrement PK), `actor_user_id`, `actor_email`, `action`, `target`,
+`detail`, `ip`, `created_time`; indexed on `created_time`, `actor_user_id`,
+`action`. Append-only, keyset-paginated by `id` (`before` cursor). See §13.5.
+
+### 3.13 `key_values`
+
+A small generic `(key TEXT PRIMARY KEY, value TEXT)` table. Round 2's only
+consumer is the share reconciler's persisted cursor,
+`key_values["share_sync.cursor"]` — see §9.3.
+
+### 3.14 `password_reset_tokens`
+
+`id`, `user_id`, `token_hash` (SHA-256 of the raw token — a fast hash is fine
+here because the token itself, not a user-chosen secret, carries the entropy:
+32 random bytes), `expires_time` (created + 1h), `used` (bool), `created_time`.
+Issuing a new token deletes all prior ones for that user first, so at most one
+is ever live. See §12.7 (email/password-reset flow).
+
+### 3.15 `recovery_codes`
+
+`id`, `user_id`, `code_hash` (bcrypt cost 10 — lower than the password cost
+of 12, deliberately: these are high-entropy 40-bit random codes, not
+user-chosen secrets, so a lighter cost is enough to slow brute force while
+keeping login-time verification cheap), `used` (bool, one-time consumption),
+`created_time`. 10 codes are generated at 2FA-enable time and shown once;
+`Disable`/`AdminReset` delete all of a user's codes. See §12.
+
 ---
 
 ## 4. Per-file reference
@@ -430,50 +563,115 @@ recover a lost cursor by resyncing.
   fails, which is unrecoverable). `IsJoplinItemName` matches `^[0-9a-zA-Z]{32}\.md$`
   — the gate that decides whether an upload's props tail gets parsed.
 
-### `internal/db` — SQLite pools and migrations
+### `internal/db` — connection pools, dialect dispatch, and migrations
 
-- **`db.go`** — Opens the **two pools**: `Writer` (`SetMaxOpenConns(1)`,
-  `_txlock=immediate`) and `Reader` (`SetMaxOpenConns(8)`). Shared pragmas:
-  `busy_timeout=5000`, `journal_mode=WAL`, `foreign_keys=1`,
-  `synchronous=NORMAL`. Creates the data dir at 0700. **Gotcha:** all writes
-  must go through `Writer` and all reads through `Reader`; mixing them defeats
-  the single-writer invariant that the lock/delta atomicity depends on.
-- **`migrate.go`** — Embeds `migrations/*.sql`, parses `<version>_<name>.sql`,
-  sorts, rejects duplicate versions, and applies each unapplied migration in
-  its own transaction with a `schema_migrations` bookkeeping row. The
+See §8 for the full multi-database design; this is the file-level summary.
+
+- **`db.go`** — `Open(cfg)` dispatches on `cfg.DB.Driver` to `OpenSQLite`,
+  `openPostgres`, or `openMySQL`, returning a `*DB{Writer, Reader, Path,
+  Dialect}`. SQLite opens **two pools** against the same file: `Writer`
+  (`SetMaxOpenConns(1)`, `_txlock=immediate`) and `Reader`
+  (`SetMaxOpenConns(8)`), with shared pragmas `busy_timeout=5000`,
+  `journal_mode=WAL`, `foreign_keys=1`, `synchronous=NORMAL`; the file is
+  `chmod`ed `0600` after open regardless of umask (it holds password hashes
+  and note content). Postgres/MySQL are true multi-writer servers, so
+  `Writer`/`Reader` are the **same** `*sql.DB` pool, sized by `cfg.DB.MaxConns`.
+  `openMySQL` additionally parses and validates the DSN (§8.1). **Gotcha
+  (SQLite only):** all writes must go through `Writer` and all reads through
+  `Reader`; mixing them defeats the single-writer invariant that the
+  lock/delta atomicity depends on. `Close()` is dedup-aware so it doesn't
+  double-close a shared Postgres/MySQL pool.
+- **`migrate.go`** — Embeds all three dialects'
+  `migrations/{sqlite,postgres,mysql}/*.sql` (Round 1 had a single
+  `migrations/` directory; Round 2 split it three ways, one set per dialect,
+  loaded by `Dialect.Name()`), parses `<version>_<name>.sql`, sorts, rejects
+  duplicate versions, and applies each unapplied migration in its own
+  transaction with a `schema_migrations` bookkeeping row (whose own DDL is
+  also dialect-specific — `schemaMigrationsDDL(dialectName)`). The
   `schema_migrations` table itself and the applied-set query run directly on
   `Writer` (outside a migration tx).
-- **`migrations/0001_init.sql`** — The full initial schema (§3).
+- **`migrations/{sqlite,postgres,mysql}/0001_init.sql`** — the base schema
+  (§3.1-3.7), one file per dialect, differing only in column types (booleans,
+  blob, autoincrement, case-insensitive email) — see §8.2.
+- **`migrations/{sqlite,postgres,mysql}/0002_sharing.sql`** — `user_items`,
+  `shares`, `share_users` (§3.8-3.10).
+- **`migrations/{sqlite,postgres,mysql}/0003_twofa.sql`** — the `users`
+  2FA columns, `password_reset_tokens`, `recovery_codes` (§3.1, §3.14-3.15).
+- **`migrations/{sqlite,postgres,mysql}/0004_platform.sql`** — the `users`
+  quota columns, `settings`, `audit_log`, `key_values` (§3.1, §3.11-3.13).
 
 ### `internal/store` — persistence interface
 
 - **`store.go`** — Defines `Q` (the query set, usable on the read pool or
   inside a write tx) and `Store` (`Read() Q`, `WriteTx(fn)`, `Close`). Lookup
   methods return `(nil, nil)` on no-match. `ErrDuplicate` is the
-  backend-neutral unique-violation sentinel. **This is the seam** a second
-  backend implements (see §6).
+  backend-neutral unique-violation sentinel. **Doc gotcha:** the package
+  comment still says "The SQLite implementation lives in store/sqlite" — that
+  package no longer exists; the (now three-backend) implementation is
+  `internal/store/sqldb` (below). Worth fixing the comment.
 
-### `internal/store/sqlite` — SQLite implementation
+### `internal/store/dialect` — the per-backend SQL seam (Round 2)
 
-- **`sqlite.go`** — `Store` holding the `*db.DB` and a cached read-`queries`.
-  `WriteTx` calls `Writer.BeginTx` (which is `BEGIN IMMEDIATE` thanks to the
-  pool DSN), runs `fn` against a tx-bound `queries`, and commits or rolls back.
-  `queries` works against any `dbtx` (either `*sql.DB` or `*sql.Tx`), so the
-  same query code serves reads and writes. `mapErr` string-matches
-  `"UNIQUE constraint failed"` → `store.ErrDuplicate`.
-- **`items.go`** — Item CRUD. **Gotcha:** `itemMetaCols` selects `X'' AS
-  content` (a zero-length blob) so "meta" queries scan into the same
-  `model.Item` struct without loading potentially large blobs; only
-  `ItemByName`/`ItemByJopID` load real content. `ItemMetasByPrefix` uses
-  `LIKE ? ESCAPE '\'` with `escapeLike` neutralizing `%`/`_`/`\` so a literal
-  wildcard in a name can't widen the match.
+One file per backend (`sqlite.go`, `postgres.go`, `mysql.go`), each a
+zero-size struct implementing:
+
+```go
+type Dialect interface {
+    Name() string
+    Rebind(query string) string
+    Upsert(table string, insertCols, conflictCols, updateCols []string) string
+    InsertIgnore(table string, cols, conflictCols []string) string
+    EmptyBlob() string
+    ForUpdate() string
+    IsUniqueViolation(err error) bool
+    IsRetryable(err error) bool
+}
+```
+
+`dialect.go` declares the interface; see §8.3 for what each method does per
+backend. This is the seam that makes `internal/store/sqldb` backend-agnostic:
+every query is written **once**, in canonical `?`-placeholder form, and a
+`Dialect` renders the handful of fragments (placeholder syntax, upsert,
+empty-blob literal, row locking) and classifies driver errors that actually
+differ between SQLite/Postgres/MySQL.
+
+### `internal/store/sqldb` — the dialect-agnostic store implementation (Round 2, replaces `internal/store/sqlite`)
+
+- **`store.go`** — `Store{d *db.DB}`, `New(d)`; `Read()` builds a `queries`
+  bound to `d.Reader`; `WriteTx` is the retry loop described in §8.3 (up to 3
+  attempts, gated on `Dialect.IsRetryable`, no backoff). `queries` wraps a
+  `dbtx` (`*sql.DB` or `*sql.Tx`) plus the dialect and a `*sync.Map`
+  per-canonical-query rebind cache (`q.rebind(canonical)` — memoized, since
+  `Dialect.Rebind` is otherwise a small allocation on every call).
+- **`items.go`** — Item CRUD, access-scoped through a `JOIN user_items ON
+  ui.item_id = items.id AND ui.user_id = ?` on every read (§9.1).
+  **Gotcha:** `itemMetaCols` selects an `EmptyBlob()`-templated `%EMPTYBLOB%
+  AS content` (`X''`/`''::bytea`/`_binary ''` depending on dialect) so "meta"
+  queries scan into the same `model.Item` struct without loading potentially
+  large blobs; only `ItemByName`/`ItemByJopID` load real content.
+  `ItemMetasByPrefix` uses `LIKE ? ESCAPE '!'` with `escapeLike` neutralizing
+  `%`/`_`/`!` — `!`, not the more conventional `\`, because backslash is
+  MySQL's default string-literal escape character, so `!` is the one escape
+  char that's portable verbatim across all three dialects.
 - **`changes.go`** — Change insert/lookup/paging and
-  `PruneSupersededChanges` (the correlated-subquery delete described in §3.7).
+  `PruneSupersededChanges` (the correlated-subquery delete described in
+  §3.7), plus (Round 2) `ChangesAfterGlobal` for the share reconciler (§9.3),
+  which pages the change log without a `user_id` filter.
 - **`locks.go`** — `Locks` (active-since filter), `UpsertLock` (the
-  `ON CONFLICT … DO UPDATE SET updated_time` insert-or-refresh keyed on the
-  composite PK, preserving `id`), `DeleteLock`, `DeleteLocksBefore`.
+  `Dialect.Upsert`-rendered insert-or-refresh keyed on the composite PK,
+  preserving `id`), `DeleteLock`, `DeleteLocksBefore`.
 - **`users.go`, `sessions.go`** — Straightforward CRUD with `sql.ErrNoRows` →
-  `(nil, nil)`.
+  `(nil, nil)`; `users.go` adds (Round 2) `AddUserTotalSize` (the quota
+  running-counter update, §13.3).
+- **`shares.go`, `share_users.go`, `user_items.go`** (Round 2) — back
+  `service.Shares` (§10.1) and the reconciler (§9.3): share/share_users CRUD,
+  `CreateUserItem`/`DeleteUserItem` (both idempotent — `InsertIgnore`-based
+  create, a reported-`deleted`-bool delete), `UserIDsByItem`.
+- **`settings.go`, `audit.go`, `keyvalues.go`, `twofa.go`** (Round 2) — back
+  `internal/settings` (§13.1), `internal/audit` (§13.5), the reconciler's
+  cursor (§9.3), and 2FA/recovery-code/password-reset-token storage (§12).
+- **`conformance_test.go`** — wires the shared `internal/store/storetest`
+  suite (§5's testing-layer table) against all three backends; see §8.5.
 
 ### `internal/serial` — Joplin item (de)serialization
 
@@ -497,27 +695,38 @@ recover a lost cursor by resyncing.
   `ParseDoc` trims whitespace around keys and treats any whitespace-only line
   as the block boundary, whereas `ParseProps` rejects keys with spaces and
   splits strictly on `\n\n` — the two parsers have slightly different notions
-  of a valid tail (see §7).
+  of a valid tail (see §14).
 
 ### `internal/service` — domain logic (the single write path)
 
 - **`errors.go`** — Sentinel errors (`ErrMalformed`, `ErrTooLarge`,
   `ErrResyncRequired`, `ErrHasExclusiveLock`, `ErrHasSyncLock`,
-  `ErrInvalidLock`, `ErrBadCredentials`) that the API maps to HTTP
-  status/codes. Also the package doc.
+  `ErrInvalidLock`, `ErrBadCredentials`, and Round 2's `ErrReadOnlyItem`
+  (§9.2), `ErrQuotaExceeded` (§13.3), `ErrShareNotAllowed`/`ErrForbidden`/
+  `ErrNotFound` (§10.1)) that the API maps to HTTP status/codes. Also the
+  package doc.
 - **`items.go`** — **The single write path.** `Save` validates the name
   (non-empty, ≤512 bytes, no NUL, no leading `/`, no `..`), enforces
   `user.MaxItemSize`, and for `<32hex>.md` names extracts the `jop_*` fields
   via `serial.ExtractFields` (a parse failure is `ErrMalformed`). Then, in one
   `WriteTx`: look up the existing item by `(user, name)`; if absent, insert
-  with a fresh id and `create` change; if present, update in place (keeping the
-  original id/created_time) and record an `update` change. `Delete` similarly
-  removes the item and records a `delete` change, but is a **no-op for a
-  missing item** (per protocol — deleting nothing succeeds). **Gotcha:** for
-  `.md` items the serialized `share_id` wins over the `?share_id=` query
-  param; the query param only sets `JopShareID` for non-`.md` blobs. Both
-  mutation and its change row commit atomically or not at all — this is the
-  invariant the whole sync feed rests on.
+  with a fresh id and `create` change (Round 2: also inserts the uploader's
+  own `user_items` row — fan-out to other share members is left to the
+  reconciler, §9.3); if present, checks `access.canWriteItem` (Round 2, §9.2 —
+  returns `ErrReadOnlyItem` for a read-only recipient) and, if writable,
+  updates in place (keeping the original id/created_time), charges the
+  owner's storage quota for the size delta (Round 2, §13.3 — may return
+  `ErrQuotaExceeded`), and records an `update` change **fanned out to the
+  full audience** (owner + share owner + accepted recipients) so read-only
+  viewers see edits too. `Delete` similarly removes the item, frees its
+  owner's quota, drops its `user_items` rows, and records a `delete` change
+  to the full audience, but is a **no-op for a missing item** (per protocol —
+  deleting nothing succeeds). **Gotcha:** for `.md` items the serialized
+  `share_id` wins over the `?share_id=` query param; the query param only
+  sets `JopShareID` for non-`.md` blobs. Both mutation and its change row
+  commit atomically or not at all — this is the invariant the whole sync feed
+  rests on. **Round 2 addition:** `SetShareSyncNudge`/`SetDefaultQuota` wire
+  in the reconciler nudge channel (§9.3) and the quota provider (§13.3).
 - **`delta.go`** — `Delta.Changes` and the page shaping described in §2.4,
   including `compressChanges`/`mergeChangeType` and the deliberate omission of
   `jopItem`. `defaultLimit` from config, `maxLimit` hard-capped at 1000.
@@ -533,6 +742,28 @@ recover a lost cursor by resyncing.
 - **`retention.go`** — `RunOnce` (prune superseded changes + expired sessions
   in one tx, then log counts) and `Schedule` (ticker loop, default 1h, errors
   logged not fatal).
+- **`access.go`** (Round 2) — `canWriteItem(ctx, q, requesterID, item)`, the
+  single write-authorization decision described in §9.2: owner always writes;
+  a visible-but-unshared item fails closed; the share owner always writes; an
+  accepted recipient writes iff `share_users.can_write`. There is no
+  companion "canRead" — a caller only reaches an item at all through the
+  `user_items`-joined read path (§9.1), so read access is already proven by
+  that point.
+- **`shares.go`** (Round 2) — `Shares`, the sharing/publishing control plane
+  (§10.1): `CreateFolderShare`, `PublishNote`, `DeleteShare`, `AddRecipient`,
+  `Respond`, `Leave`, `RemoveShareUser`, `SharesFor`, `Recipients`,
+  `IncomingInvitations`, `ShareInfoByJopID`, `PublicNoteShare`,
+  `PublicKeyForEmail`.
+- **`sharesync.go`** (Round 2) — `ShareSync`, the fan-out reconciler (§9.3):
+  `RunOnce`, `reconcileItem`, `checkForMissingUserItems`, `Schedule`,
+  `Nudge()`.
+- **`changes.go`** (Round 2) — `recordChange`/`audienceForShare`, the
+  audience-fan-out helper `items.go` and `sharesync.go` both call to write one
+  `changes` row per user who should see a given mutation.
+- **`twofa.go`** (Round 2) — `TwoFA`, the 2FA service (§12.2): `Setup`,
+  `PendingEnrollment`, `Enable` (verifies + generates recovery codes),
+  `Disable`, `AdminReset`, `SetRequired`, `VerifyLogin` (TOTP first, then
+  unused recovery codes, case/dash-insensitive).
 
 ### `internal/api` — the Joplin sync HTTP surface
 
@@ -546,7 +777,9 @@ recover a lost cursor by resyncing.
   version gate):** if the client asserts `X-API-MIN-VERSION` and it parses to a
   version greater than `compatVersion`, the request is rejected **412
   Precondition Failed** with an "upgrade Joplin Server" message; an absent or
-  unparseable header skips the check (backward compatible).
+  unparseable header skips the check (backward compatible). (Round 2: the
+  login limiter here and the audit log both resolve the client IP through
+  `clientip.Trust`, §13.6, instead of raw header parsing.)
 - **`version.go`** — `parseSemver`/`semverLess` (major.minor.patch, extra
   labels after `-` ignored).
 - **`errors.go`** — `Error` type, constructors (`errBadRequest`,
@@ -561,7 +794,9 @@ recover a lost cursor by resyncing.
   content, delete, delta, children (base64 offset cursor, `maxPage = 100`).
   `readUploadBody` accepts raw `application/octet-stream` or a `multipart/
   form-data` `file` field (tooling parity). `mapServiceErr` centralizes
-  service-error → wire-error translation. Content GET sets
+  service-error → wire-error translation, including (Round 2)
+  `service.ErrReadOnlyItem` → **403 `isReadOnly`** and
+  `service.ErrQuotaExceeded` → **413**. Content GET sets
   `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`.
 - **`batch.go`** — `PUT`/`DELETE /api/batch_items`. Put caps the summed body at
   1 MB and returns a per-name `{item|error}` map; delete caps at 100 names and
@@ -575,13 +810,17 @@ recover a lost cursor by resyncing.
 - **`events.go`** — `POST /api/events` (only `syncStart`, else 404) and the
   dev-only `POST /api/debug` (`clearKeyValues` drops the user's locks via a
   far-future cutoff).
-- **`shares.go`** — `GET /api/shares` and `/api/share_users` return empty
-  collections. Sharing is unimplemented, but clients probe these on every
-  login, so returning the official server's empty shape keeps sync clean.
-- **`limiter.go`** — Per-IP fixed-window login limiter (`clientIP` prefers
-  `X-Real-IP`, then first `X-Forwarded-For`, then `RemoteAddr`). **Gotcha:**
-  `newLoginLimiter(max, _)` ignores its second (duration) arg and hardcodes a
-  15-minute window; `api.New` passes `SessionTTL()` which is discarded.
+- **`shares.go`** (Round 2) — the real `GET/POST /api/shares`,
+  `/api/shares/{id}`, `/api/shares/{id}/users`, `/api/share_users` and
+  `/api/users/{email}/public_key` handlers described in §2's endpoint table.
+  Thin: request parsing/JSON shaping only, all authorization and mutation
+  logic lives in `service.Shares` (§10.1) and `service.canWriteItem` (§9.2).
+- **`limiter.go`** — Per-IP fixed-window login limiter, now resolving the
+  client IP through `clientip.Trust` (§13.6) instead of raw header
+  precedence. `newLoginLimiter(max, window)` genuinely uses both arguments
+  (Round 2 fix — Round 1's version ignored the second/duration argument and
+  hardcoded 15 minutes; see §14 item 5); `api.New` feeds it
+  `cfg.Security.LoginMaxAttempts`/`cfg.LoginWindow()`.
 
 ### `internal/web` — the server-rendered web UI (a first-class sync client)
 
@@ -609,10 +848,14 @@ record change rows and sync to Joplin apps like any other client.
   notebook create. Titles are recovered by parsing each item's content with
   `serial.ParseDoc`. Saving an edit mutates the parsed `Doc` (title/body,
   bumping `updated_time`) and re-saves via `items.Save(jopID+".md", …)` — so the
-  round-trip preserves unknown props. **Gotcha:** encrypted notes (`jop_
-  encryption_applied`) are shown as a notice and cannot be viewed/edited in the
-  browser (no keys server-side). `normalizeBody` strips CRLF so stored bodies
-  are LF-only, matching the serializer.
+  round-trip preserves unknown props. **Gotcha:** the *legacy* plaintext
+  view/edit routes still refuse encrypted notes (`jop_encryption_applied`) —
+  shown as a notice, no server-side keys — permanently; browser-side E2EE
+  view/edit is a **separate** path (`e2ee.go`, §11), not an extension of this
+  one. `normalizeBody` strips CRLF so stored bodies are LF-only, matching the
+  serializer. Also sets `Published`/`FolderShared`/`FolderRecipients` per note
+  (via `service.Shares.ShareInfoByJopID`) so `notebooks.html`/`note.html` can
+  render the 🌐/👥 sharing status badges (§10).
 - **`docs.go`** — `buildNoteDoc`/`buildFolderDoc` construct fresh items whose
   prop tail replicates the **exact key order** of
   `testdata/serialized/note_full.md` / `folder.md` (title/body are separate
@@ -621,22 +864,77 @@ record change rows and sync to Joplin apps like any other client.
   the fixtures; items get `source="noplin"` / `source_application=
   "com.curtisanalytical.noplin"` for visible provenance.
 - **`admin.go`** — User admin (list/create/toggle-enabled/reset-password;
-  can't disable yourself; `bcryptCost = 12` matching the CLI) and the backup
+  can't disable yourself; `bcryptCost = 12` matching the CLI), the backup
   admin page (visible only when `backupNow != nil`), whose "run now" invokes
-  the injected backup closure and flashes the resulting path or error.
+  the injected backup closure and flashes the resulting path or error, and
+  (Round 2) `handleAdminUserQuota` (set a user's `max_total_size`),
+  `handleAdminUser2FAReset`/`handleAdminUser2FARequire` (§12.5).
+- **`admin_platform.go`** (Round 2) — the settings dashboard
+  (`handleAdminSettings`/`handleAdminSettingSet`, §13.1), the database health
+  page (`handleAdminDatabase`/`handleAdminDatabaseMigrate`), and the audit
+  log viewer (`handleAdminAudit`, keyset-paginated by `before` id, §13.5).
+- **`shares.go`** (Round 2) — the web-form share/publish handlers
+  (`handleNotebookShare`, `handleShareInvite`, `handleShareUnshare`,
+  `handleShareUserAccept/Reject/Leave/Remove`, `handleNotePublish`,
+  `handleNoteUnpublish`); all redirect back with a flash message,
+  authorization/state errors mapped by `shareError()` to friendly flashes.
+  Thin wrapper over `service.Shares` (§10.1); all audit-record the action.
+- **`public.go`** (Round 2) — the unauthenticated `/shares/{id}` publish page:
+  not-found/expired/encrypted/locked/rendered states (§10.2), the
+  password-unlock cookie (HMAC-SHA256 over `shareID‖PasswordHash`, keyed by a
+  random per-process `unlockKey` — so it invalidates itself if the owner
+  republishes with a new password), and `/shares/{id}/resource/{id}` blob
+  serving. Uses a separate, tighter `publicCSP` (`default-src 'none'`, no
+  `/static` dependency — the template inlines its own CSS).
+- **`e2ee.go`** (Round 2) — `GET/POST /notes/{id}/raw`, the browser-E2EE
+  ciphertext/master-key relay described in §11.3. The only JED-aware Go code
+  in the repo is a cheap `^JED\d\d` prefix sniff (`isEncryptedCipherText`) —
+  everything else about the format is parsed client-side only.
+- **`twofa_login.go`** (Round 2) — `GET/POST /login/2fa`, consuming the
+  pending-2FA cookie set by `auth.go`'s `handleLogin` and completing the real
+  session on a correct TOTP/recovery code (§12.3).
+- **`account.go`** (Round 2) — self-service 2FA enroll/enable/disable
+  (`POST /account/2fa/setup|enable|disable`), rendering the QR/secret and
+  (once) the recovery codes.
+- **`passwordreset.go`** (Round 2) — `GET/POST /forgot`, `GET/POST
+  /reset/{token}` (§12.7): token issuance/hashing/expiry, single active
+  token per user, enumeration-resistant responses, and full session
+  revocation (`DeleteSessionsByUser`) on a successful reset.
+- **`import.go`** (Round 2) — `GET/POST /import`, the self-service web JEX
+  import described in §13.7: spools the upload to a private temp file, then
+  calls the same `internal/jex.Import` the CLI uses, into the caller's own
+  account only.
 - **`limiter.go`** — A copy of the API's per-IP login limiter, duplicated
-  (not imported) to keep the web package self-contained.
+  (not imported) to keep the web package self-contained; also now resolves
+  the client IP through `clientip.Trust` (§13.6) rather than raw headers.
 - **`templates/`** — `layout.html` (shell: nav, flash, `{{template "body"}}`,
-  EasyMDE + `site.css` + deferred `app.js`), plus `login`, `notebooks`,
-  `note`, `note_edit`, `admin_users`, `admin_backup`, `error`. Escaping is
+  EasyMDE + `site.css` + deferred `app.js`), plus `login`, `login_2fa`,
+  `notebooks`, `note`, `note_edit`, `admin_users`, `admin_backup`,
+  `admin_settings`, `admin_database`, `admin_audit`, `account`,
+  `twofa_codes`, `forgot`, `reset`, `import`, `error` — each composed with
+  `layout.html` — and the deliberately **standalone**
+  `public_share.html` (Round 2), which does *not* extend `layout.html` (no
+  nav, no session, its own inline CSS) since it's served to unauthenticated
+  visitors under a tighter CSP. Escaping is
   Go's `html/template` autoescaping; rendered note bodies are the only
   pre-sanitized `template.HTML`.
 - **`static/`** — `site.css`, `app.js` (progressive enhancement: confirm
   dialogs and upgrading the body textarea to EasyMDE; the UI works with JS
-  off), and the vendored EasyMDE 2.20.0 (CSS/JS/LICENSE/VERSION) so there's no
-  runtime CDN dependency (CSP forbids external hosts).
+  off), `app-e2ee.js` (Round 2 — the E2EE UI controller, §11.3), and the
+  vendored EasyMDE 2.20.0, `vendor/e2ee/noplin-e2ee.js` (Round 2, §11.1-11.2),
+  `vendor/sjcl/` (legacy Joplin encryption-method decrypt support) and
+  `vendor/marked/` (client-side markdown rendering for decrypted E2EE notes)
+  so there's no runtime CDN dependency (CSP forbids external hosts).
 
 ### `internal/backup` — SQLite snapshots
+
+**Round 2 caveat:** this package is SQLite-specific end to end (`VACUUM INTO`
+is not portable SQL); it is wired in unconditionally regardless of `[db]
+driver` (`cmd/noplin/serve.go`, `cmd/noplin/backup.go`), so running it against
+a PostgreSQL/MySQL backend fails at execution time rather than being refused
+up front. Operationally: set `backup.enabled = false` and use the external
+database's own backup tooling when not on SQLite. See README's
+[Backups](README.md#backups) section.
 
 - **`backup.go`** — `Run` takes a consistent snapshot via **`VACUUM INTO ?`**,
   optionally gzips it (fsync + remove raw), and prunes to `Retain` newest.
@@ -684,21 +982,36 @@ record change rows and sync to Joplin apps like any other client.
 
 ## 5. Testing architecture
 
-Five layers, from pure unit tests up to a real-client end-to-end harness.
+Seven layers as of Round 2 (Round 1 had five), from pure unit tests up to
+real-client and multi-database end-to-end harnesses.
 
 **Unit tests (`go test ./...`).**
 - `internal/config/config_test.go` — defaults valid, file+env layering,
   validation rejects bad values.
-- `internal/db/db_test.go` — open + migrate is idempotent.
-- `internal/store/sqlite/sqlite_test.go` — CRUD for users/sessions/items,
-  change ordering + prune, lock upsert/expiry, and `WriteTx` rollback (the
-  atomicity guarantee the service layer relies on).
+- `internal/db/db_test.go` — open + migrate is idempotent, per backend.
+- `internal/store/storetest` + `internal/store/sqldb/conformance_test.go`
+  (Round 2, replaces the old `internal/store/sqlite/sqlite_test.go`) — the
+  same 13-area conformance suite run against SQLite always, and Postgres/
+  MySQL when `NOPLIN_TEST_POSTGRES_DSN`/`NOPLIN_TEST_MYSQL_DSN` are set
+  (`make test-pg`/`make test-mysql`); see §8.5.
 - `internal/service/retention_test.go` — `RunOnce` prunes the right rows;
   `Schedule` stops on context cancel.
+- `internal/service/sharesync_test.go`, `shares_test.go` (Round 2) — the
+  reconciler's fan-out/revoke/repair/idempotency behavior and the sharing
+  service's authorization rules; see §9.3, §10.1.
+- `internal/service/twofa_test.go`, `internal/twofa/twofa_test.go` (Round 2)
+  — TOTP against the RFC 6238 test vector, skew window, encrypt/decrypt
+  round-trip, recovery-code generation, key resolution/persistence; see §12.
+- `internal/settings/settings_test.go`, `internal/setup/setup_test.go`,
+  `internal/metrics/metrics_test.go`, `internal/clientip/clientip_test.go`
+  (Round 2) — settings precedence/caching, bootstrap encryption round-trip
+  and `Required()` branch coverage, metrics exposure and bearer-token guard,
+  trusted-proxy IP resolution in both CIDR and count modes; see §13.
 - `internal/backup/backup_test.go` — snapshot is openable, gzip variant,
   prune keeps newest and ignores unrelated files, snapshots while another
   connection holds the DB open, rapid-gzip succession, and same-second unique
-  naming (exercising `uniqueBase`).
+  naming (exercising `uniqueBase`). SQLite-only, per §4's `internal/backup`
+  caveat.
 
 **Fixture-driven serialization tests (`internal/serial`).** The reverse-
 engineered format is pinned by eight hand-built fixtures in
@@ -721,6 +1034,14 @@ items, children listing, and events/debug.
 parser never panics on arbitrary bytes and never returns success with empty
 props — the parser runs on every untrusted upload, so crash-freedom matters.
 
+**Browser E2EE conformance (Round 2, `testdata/e2ee/`, `make test-e2ee`).**
+`conformance.mjs` runs the vendored `noplin-e2ee.js` under Node against real
+ciphertext produced by the **official `joplin` CLI 3.6.2** and against
+Joplin's own primitive test vectors — not just self-consistency. Wired into
+`internal/web/e2ee_test.go`'s `TestE2EEConformanceNode` too, so `go test`
+catches a regression here as well as the standalone `make test-e2ee` target.
+No-ops without `node`. See §11.1.
+
 **Integration harness with the real Joplin CLI (`integration/`, build tag
 `integration`, `make integration`).** `harness.go` builds the real `noplin`
 binary once per run, starts `noplin serve` on a free port with a temp
@@ -741,67 +1062,807 @@ proves:
   new note created through the browser (cookie + CSRF) reach a real Joplin CLI
   via normal sync; and a full JEX round-trip (noplin export → noplin import
   into a second account → official CLI imports the same archive).
+- `share_test.go` (Round 2) — `TestFolderShareTwoUsers`: two real users,
+  read-write and read-only folder shares, acceptance, sync convergence in
+  both directions, and — the key proof that read-only is **server-enforced**
+  — a direct raw HTTP `PUT` from the read-only recipient (bypassing both the
+  web UI and the CLI's own error handling) asserted to fail with **403
+  `isReadOnly`**; plus unsharing and its propagation. `TestPublishNoteHTTP`:
+  publishing via the API and fetching `GET /api/shares/{id}` unauthenticated.
 
 ### Testing layers at a glance
 
 | Layer | Location | Proves |
 |---|---|---|
-| Unit | `internal/*/*_test.go` | Each component in isolation (store atomicity, config, backup, retention) |
+| Unit | `internal/*/*_test.go` | Each component in isolation (store atomicity, config, sharing, 2FA, settings, backup, retention) |
 | Serialization fixtures | `internal/serial` + `testdata/` | Byte-exact Joplin format compatibility |
 | Protocol conformance | `internal/api/api_test.go` | Wire behavior, status codes, frozen error codes |
+| Multi-backend conformance | `internal/store/storetest` + `sqldb/conformance_test.go` | Identical store behavior across SQLite/Postgres/MySQL, incl. `WriteTx` retry |
+| E2EE crypto conformance | `testdata/e2ee/`, `make test-e2ee` | Browser crypto matches real Joplin CLI ciphertext |
 | Fuzz | `serial.FuzzParseProps` | Untrusted-input crash-freedom |
-| Integration | `integration/` (real joplin CLI) | Real clients sync; web UI and JEX interop |
+| Integration | `integration/` (real joplin CLI) | Real clients sync; web UI, JEX, and sharing interop |
 
 ---
 
 ## 6. Extension points
 
-The codebase leaves deliberate seams for the roadmap items.
+Three of Round 1's four listed extension points shipped in Round 2; they're
+summarized here with a pointer to the new section that documents them, so the
+original seam description isn't lost. One point remains open, plus two new
+ones surfaced by Round 2 itself.
 
-**Adding a database backend (MySQL/MariaDB, Postgres).** Implement the
-`store.Store` and `store.Q` interfaces in `internal/store/store.go` — nothing
-above the store layer knows about SQLite. Concretely: create a new package
-`internal/store/<backend>` with a `Store` type providing `Read() Q`,
-`WriteTx(ctx, fn)`, `Close()`, and a `Q` implementation of all the
-user/session/item/change/lock methods, returning `(nil, nil)` on no-match and
-mapping unique-violations to `store.ErrDuplicate`. Preserve the two behavioral
-contracts the SQLite backend upholds: `WriteTx` must serialize writers and keep
-item+change writes atomic, and `changes.counter` must be a strictly increasing
-total order. Then swap the constructor in `cmd/noplin/serve.go` (and
-`openStore` in `cmd/noplin/user.go`) based on config. The schema in
-`migrations/` is the reference DDL to port.
+**Additional database backends — shipped (§8).** The `store.Store`/`store.Q`
+seam described here in Round 1 is exactly how PostgreSQL and MySQL/MariaDB
+were added: not by writing new store packages per backend, but by adding a
+`dialect.Dialect` layer underneath a *single* dialect-agnostic
+`internal/store/sqldb` implementation. `store.go`'s package doc line still
+says "The SQLite implementation lives in store/sqlite," which now reads as an
+inaccurate historical artifact worth fixing — the implementation is
+`internal/store/sqldb`, and it serves all three backends. See §8 for the
+`Dialect` interface, per-dialect migrations, and the `WriteTx` retry
+mechanism this added.
 
-**Implementing sharing.** The schema and API already carry the headroom:
-`items.jop_share_id` (indexed intent) and the `share_id`/`is_shared` props are
-extracted and stored, and `GET /api/shares` / `/api/share_users` exist as
-empty-list stubs (`api/shares.go`) that clients already probe on every login.
-The `CodeIsReadOnly` (`isReadOnly`) error constant is defined and ready for
-read-only share rejections. Building sharing means giving those endpoints real
-collections, honoring `share_id` in item routing/visibility, and emitting
-`isReadOnly` where appropriate — without changing the frozen error strings.
+**Sharing/publishing — shipped (§9, §10).** `items.jop_share_id` now
+routes real access control (§9.2), `GET/POST /api/shares` and
+`/api/share_users` return live collections, and `isReadOnly` is emitted by
+the ordinary item-write path when a read-only recipient attempts to modify a
+shared item — proven server-side (not just UI-hidden) by an integration test
+that issues a raw HTTP `PUT` bypassing the web UI and the Joplin CLI both.
 
-**Browser-side E2EE.** The web UI currently refuses encrypted notes because
-the server has no keys (`notes.go` short-circuits on `jop_encryption_applied`).
-A future direction is client-side (in-browser) decryption/encryption so the web
-UI can view/edit E2EE notes without the server ever seeing plaintext — the
-storage side already passes ciphertext through untouched, so this is purely a
-browser-crypto addition layered on the existing passthrough.
+**Browser-side E2EE — shipped (§11).** The web UI's *legacy* plaintext
+editor still refuses encrypted notes (unchanged, permanent), but a parallel
+`/notes/{id}/raw` path now lets the browser decrypt/re-encrypt E2EE notes
+locally via WebCrypto, with the server remaining key-blind throughout.
 
-**`jopItem` delta optimization.** `DeltaItem` intentionally omits the
-serialized item body today (`delta.go`). Implementing the delta-with-items
-capability — inlining item content in the delta response so clients skip a
-per-item content GET — is a bounded optimization: populate `jopItem` and
-advertise the capability, at the cost of larger delta pages. The comment in
-`delta.go` marks exactly where and why it's currently withheld.
+**`jopItem` delta optimization — still open.** `DeltaItem` intentionally
+omits the serialized item body today (`delta.go`). Implementing the
+delta-with-items capability — inlining item content in the delta response so
+clients skip a per-item content GET — is a bounded optimization: populate
+`jopItem` and advertise the capability, at the cost of larger delta pages.
+The comment in `delta.go` marks exactly where and why it's currently
+withheld.
+
+**Client-side E2EE key sealing for shared folders — partially open.** The
+schema and API already carry the headroom: `share_users.master_key` is meant
+to hold the folder's E2EE master key sealed (encrypted) to each recipient's
+public key, and `GET /api/users/{email}/public_key` exists precisely to fetch
+that public key client-side. But the web invite form (`internal/web/shares.go`)
+currently always submits an empty `master_key` — the browser-side sealing
+step itself was never wired up. Unencrypted folder sharing is unaffected and
+fully server-enforced (§10); sharing an **encrypted** folder today grants
+access to the ciphertext but not (through this path) to a wrapped copy of its
+key. Building this out means adding a client-side "seal this key to that
+public key" step to the invite flow's JS, symmetrical to the existing E2EE
+decrypt/encrypt engine (§11).
+
+**Share-invitation email — open, small.** `email.SendShareInvite`
+(`internal/email/messages.go`) is fully implemented and tested but not called
+from anywhere — the share-invite handler doesn't yet know the invitee's email
+at the point it would need to send it. Wiring it up (now that SMTP exists at
+all, per §12) is a small, self-contained follow-up.
 
 ---
 
-## 7. Notes and inconsistencies observed
+## 8. Multi-database support: the dialect layer
+
+Round 1 shipped with a single, SQLite-only store package. Round 2 replaces it
+with **one** dialect-agnostic store implementation
+(`internal/store/sqldb`) plus a small per-backend `Dialect` (`internal/store/
+dialect`), so PostgreSQL and MySQL/MariaDB are additions at the SQL-rendering
+layer, not parallel reimplementations of the service/API/web layers above
+them — nothing outside `internal/db` and `internal/store` knows or cares
+which backend is active.
+
+### 8.1 Opening a backend
+
+`db.Open(cfg)` (`internal/db/db.go`) dispatches on `cfg.DB.Driver`:
+
+- **`sqlite`** (`OpenSQLite`) — unchanged from Round 1: two pools against one
+  file (`Writer` capped at 1 connection with `_txlock=immediate`, `Reader`
+  capped at 8), WAL mode, the file `chmod`ed `0600`.
+- **`postgres`** (`openPostgres`) — `sql.Open("pgx", dsn)` (`jackc/pgx/v5`'s
+  `stdlib` adapter), one pool sized by `cfg.DB.MaxConns`, `Writer == Reader`
+  (Postgres is a true multi-writer server; there's no single-writer
+  invariant to protect here — see §8.3 for how atomicity is instead
+  guaranteed by transactions plus retry).
+- **`mysql`** (`openMySQL`) — parses the DSN with
+  `go-sql-driver/mysql.ParseDSN`, then **validates and, where safe, corrects**
+  it before opening: `ParseTime=true` is a hard error (`db: mysql dsn must
+  not set parseTime=true …` — Noplin scans every `*_time` column as `int64`
+  unix-ms, never `time.Time`); an explicit collation other than
+  `utf8mb4_bin` is a hard error (`db: mysql dsn collation must be
+  utf8mb4_bin, got …`); an *unset* collation is defaulted to `utf8mb4_bin`
+  for the caller. `Writer == Reader`, one pool sized by `MaxConns`, as with
+  Postgres. The rationale (also in the `openMySQL` doc comment): a
+  case-insensitive default MySQL collation would silently make equality
+  comparisons on hex ids and content hashes case-insensitive, corrupting
+  lookups keyed by exact id.
+
+`DB.Close()` is dedup-aware: for Postgres/MySQL, where `Writer` and `Reader`
+are the same `*sql.DB`, it closes once rather than double-closing.
+
+### 8.2 Per-dialect migrations and schema differences
+
+`internal/db/migrations/{sqlite,postgres,mysql}/` each hold the identical
+four migrations — `0001_init.sql`, `0002_sharing.sql`, `0003_twofa.sql`,
+`0004_platform.sql` — embedded together
+(`//go:embed migrations/sqlite/*.sql migrations/postgres/*.sql
+migrations/mysql/*.sql`) and selected by `Dialect.Name()` at migrate time.
+The three trees are DDL ports of each other, not independent designs;
+they differ only where the backends themselves force a difference:
+
+| Concern | SQLite | PostgreSQL | MySQL/MariaDB |
+|---|---|---|---|
+| Boolean | `INTEGER` (0/1) | `BOOLEAN` | `TINYINT(1)` (0/1) |
+| `*_time` | `INTEGER` | `BIGINT` | `BIGINT` |
+| Blob | `BLOB` | `BYTEA` | `LONGBLOB` |
+| Autoincrement PK | `INTEGER PRIMARY KEY AUTOINCREMENT` | `BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` | `BIGINT ... AUTO_INCREMENT PRIMARY KEY` |
+| Case-insensitive `email` | `COLLATE NOCASE` | `CITEXT` (extension) | `VARCHAR(255) COLLATE utf8mb4_general_ci` |
+| Text ids | `TEXT` | `TEXT` | `CHAR(32)` (fixed-width, InnoDB key-length reasons) |
+
+None of this is visible above the store layer — `model.User`/`model.Item`/etc.
+are the same Go structs regardless of backend, and every `*_time` field is
+always `int64` unix-ms in Go even though the underlying column type differs.
+
+### 8.3 The `Dialect` interface, and `WriteTx` retry
+
+```go
+type Dialect interface {
+    Name() string
+    Rebind(query string) string
+    Upsert(table string, insertCols, conflictCols, updateCols []string) string
+    InsertIgnore(table string, cols, conflictCols []string) string
+    EmptyBlob() string
+    ForUpdate() string
+    IsUniqueViolation(err error) bool
+    IsRetryable(err error) bool
+}
+```
+
+Every query in `internal/store/sqldb` is written **once**, in canonical form
+with `?` placeholders. A `queries` struct (wrapping either `*sql.DB` or
+`*sql.Tx`) memoizes `Dialect.Rebind` per canonical query string in a
+`*sync.Map`: SQLite/MySQL's `Rebind` is the identity (both use `?` natively);
+Postgres's rewrites each `?` to `$1, $2, …` left to right. `Upsert`/
+`InsertIgnore` render `ON CONFLICT … DO UPDATE`/`DO NOTHING` for
+SQLite/Postgres vs. `ON DUPLICATE KEY UPDATE`/`INSERT IGNORE` for MySQL (MySQL
+infers the conflicting key from the row rather than taking an explicit
+column list, so `conflictCols` is accepted but unused on that backend).
+`EmptyBlob()` renders the zero-length-blob literal used by "meta" item reads
+(`X''` / `''::bytea` / `_binary ''`). `IsUniqueViolation` and `IsRetryable`
+classify driver errors: SQLite via `modernc.org/sqlite`'s
+`SQLITE_CONSTRAINT_UNIQUE`/`SQLITE_BUSY`/`SQLITE_LOCKED`; Postgres via
+SQLSTATE (`23505` unique, `40001`/`40P01` retryable — serialization
+failure/deadlock); MySQL via error number (`1062` unique, `1213`/`1205`
+retryable — lock deadlock/wait timeout).
+
+**`WriteTx` retry** (`internal/store/sqldb/store.go`, `maxWriteRetries = 3`,
+**no backoff/sleep between attempts**) wraps `BeginTx`/the caller's `fn`/
+`Commit`: on any of the three failing with a `Dialect.IsRetryable` error (and
+the context not yet cancelled), it rolls back and retries, up to 3 attempts
+total. This exists because Postgres/MySQL, unlike SQLite's single-writer
+pool, can genuinely fail a transaction with a transient serialization or
+deadlock error under concurrent writers — something that structurally cannot
+happen against the SQLite backend's single write connection. The retry
+contract is proven directly:
+`internal/store/sqldb/conformance_test.go`'s `testWriteTxRetries` injects a
+transient error on the first two attempts (succeeds on the third — `WriteTx`
+returns nil) and, separately, on every attempt (fails after exactly 3 — the
+error is *not* retried indefinitely).
+
+### 8.4 Why timestamps are always `int64`
+
+Every `*_time` field in `internal/model` is `int64` unix-milliseconds, on
+every backend, by deliberate choice (§8.1's MySQL `parseTime=false`
+requirement exists specifically to preserve this). This keeps `internal/store/
+sqldb`'s scan code identical across dialects — there's no
+backend-conditional "is this a `time.Time` or an `int64`?" branch anywhere —
+at the cost of losing each database's native timestamp indexing/timezone
+features, which Noplin doesn't need (it never queries by wall-clock time
+across timezones, only by cursor/counter ordering and TTL cutoffs computed
+in Go).
+
+### 8.5 Conformance testing
+
+`internal/store/storetest` is a single, backend-agnostic test suite
+(`RunConformance(t, newStore func(t) store.Store)`) exercising 13 areas —
+user CRUD, session lifecycle, item CRUD/meta, change ordering + prune, lock
+upsert/expiry, `WriteTx` rollback, sharing, 2FA columns, recovery codes,
+password-reset tokens, settings, audit log, quota columns — identically
+regardless of driver. `internal/store/sqldb/conformance_test.go` wires it up
+three times: `TestSQLiteConformance` (always runs, temp-file DB),
+`TestPostgresConformance`/`TestMySQLConformance` (skip with a
+`make test-pg`/`make test-mysql` pointer unless `NOPLIN_TEST_POSTGRES_DSN`/
+`NOPLIN_TEST_MYSQL_DSN` is set). The `Makefile` targets start a throwaway
+`postgres:16`/`mariadb:11` Docker container on a random port, wait for
+readiness, run the suite, and tear the container down — both no-op safely
+when `docker` isn't installed, so plain `make test` never needs it.
+
+---
+
+## 9. The `user_items` fan-out model, access control, and the reconciler
+
+Sharing needed an answer to "which items can this user see?" that stays a
+single indexed lookup no matter how sharing is layered — nested folders,
+multiple recipients, revocation, publishing. Round 2's answer is `user_items`:
+a flat grant table, kept eventually-consistent by a background reconciler,
+so every *read* path stays a plain join and all the complexity of *how*
+someone got access lives in one place.
+
+### 9.1 `user_items`: access-scoped reads
+
+**A user "has" an item iff a `user_items` row (`user_id`, `item_id`) exists.**
+Every item read in `internal/store/sqldb/items.go` — `ItemByName`,
+`ItemMetaByName`, `ItemMetasByPrefix` (children/listing), `ItemByJopID` (web
+note lookup) — joins through `user_items` on `(item_id, user_id)`. This means:
+
+- A user's own items always have a `user_items` row (created alongside the
+  item itself in `service.Items.Save`, §4's `internal/service` entry).
+- A recipient of a folder share gains rows for every item in that folder —
+  granted synchronously on invitation acceptance (§10.1) for existing items,
+  and by the reconciler (§9.3) for items added afterward.
+- Revoking access (unshare, leave, remove, or a folder's share simply being
+  deleted) means deleting those rows — again handled both synchronously
+  where possible and by the reconciler as a backstop.
+- The sync delta feed doesn't need to separately consult `user_items` at
+  read time: `changes` rows are fanned out to the same audience
+  (`audienceForShare`, `internal/service/changes.go`) at write time, so a
+  recipient's own `changes` rows already reflect what they can see, and
+  `Delta.Changes`'s per-entry re-resolution (`ItemMetaByName`) is itself
+  `user_items`-scoped, so a revoked/stale entry naturally resolves to
+  nothing and is skipped.
+
+### 9.2 `access.go`: write authorization
+
+Read access is structural (proven by having reached the item via §9.1's
+join); **write** access needs an explicit decision, made by the single
+function `internal/service/access.go` exports:
+
+```go
+func canWriteItem(ctx context.Context, q store.Q, requesterID string, it *model.Item) (bool, error)
+```
+
+1. `it.UserID == requesterID` → the owner can always write.
+2. `it.JopShareID == ""` and not the owner → **not writable.** A visible item
+   with no share id and a non-owning requester is an anomaly (should be
+   structurally impossible given §9.1) — fail closed rather than assume
+   writable.
+3. Otherwise, load the share by `it.JopShareID`; a gone share → not writable.
+4. The share's owner can always write.
+5. Otherwise, look up the requester's `share_users` row for that share:
+   writable iff `Status == ShareAccepted && CanWrite`.
+
+`service.Items.Put`/`Delete` call this and return `service.ErrReadOnlyItem`
+on `false`, which `internal/api/items.go`'s `mapServiceErr` turns into
+**403 `isReadOnly`** — enforced at the ordinary sync-protocol item write
+path, so a real Joplin desktop/mobile/CLI client hitting a read-only shared
+folder is rejected exactly the same way the web UI is (proven by an
+integration test that bypasses both the web UI and the Joplin CLI's own
+error handling and issues a raw HTTP `PUT`). Note-publish shares (type 1)
+never reach the share-membership branches here at all: `PublishNote` sets no
+`jop_share_id` and creates no `user_items` rows, so a published note's
+write access is unaffected by publishing — only the owner (and, if it also
+happens to live in a shared folder, that folder's recipients) can ever write
+it.
+
+### 9.3 The reconciler (`sharesync.go`)
+
+`service.NewShareSync(st, log, interval)` builds `ShareSync`, a
+change-log-driven background job that keeps `user_items` (and the
+`changes` fan-out) converged with `shares`/`share_users` membership.
+`interval <= 0` defaults to 5 seconds (`cmd/noplin/serve.go` passes `0`); a
+buffered (cap-1) **nudge channel** (`Nudge()`) lets `service.Items.Save`/
+`Delete` wake the reconciler immediately after a shared-item write, so in
+practice items usually propagate to recipients well under the 5s tick.
+
+**Algorithm** (`RunOnce`, batches of 100 change rows via
+`ChangesAfterGlobal`, a `user_id`-unfiltered variant of the delta query):
+
+1. Read the persisted cursor (`key_values["share_sync.cursor"]`).
+2. Fetch the next batch of change rows after the cursor.
+3. Collapse the batch to distinct item ids (first-seen order; since the batch
+   is counter-ordered ascending, a later row's `(itemName,
+   previousShareID)` wins for a given item).
+4. For each distinct item, `reconcileItem`:
+   - If the item is gone (deleted), delete any lingering `user_items` rows
+     for it (a safety net — `Items.Delete` normally already did this) and
+     record delete changes.
+   - Otherwise compute the **desired audience**: owner + share owner +
+     accepted recipients if the item carries a live folder share, else just
+     the owner.
+   - Diff against the **current** audience (`UserIDsByItem`): `CreateUserItem`
+     (an `InsertIgnore`) newly-desired users, `DeleteUserItem` users no
+     longer desired — each recorded as a `changes` row **only when the
+     underlying mutation actually happened** (insert/delete reported a real
+     change, not a no-op).
+5. Only after the whole batch is reconciled, persist the cursor as the
+   batch's max counter, in its own `WriteTx`.
+6. Loop until a batch comes back short (< 100 rows) — caught up.
+
+Every `shareSyncRepairEvery` (120) scheduled cycles, `Schedule` also runs
+`checkForMissingUserItems`: for every live folder share, for every item
+carrying that share id, `CreateUserItem` (idempotent) any row that's
+missing. This is the backstop for a grant that got lost mid-flight (e.g. a
+crash between chunks of a large `grantShareItems` call on invitation accept).
+
+**Idempotency argument.** Every mutation the reconciler performs is a no-op
+when the desired state already holds: `CreateUserItem` is `InsertIgnore` on
+the `(user_id, item_id)` unique constraint (a duplicate grant silently does
+nothing), `DeleteUserItem` reports whether a row was actually deleted (a
+duplicate revoke silently does nothing), and a `changes` row is only ever
+appended when the underlying `user_items` mutation actually happened — so
+replaying an already-applied batch produces **zero** new rows and **zero**
+new changes. Combined with persisting the cursor *after* the batch's work
+completes (not before), a crash mid-batch simply replays that batch on
+restart with no observable difference. This is proven directly by
+`TestReconcilerCrashReplayIdempotent` (reset the cursor to 0 after
+convergence, replay `RunOnce`, assert an identical `user_items` snapshot and
+zero new changes) and by a `runToFixedPoint` test helper used throughout
+`sharesync_test.go` (runs `RunOnce` repeatedly — up to 20 times — and asserts
+the change count stops growing, i.e. the reconciler's own emitted changes
+don't cause it to loop forever reconciling itself).
+
+---
+
+## 10. Sharing & publishing: services and endpoints
+
+### 10.1 `service.Shares`
+
+`Shares{st store.Store, now func() int64}`, built via `NewShares(st)`.
+Exported surface:
+
+```go
+CreateFolderShare(ctx, owner, folderJopID) (*model.Share, error)
+PublishNote(ctx, owner, noteJopID, password string, expiresTime int64) (*model.Share, error)
+DeleteShare(ctx, owner, shareID) error
+AddRecipient(ctx, owner, shareID, email string, canWrite bool, masterKey string) (*model.ShareUser, error)
+Respond(ctx, user, shareUserID string, accept bool) error
+Leave(ctx, user, shareUserID string) error
+RemoveShareUser(ctx, requester, shareUserID string) error
+SharesFor(ctx, owner) ([]model.Share, error)
+Recipients(ctx, owner, shareID) ([]ShareUserView, error)
+IncomingInvitations(ctx, user) ([]InvitationView, error)
+ShareInfoByJopID(ctx, owner, jopID) (*ShareInfo, error)
+PublicNoteShare(ctx, shareID) (*model.Share, error)
+PublicKeyForEmail(ctx, email) (userID, publicKey string, err error)
+```
+
+Notable behavior: `CreateFolderShare` only accepts a **root** folder
+(`JopParentID == ""`) and is idempotent (resharing returns the existing
+share). `PublishNote` only accepts notes, bcrypt-hashes a non-empty password
+(cost 12, same as the account password hash), and is idempotent per note
+(republishing updates password/expiry on the existing row rather than
+creating a second one). `DeleteShare` on a folder share walks every accepted
+recipient and revokes their `user_items` access (recording deletes) before
+removing the `share_users`/`shares` rows; on a publish link it just deletes
+the row. `AddRecipient` rejects self-invites and duplicate invites.
+`Respond(accept=true)` synchronously grants `user_items` access to every
+item currently in the folder, in chunks of 100 (`shareGrantChunk`, one
+`WriteTx` per chunk) — so an accepting recipient doesn't have to wait for the
+reconciler's next pass to see existing content; only *future* additions to
+the folder rely on the reconciler (§9.3). `Leave`/`RemoveShareUser` both
+revoke access the same way; `RemoveShareUser` authorizes either the invitee
+(self-removal) or the share owner (kicking a recipient). `PublicNoteShare`
+never distinguishes "folder share" from "doesn't exist" in its response,
+so an unauthenticated caller can't use it to probe for a folder share's
+existence.
+
+### 10.2 The public publish page
+
+`internal/web/public.go` serves `GET /shares/{id}`, `POST
+/shares/{id}/unlock`, and `GET /shares/{id}/resource/{resourceID}` —
+deliberately **outside** the `authed()` wrapper; the share row itself is the
+sole authorization, no session is consulted. Per-request, in order: unknown
+id or a folder share (not a note publish) → not-found; expired
+(`ExpiresTime > 0 && now > ExpiresTime`) → expired page; password set and no
+valid unlock cookie → password form; item gone or currently
+`JopEncryptionApplied` → the appropriate graceful notice (§11.4 covers the
+encrypted case); otherwise render. **Nothing is cached or snapshotted** —
+every request re-derives all of this from the live item and share rows, so
+there is no "stale" state to reason about; a note that changes encryption
+status, gets unpublished, or expires is reflected on the very next view.
+
+The unlock cookie (`POST /shares/{id}/unlock`, bcrypt-compared against
+`PasswordHash`) is `HMAC-SHA256(shareID ‖ 0x00 ‖ PasswordHash)`, keyed by a
+random-per-process `unlockKey` (`web.Handler`) — deriving the cookie from the
+*current* password hash means a republish with a new password (or a
+different hash entirely) invalidates every previously issued unlock cookie
+without needing an explicit revocation list. The public page and its
+resource route use a separate, deliberately tighter
+`publicCSP = "default-src 'none'; img-src 'self' data:; style-src
+'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors
+'none'"` — no scripts at all, and (unlike the authenticated UI's CSP) no
+`style-src 'self'`, because the template inlines all of its own CSS and has
+no `/static` dependency.
+
+---
+
+## 11. Browser-side E2EE
+
+Round 1's E2EE story was pure server-side passthrough: the server stored and
+forwarded ciphertext, and the web UI simply refused to render or edit
+encrypted notes (§2.6). Round 2 adds a **second**, parallel path
+(`internal/web/e2ee.go` + browser JS) that lets the web UI decrypt and
+re-encrypt E2EE notes **in the browser**, without touching that invariant —
+the Go server still never sees a key or a plaintext byte.
+
+### 11.1 The crypto engine
+
+`internal/web/static/vendor/e2ee/noplin-e2ee.js` is a small, independently
+written JS module (`window.NoplinE2EE` in-browser, also `module.exports`
+under Node for testing) — its header comment is explicit that it is a
+**clean-room reimplementation** of the relevant slice of Joplin's own
+`EncryptionService` (decrypt + re-encrypt only), not a copy of Joplin's
+source, verified against real ciphertext (§11's testing note below).
+
+- **Content encryption:** AES-256-GCM via WebCrypto (`crypto.subtle`), 12-byte
+  random IV, 16-byte GCM auth tag, 32-byte random salt per encrypted block.
+- **Key derivation:** PBKDF2-SHA512, with the iteration count depending on
+  Joplin's own per-method scheme (mirrored exactly so real Joplin-produced
+  ciphertext decrypts correctly): method 8 (`KeyV1`, master keys) —
+  220,000 iterations; method 9 (`FileV1`, resources) and method 10
+  (`StringV1`, notes — the default for new items) — 3 iterations each.
+  Methods 1-7 are legacy SJCL-based (AES-CCM/OCB2) and are **decrypt-only**,
+  delegated to the vendored `sjcl.js`.
+- **`requireSubtle()`** guards every crypto primitive: if `crypto.subtle` is
+  unavailable (non-secure context — see §11.4), every call throws
+  immediately with an explicit "requires a secure context" error rather than
+  failing silently or falling back to something weaker.
+
+**Verified against real ciphertext, not just self-consistency:**
+`testdata/e2ee/joplin_cli_vectors.json` contains actual encrypted items
+produced by the **official `joplin` CLI 3.6.2**, and
+`testdata/e2ee/joplin_primitive_vectors.json` contains block-level vectors
+copied from Joplin's own test utilities. `testdata/e2ee/conformance.mjs`
+(run under Node) decrypts both against `noplin-e2ee.js`, asserts a master
+key unwraps to the expected 512-hex-char string, a folder/note item decrypts
+to the expected title/body, a wrong password is rejected, and a full
+encrypt→decrypt round trip reproduces the original plaintext. Wired into
+`make test-e2ee` (no-ops without `node`) and into
+`internal/web/e2ee_test.go`'s `TestE2EEConformanceNode` (shells out to the
+same script, fails unless it reports "ALL PASSED").
+
+### 11.2 The JED envelope
+
+"JED" (from Joplin's own header-encoding function names;  the code doesn't
+spell out an expansion) is a **text envelope produced and consumed entirely
+client-side** — the Go server treats it as an opaque string:
+
+```
+"JED01"                 5-char identifier: "JED" + 2-hex header-template version
+6-hex metadata length    length (hex) of the metadata block that follows
+  2-hex encryptionMethod e.g. "0a" = 10 (StringV1)
+  32-char masterKeyId    hex item id of the master key used
+then, repeated per block:
+  6-hex block length     length (hex) of the JSON that follows
+  {"salt","iv","ct"}     one AES-GCM (or legacy SJCL) encrypted chunk, base64 fields
+```
+
+StringV1 (note) content is chunked at 65,536 UTF-16 code units per block,
+mirroring Joplin's own chunking. The **only** JED-aware Go code anywhere is a
+cheap prefix sniff in `internal/web/e2ee.go`:
+`jedIdentifierRe = regexp.MustCompile(`^JED\d\d`)` — used purely so
+`handleNoteSaveEncrypted` can reject an obviously-non-JED submission (e.g.
+accidental plaintext) without parsing or understanding the format at all.
+
+### 11.3 `/notes/{id}/raw` and key-blindness
+
+```go
+GET  /notes/{jopID}/raw   → handleNoteRaw
+POST /notes/{jopID}/raw   → handleNoteSaveEncrypted
+```
+
+`handleNoteRaw` returns the note's stored `encryption_cipher_text` verbatim,
+plus the account's `masterKeys[]` array and `activeMasterKeyId` read from its
+**existing `info.json` sync-metadata item** — Round 2 added no new
+master-key endpoint; it just serves the same blob a real Joplin client
+already downloads on every sync. Each master key's `Content` field is itself
+still encrypted under the account's E2EE master password, so the server
+never possesses anything it could use to decrypt. `handleNoteSaveEncrypted`
+requires the note to already be `JopEncryptionApplied`, requires the
+submitted `cipher_text` to pass the JED prefix sniff (§11.2), and otherwise
+just calls the ordinary `items.Save` path — the server treats the new
+ciphertext exactly like any other item content update, including quota
+charging and change-log fan-out (§9). The package doc in `e2ee.go` states the
+guarantee plainly: the server is deliberately **key-blind** — these handlers
+move only ciphertext and already-encrypted key material; the master
+password, derived keys, and plaintext never reach the Go process.
+
+### 11.4 Secure-context requirement and the publish interaction
+
+There is **no server-side enforcement** of HTTPS for E2EE specifically (no
+`isSecureContext` check in Go, no redirect) — it's enforced by the browser
+platform itself: WebCrypto's `crypto.subtle` is simply `undefined` outside a
+[secure context](https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts)
+(HTTPS or `localhost`). `app-e2ee.js` checks for this on load and disables
+the password field with an explanatory message if absent; `noplin-e2ee.js`'s
+`requireSubtle()` is a second, defense-in-depth guard at the crypto-primitive
+level (§11.1). See README's [Browser E2EE](README.md#browser-e2ee) for the
+operator-facing framing of this requirement.
+
+**Publishing and E2EE:** `Shares.PublishNote` and `handleNotePublish` have no
+encryption check at all — publishing an encrypted note is technically
+allowed. The web UI hides the publish form for an encrypted note as a UI
+nicety (`Data.Encrypted` in `note.html`), but the real guard is on the read
+side (§10.2): `handlePublicShare` re-checks `JopEncryptionApplied` **fresh,
+every request**, so there's no snapshot to go stale — an encrypted note's
+public link always shows the graceful "cannot be displayed" notice, for as
+long as it stays encrypted, full stop. `TestEncryptedPublishGraceful` pins
+this: publish succeeds server-side, the public page never leaks ciphertext
+or errors, it just declines to render.
+
+---
+
+## 12. Two-factor authentication, email, and password reset
+
+### 12.1 `internal/twofa`: secrets, encryption at rest, recovery codes
+
+`twofa.ResolveKey(configSecret, dataDir) ([]byte, error)` produces the
+32-byte AES-256 key used both here and by the setup wizard's bootstrap file
+(§13.2): a non-empty `secret_key` config value is SHA-256-stretched into a
+deterministic key (stable across restarts given the same config); an empty
+value falls back to `<dataDir>/secret.key` — read if present, else 32 random
+bytes generated and persisted there (`0600`, dir `0700`). `twofa.NewManager(key)`
+wraps that key: `Generate(issuer, account)` creates a fresh TOTP secret plus
+a 256×256 QR PNG and an `otpauth://` URI; `Verify(encSecret, code)` decrypts
+and validates. TOTP parameters are the standard interoperable defaults:
+HMAC-SHA1, 6 digits, 30-second period, 20-byte secret, ±1 step skew
+tolerance — chosen so any mainstream authenticator app (Google
+Authenticator, Aegis, Bitwarden, 1Password, …) works unmodified.
+
+**Encryption at rest:** AES-256-GCM (`Encrypt`/`Decrypt` on `Manager`) — a
+random nonce per encryption, `base64(nonce ‖ ciphertext)` stored in
+`users.totp_secret`; the raw secret is never persisted. **Recovery codes:**
+`GenerateRecoveryCodes(10)` produces 10 codes, each 5 random bytes hex-encoded
+as `xxxxx-xxxxx` (~40 bits of entropy), stored **bcrypt-hashed** (cost 10 —
+lower than the password cost of 12, since these are high-entropy random
+values, not user-chosen secrets) and shown to the user in plaintext exactly
+once, at enrollment.
+
+### 12.2 `service.TwoFA`
+
+`NewTwoFA(st, mgr, issuer)` (issuer defaults to `"Noplin"`). `Setup` generates
+and persists a pending (unconfirmed) secret; `PendingEnrollment` rebuilds the
+QR for an in-progress setup; `Enable(user, code)` verifies the code against
+the pending secret and, on success, flips `TOTPEnabled`, generates+stores 10
+fresh recovery codes (replacing any prior set), and returns them once (wrong
+code → `(nil, nil)`, not an error). `Disable` clears the secret, enabled
+flag, and recovery codes. `AdminReset` does the same **plus clears
+`TOTPRequired`** — so a reset user isn't immediately re-locked into the
+enrollment gate before they've had a chance to re-enroll. `SetRequired`
+toggles `TOTPRequired` alone. `VerifyLogin(user, code)` tries the live TOTP
+code first, then falls through to unused recovery codes
+(case/dash-insensitive comparison), consuming one on match.
+
+### 12.3 The pending-2FA login gate
+
+A 2FA-enrolled user's `POST /login` does **not** issue a session. On a
+correct password, `handleLogin` (`internal/web/auth.go`) calls
+`setPending2FA`, which sets a signed, short-lived (5 minute) cookie —
+`base64(userID‖"|"‖expiry) ‖ "." ‖ HMAC-SHA256(...)`, keyed by a random
+per-process `twoFAKey` — and redirects to `GET /login/2fa`. Only
+`POST /login/2fa` (`internal/web/twofa_login.go`), after validating that
+cookie and a correct TOTP/recovery code via `TwoFA.VerifyLogin`, calls
+`auth.CreateSession` and sets the real session cookie. An admin-required,
+not-yet-enrolled user (`TOTPRequired && !TOTPEnabled`) is separately confined
+by `Handler.authed` to `/account` (and its 2FA-setup sub-routes) plus
+`/logout` — `enrollmentExempt(path)` is the exact allowlist — on every
+authed request until enrollment completes.
+
+### 12.4 Why the sync API stays 2FA-free
+
+`internal/api` has **zero** references to 2FA/TOTP anywhere in its source —
+this isn't an oversight, it's the design: 2FA is enforced exclusively at the
+web UI's login flow (§12.3). A Joplin desktop/mobile/CLI client always
+authenticates with just email+password via `POST /api/sessions`, unchanged
+from Round 1, because the fixed Joplin sync protocol has no second-factor
+step and Noplin can't invent one without breaking compatibility with real
+Joplin clients. 2FA protects the higher-value target (a long-lived, phishable
+browser session); sync sessions remain bcrypt-password-gated and bounded by
+`session_ttl_hours` as before.
+
+### 12.5 Admin oversight
+
+`handleAdminUser2FAReset`/`handleAdminUser2FARequire`
+(`internal/web/admin.go`) call `TwoFA.AdminReset`/`SetRequired` directly and
+record `audit.TwoFAReset`/`audit.TwoFARequire` (§13.5).
+
+### 12.6 `internal/email`
+
+`Config{Enabled, Host, Port, Username, Password, From, TLSMode}` (no separate
+display-name field — embed one in `From`, e.g. `"Noplin <noplin@x.com>"`).
+`NewSender(cfg)` returns a `Sender` using stdlib `net/smtp` + `crypto/tls`
+(no third-party SMTP library) with a 15s timeout. `TLSMode` selects the
+connection strategy at `dial` time: `"tls"` — implicit/full TLS from connect
+(port 465-style); `"starttls"` (default) — plain connect, then `STARTTLS`
+upgrade if the server advertises it, else continues in cleartext; `"none"` —
+cleartext throughout (trusted local relay only). A disabled sender's `Send`
+returns `ErrDisabled` immediately. Only `SendPasswordReset` is currently
+called anywhere; `SendShareInvite` exists and is tested but unwired (§6).
+
+### 12.7 Password reset flow
+
+`internal/web/passwordreset.go`: `issueResetToken` generates 32 random bytes
+hex-encoded as the raw token, stores `SHA-256(token)` (a fast hash is
+appropriate here — the *token* carries the entropy, not a user secret) with
+a 1-hour expiry, after first deleting every prior token for that user (so at
+most one is ever live). `handleForgot` always renders the same response
+regardless of whether the email matched a real account (no existence
+oracle) and is gated behind `!featureEnabled("smtp")` → an "unconfigured"
+state, never a silent failure. Redeeming a token
+(`handleReset`) checks `!used && !expired`, marks it used, and — in the same
+`WriteTx` — updates the password hash **and calls
+`DeleteSessionsByUser`**, revoking every existing session (web and API) on
+the account, so a password reset can't leave a stolen session alive.
+
+---
+
+## 13. Admin platform: settings, setup, quotas, metrics, audit, trusted-proxy IP
+
+### 13.1 `internal/settings`: DB-backed runtime settings
+
+`Service{st, ttl: 5*time.Second, cache map[string]string, ...}` — a
+short-TTL, in-memory-cached read-through over the `settings` table (§3.11).
+`Bool(key, def)`/`Int(key, def)`/`String(key, def)` return the cached DB
+value if present and parseable, else `def` — **the DB value always wins over
+the config default when present**; absence of a row means "use `def`". Reads
+hit a 5-second cache (`snapshot()`), refreshed on demand by any write from
+the *same* process (`Set*` calls `reload()` immediately after writing) and
+otherwise passively once the TTL lapses — so a setting change is visible
+process-wide within a few seconds even across multiple `noplin serve`
+instances sharing one external database. A transient store error during
+`reload` preserves the last-known cache rather than reverting to defaults
+("a transient DB blip never flips a feature" — package comment). The
+complete key set (seven keys, no others exist):
+`feature.smtp`, `feature.twofa`, `feature.publishing`,
+`feature.folder_sharing`, `feature.web_jex_import`, `feature.metrics`,
+`quota.default_max_total_size`. `internal/web/admin_platform.go`'s
+`handleAdminSettings`/`handleAdminSettingSet` are the only writers, and
+record `audit.SettingsChange`/`audit.QuotaChange`.
+
+### 13.2 `internal/setup`: the first-run wizard and bootstrap encryption
+
+`setup.Required(cfg, bootstrapExists)` is false if a bootstrap file already
+exists; true if `cfg.Setup.RequireWizard`; otherwise true only when the
+driver is non-sqlite *and* `cfg.DB.DSN == ""` (a configured sqlite driver, or
+a non-sqlite driver with a DSN already filled in, never triggers it).
+`NewWizard(cfg, key, log).Handler()` is a **standalone** `http.ServeMux`
+(`GET /setup` form, `POST /setup/test` — opens+pings without persisting,
+`POST /setup/create` — opens, runs `d.Migrate`, then saves) served alone,
+with no app/API mounted alongside it, on `cfg.Listen` until it completes
+(`cmd/noplin/serve.go`'s `resolveBoot`) or the process is signaled.
+`wz.Done()`/`wz.Result()` (closed via `sync.Once` after a successful save)
+hand the chosen config back to `resolveBoot`, which re-applies it and
+proceeds to the real boot. The wizard does **not** create an admin user —
+that remains a separate `noplin user add --admin` step.
+
+**Bootstrap encryption:** `Bootstrap{Driver, DSN, MaxConns}` is
+JSON-marshaled, then AES-256-GCM-encrypted (nonce prepended to ciphertext)
+with the **same** `twofa.ResolveKey`-derived key as §12.1, and written to
+`cfg.BootstrapPath()` = `<data_dir>/bootstrap.json.enc` (`0600`, dir
+`0700`). Every subsequent boot (and every `--config`-taking CLI subcommand,
+via `cmd/noplin/db.go`'s `resolveDBConfig`) loads and decrypts this file
+first and, if present, applies it over the `[db]` values from `config.toml`
+— so `config.toml`'s `[db]` section is only the *pre-wizard fallback* once a
+bootstrap file exists.
+
+### 13.3 Per-user quotas
+
+`users.total_size` (§3.1) is a **maintained running counter**, not computed
+on demand: `internal/service/items.go`'s `chargeQuota` runs inside the same
+`WriteTx` as every create/update, calling
+`q.AddUserTotalSize(ctx, ownerID, delta)` (`UPDATE users SET total_size =
+total_size + ? WHERE id = ?`) with the item's full size on create, or the
+size **delta** on update — charged to the item's **owner**, not whoever is
+editing it (so a read-write collaborator's edit to a shared note draws
+against the folder owner's quota, matching Joplin's own shared-item
+accounting). Only a *positive* delta is checked against the quota
+(`MaxTotalSize` if set, else the live `quota.default_max_total_size`
+setting via §13.1); shrinking or no-op writes are never blocked. `Delete`
+frees the bytes back (`AddUserTotalSize` with a negative delta). Exceeding
+the quota returns `service.ErrQuotaExceeded`, mapped to **HTTP 413** at both
+the sync API and the web editor — the same status class as an
+individually-oversized item, so existing client retry/error handling
+doesn't need special-casing.
+
+### 13.4 `internal/metrics`
+
+`metrics.New(activeSessionsFunc)` registers on a fresh
+`prometheus.NewRegistry()` (not the global default registry, so nothing
+outside this package can accidentally pollute or read it):
+`noplin_http_requests_total`/`_request_duration_seconds` (by handler, route
+class, method, status — both `internal/api` and `internal/web` call
+`ObserveHTTP` from their top-level `ServeHTTP`), `noplin_sync_item_uploads/
+downloads_total`, `noplin_reconciler_passes_total`/`_pass_duration_seconds`
+(§9.3's `Schedule` invokes an `onPass` callback), `noplin_backup_last_run_
+timestamp_seconds`/`_last_status` (§backup), `noplin_db_up` (by driver),
+`noplin_active_sessions` (a `GaugeFunc`, evaluated at scrape time — only
+registered if a session-count function is supplied). Every method is
+nil-receiver-safe, so callers never need to guard a possibly-nil `*Metrics`.
+`Handler(token)` wraps `promhttp.HandlerFor`; an empty token means no auth,
+a non-empty one requires `Authorization: Bearer <token>` compared with
+`crypto/subtle.ConstantTimeCompare`. `cmd/noplin/serve.go`'s `serveMetrics`
+runs this on its **own** `http.Server{Addr: cfg.Metrics.Listen}` — a
+structurally separate listener from the main app, so there is no route-level
+gate that could accidentally leak metrics onto the public port; the recorder
+itself (`met := metrics.New(...)`) is always built regardless of whether the
+endpoint is enabled, since building it is cheap and lets `SetDBUp`/backup/
+reconciler instrumentation run unconditionally.
+
+### 13.5 `internal/audit`
+
+`audit.New(st, log)` (a nil store yields a no-op logger). `Record(ctx, actor,
+actorEmail, action, target, detail, ip)` writes on
+`context.WithoutCancel(ctx)` (so an early client disconnect doesn't lose the
+row) and is **best-effort**: a write failure is logged and swallowed, never
+propagated to fail the action being audited. Action constants cover login
+success/failure/logout, the full 2FA lifecycle (enroll/disable/admin-reset/
+admin-require), the full sharing lifecycle (create/invite/accept/reject/
+unshare/publish/unpublish), user admin actions (create/disable/enable/
+password-reset), settings/quota changes, migration runs, and JEX imports.
+(`SetupConfigured` is declared but never actually called anywhere — the setup
+wizard itself doesn't audit-log its own completion; a minor gap.) Schema is
+append-only (§3.12), and `handleAdminAudit` (`internal/web/admin_platform.go`)
+paginates it with a keyset `before`-id cursor rather than `OFFSET`, so
+pagination stays correct (and cheap) even as new rows are appended between
+page loads.
+
+### 13.6 `internal/clientip`: trusted-proxy client-IP resolution
+
+`Trust{nets []*net.IPNet, count int}`, built by `NewTrust(cidrs,
+trustedProxyCount)`. Its zero value trusts nothing (headers always ignored —
+the secure default). `From(r)`: resolve the direct peer from `RemoteAddr`;
+if the peer isn't trusted, return it immediately **without even inspecting**
+`X-Real-IP`/`X-Forwarded-For` (so an untrusted client can't just claim to be
+someone else). Two, mutually exclusive trust modes:
+
+- **CIDR allowlist** (`trusted_proxies`) — a peer is trusted only if it
+  matches a listed CIDR; when trusted, the `X-Forwarded-For` chain is walked
+  **right to left**, returning the first entry that is *not itself* one of
+  the trusted proxy CIDRs (so a chain of nested trusted proxies is skipped
+  past correctly to the real client).
+- **Count** (`trusted_proxy_count`) — trust is unconditional (any peer is
+  trusted — the operator is asserting "there are always exactly N trusted
+  hops in front of me"), and the client is read as the `X-Forwarded-For`
+  entry exactly `N` positions from the right, regardless of what address
+  it is. Useful when proxy IPs aren't enumerable as CIDRs (e.g. a cloud
+  load balancer with a rotating IP pool).
+
+With neither configured (the default), proxy headers are never honored and
+`RemoteAddr` is always used — safe, but wrong for essentially every
+reverse-proxy deployment, so an operator must set one mode or the other (see
+`deploy/nginx-noplin.conf`'s trusted-proxy comment block). Consumed by both
+login rate limiters (`internal/api/limiter.go`, `internal/web/limiter.go`)
+and the audit log's `ip` field.
+
+### 13.7 Web JEX import
+
+`GET/POST /import` (`internal/web/import.go`), gated by the live
+`feature.web_jex_import` setting, calls the **identical**
+`internal/jex.Import` the CLI's `noplin import` uses — same id remapping
+(fresh ids on every import, so re-importing the same archive is always
+additive), same folders→resources→notes→tags→note_tags ordering, same
+per-type result summary. The only behavioral difference from the CLI: web
+import always targets the **currently logged-in user's own account** (no
+`--email`-style target selection), and the upload is spooled to a
+private (`0600`) temp file rather than held fully in memory. Size is capped
+by `jex.max_import_bytes` via the same `MaxBytesReader` mechanism `ServeHTTP`
+applies to every other web route (§ Security notes), just with a larger,
+route-specific limit. There is no `/export` web route — export stays
+CLI-only, since it can target *any* account (an operator capability, not a
+self-service one) and streams a potentially large archive better suited to a
+CLI/cron context.
+
+---
+
+## 14. Notes and inconsistencies observed
 
 Observations from a full read of the code. Items 1, 4 and 6 from the original
-review have since been fixed (login timing now compares against a real
-precomputed bcrypt hash; the limiter's dead parameter was removed; backups run
-on the reader pool so the single writer connection is never blocked). The
+Round 1 review have since been fixed (login timing now compares against a
+real precomputed bcrypt hash; the limiter's dead parameter was removed;
+backups run on the reader pool so the single writer connection is never
+blocked). Round 2 fixed one more (item 5, below) and resolved the sharing/
+E2EE/multi-database gaps this document used to list as future work (§6). The
 rest are recorded for future attention:
 
 1. **Two serial parsers with divergent leniency.** `serial.ParseProps`
@@ -822,3 +1883,29 @@ rest are recorded for future attention:
    node to its parent if present; a parent/child cycle would leave both nodes
    off the root list and thus invisible in the sidebar (a corrupt-data edge
    case, not reachable via normal use).
+5. **Login rate-limit window is now genuinely configurable (Round 2 fix).**
+   Round 1's `newLoginLimiter(max, _)` silently ignored its second argument
+   and hardcoded a 15-minute window regardless of what was passed in. Round 2
+   fixes this: both `internal/api/limiter.go` and `internal/web/limiter.go`
+   now store and use the passed `window`, fed from
+   `security.login_max_attempts`/`security.login_window` (§ Configuration).
+   The two implementations remain intentionally duplicated rather than
+   factored into a shared package (`web/limiter.go`'s doc comment: "keeping
+   the web package self-contained") — that duplication itself is not a bug,
+   just a standing maintenance note: a future change to one must be mirrored
+   in the other by hand.
+6. **`internal/store/store.go`'s package doc is stale.** It still reads "The
+   SQLite implementation lives in store/sqlite" (§6, §8) — that package was
+   replaced by the dialect-agnostic `internal/store/sqldb` in Round 2, which
+   now serves all three backends. A one-line fix, noted here since it's the
+   kind of doc drift this document itself exists to catch.
+7. **`audit.SetupConfigured` is declared but never used.** The action
+   constant exists (§13.5) but the setup wizard doesn't call
+   `audit.Record` on completion — a first-run database setup leaves no audit
+   trail, unlike every other admin-facing action in Round 2.
+8. **Web folder-share invites always seal an empty `master_key`.** The
+   `share_users.master_key`/`GET /api/users/{email}/public_key` plumbing for
+   wrapping an E2EE folder key to a recipient exists end-to-end in the schema
+   and API, but the web invite form never populates it client-side (§6, §10.1)
+   — unencrypted folder sharing is unaffected, but an encrypted folder's key
+   isn't currently sealed to new recipients through this flow.
