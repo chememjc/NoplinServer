@@ -267,6 +267,14 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /share_users/{id}/reject", h.authed(h.handleShareUserReject))
 	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))
 	h.mux.HandleFunc("POST /share_users/{id}/remove", h.authed(h.handleShareUserRemove))
+	h.mux.HandleFunc("POST /share_users/{id}/master_key", h.authed(h.handleShareUserSetMasterKey))
+
+	// E2EE key material for browser-side folder-share sealing. The server
+	// stays key-blind: private keys and master keys only ever travel in their
+	// at-rest encrypted form.
+	h.mux.HandleFunc("GET /e2ee/keys", h.authed(h.handleE2EEKeys))
+	h.mux.HandleFunc("GET /e2ee/recipient_key", h.authed(h.handleE2EERecipientKey))
+	h.mux.HandleFunc("POST /e2ee/master_keys", h.authed(h.handleE2EEMasterKeyAdd))
 
 	// Public published-note page: OUTSIDE the authed wrapper. No session is
 	// consulted; the share row is the sole authorization.

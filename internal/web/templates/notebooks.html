@@ -70,12 +70,21 @@
                 <table class="grid recipients">
                   <thead><tr><th>Recipient</th><th>Status</th><th>Access</th><th></th></tr></thead>
                   <tbody>
+                  {{$fv := .}}
                   {{range .Recipients}}
                     <tr>
                       <td>{{.UserEmail}}</td>
                       <td>{{shareStatus .ShareUser.Status}}</td>
                       <td>{{accessLabel .ShareUser.CanWrite}}</td>
                       <td>
+                        {{if and $fv.Share.MasterKeyID (not .ShareUser.MasterKey)}}
+                          <form class="inline reseal-form" method="post" action="/share_users/{{.ShareUser.ID}}/master_key"
+                                data-master-key-id="{{$fv.Share.MasterKeyID}}" data-email="{{.UserEmail}}">
+                            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                            <input type="hidden" name="master_key" value="">
+                            <button type="submit" class="linkbtn" title="This recipient does not have the notebook's encryption key yet">🔑 Send key</button>
+                          </form>
+                        {{end}}
                         <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/remove" data-confirm="Remove this recipient?">
                           <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
                           <button type="submit" class="linkbtn danger">Remove</button>
@@ -88,11 +97,13 @@
               {{else}}
                 <p class="muted">No recipients yet.</p>
               {{end}}
-              <form class="rowform" method="post" action="/shares/{{.Share.ID}}/invite">
+              <form class="rowform invite-form" method="post" action="/shares/{{.Share.ID}}/invite"{{if .Share.MasterKeyID}} data-master-key-id="{{.Share.MasterKeyID}}"{{end}}>
                 <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <input type="hidden" name="master_key" value="">
                 <input type="email" name="email" placeholder="recipient@example.com" required>
                 <label class="inline"><input type="checkbox" name="can_write" value="1"> can edit</label>
                 <button type="submit">Invite</button>
+                {{if .Share.MasterKeyID}}<span class="muted" title="End-to-end encrypted: the notebook key is sealed to each recipient in your browser">🔒 encrypted</span>{{end}}
               </form>
               <form class="inline" method="post" action="/shares/{{.Share.ID}}/unshare" data-confirm="Stop sharing this notebook?">
                 <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
@@ -123,7 +134,7 @@
             </div>
             <div class="rowactions">
               {{if eq (shareStatus .ShareUser.Status) "pending"}}
-                <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/accept">
+                <form class="inline accept-form" method="post" action="/share_users/{{.ShareUser.ID}}/accept"{{if .ShareUser.MasterKey}} data-master-key="{{.ShareUser.MasterKey}}"{{end}}>
                   <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
                   <button type="submit">Accept</button>
                 </form>
@@ -145,4 +156,24 @@
     {{end}}
   </section>
 </div>
+
+<dialog id="e2ee-pw-dialog" class="e2ee">
+  <form id="e2ee-pw-form" class="stack" method="dialog" autocomplete="off">
+    <p><strong id="e2ee-pw-title">End-to-end encryption</strong></p>
+    <p class="muted" id="e2ee-pw-hint">Enter your Joplin E2EE master password. It stays in this browser and is <strong>never sent to the server</strong>.</p>
+    <label>Master password
+      <input type="password" id="e2ee-pw-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    </label>
+    <div class="actions">
+      <button type="submit" value="ok">Continue</button>
+      <button type="submit" value="cancel" class="btn">Cancel</button>
+      <label class="muted checkbox"><input type="checkbox" id="e2ee-pw-remember"> Remember for this browser session</label>
+    </div>
+    <p class="e2ee-error danger" id="e2ee-pw-error" hidden></p>
+  </form>
+</dialog>
+<script src="/static/vendor/sjcl/sjcl.js" defer></script>
+<script src="/static/vendor/e2ee/noplin-e2ee.js" defer></script>
+<script src="/static/vendor/rsa/noplin-rsa.js" defer></script>
+<script src="/static/app-share-e2ee.js" defer></script>
 {{end}}

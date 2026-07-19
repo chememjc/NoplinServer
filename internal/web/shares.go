@@ -138,9 +138,25 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	shareID := r.PathValue("shareID")
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	canWrite := r.PostFormValue("can_write") != ""
-	// masterKey (the sealed E2EE folder key) is a browser-side concern of a
-	// later phase; server-side we store what the form provides (empty here).
+	// masterKey is the E2EE folder key sealed to the recipient's public key by
+	// the owner's browser (app-share-e2ee.js). The server stores it verbatim.
 	masterKey := r.PostFormValue("master_key")
+	// An encrypted notebook must never gain a recipient without a sealed key:
+	// they could sync the folder but never read it, silently. The browser
+	// blocks this with a friendlier message; this is the server-side backstop.
+	if share, err := h.st.Read().ShareByID(r.Context(), shareID); err == nil &&
+		share != nil && share.MasterKeyID != "" && masterKey == "" {
+		h.setFlash(w, "This notebook is encrypted: inviting requires the browser to seal its key (JavaScript enabled, and the recipient must have E2EE keys).")
+		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		return
+	}
+	if masterKey != "" {
+		if _, ok := validSealedOrReencryptedEntry(masterKey); !ok {
+			h.setFlash(w, "The sealed notebook key was malformed; invitation not sent.")
+			http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+			return
+		}
+	}
 	if _, err := h.shares.AddRecipient(r.Context(), user, shareID, email, canWrite, masterKey); err != nil {
 		h.shareError(w, r, err, "/notebooks")
 		return
@@ -180,6 +196,27 @@ func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, u
 		return
 	}
 	h.setFlash(w, "You left the shared notebook.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+// handleShareUserSetMasterKey (POST /share_users/{id}/master_key) lets a share
+// owner (re-)seal the E2EE folder key to a recipient who is missing it — e.g.
+// invites created before browser-side sealing existed. The sealed value is
+// produced in the owner's browser; the server only shape-checks and stores it.
+func (h *Handler) handleShareUserSetMasterKey(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	masterKey := r.PostFormValue("master_key")
+	if _, ok := validSealedOrReencryptedEntry(masterKey); !ok {
+		h.setFlash(w, "The sealed notebook key was malformed; nothing was sent.")
+		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		return
+	}
+	if err := h.shares.SetRecipientMasterKey(r.Context(), user, id, masterKey); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareReseal, id, "", h.clientIP(r))
+	h.setFlash(w, "Encryption key sent to the recipient.")
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
