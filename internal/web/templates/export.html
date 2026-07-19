@@ -41,10 +41,36 @@
   </div>
 {{end}}
 
-<div id="e2ee-export"
+<div id="e2ee-export" class="card e2ee"
      data-owned-encrypted="{{.OwnedEncrypted}}"
      data-shared-encrypted="{{.SharedEncrypted}}">
-  <!-- The browser-side decrypted-export panel is wired in a later phase. -->
+  <h2>Decrypted export (in your browser)</h2>
+  <p class="muted">Build a <code>.jex</code> that includes your end-to-end-encrypted notes, decrypted. Everything happens in this browser: your master password and the decrypted notes are <strong>never sent to the server</strong>. It exports whatever scope is selected above.</p>
+  <p class="muted">Very large accounts are assembled entirely in memory, so a big export may be slow or run into your browser's memory limits.</p>
+  <button type="button" id="e2ee-export-btn">Build decrypted .jex in browser</button>
+  <p class="e2ee-export-progress muted" hidden></p>
+  <ul class="e2ee-export-warnings danger" hidden></ul>
 </div>
+
+<dialog id="e2ee-pw-dialog" class="e2ee">
+  <form id="e2ee-pw-form" class="stack" method="dialog" autocomplete="off">
+    <p><strong id="e2ee-pw-title">End-to-end encryption</strong></p>
+    <p class="muted" id="e2ee-pw-hint">Enter your Joplin E2EE master password. It stays in this browser and is <strong>never sent to the server</strong>.</p>
+    <label>Master password
+      <input type="password" id="e2ee-pw-input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    </label>
+    <div class="actions">
+      <button type="submit" value="ok">Continue</button>
+      <button type="submit" value="cancel" class="btn">Cancel</button>
+      <label class="muted checkbox"><input type="checkbox" id="e2ee-pw-remember"> Remember for this browser session</label>
+    </div>
+    <p class="e2ee-error danger" id="e2ee-pw-error" hidden></p>
+  </form>
+</dialog>
 {{end}}
+<script src="/static/vendor/sjcl/sjcl.js" defer></script>
+<script src="/static/vendor/e2ee/noplin-e2ee.js" defer></script>
+<script src="/static/vendor/tar/noplin-tar.js" defer></script>
+<script src="/static/vendor/tar/noplin-export-core.js" defer></script>
+<script src="/static/app-export-e2ee.js" defer></script>
 {{end}}

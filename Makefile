@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa test-export-js
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -47,6 +47,19 @@ test-rsa:
 		exit 0; \
 	fi
 	node testdata/rsa/conformance.mjs
+
+# test-export-js runs the browser decrypted-JEX-export stack (the USTAR writer
+# and DOM-free core in internal/web/static/vendor/tar, decrypting with
+# vendor/e2ee) under Node: it builds an in-memory account fixture, packs a JEX
+# archive with the same core the browser uses, and asserts it extracts with the
+# system tar with byte-exact decrypted contents (testdata/export). Requires
+# node + a system tar; no-op (exit 0) without node.
+test-export-js:
+	@if ! command -v node >/dev/null 2>&1; then \
+		echo "node not found; skipping test-export-js"; \
+		exit 0; \
+	fi
+	node testdata/export/conformance.mjs
 
 release:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o dist/noplin ./cmd/noplin
