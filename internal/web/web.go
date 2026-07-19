@@ -20,6 +20,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
 	"html/template"
@@ -31,6 +32,8 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/util"
 
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/model"
@@ -59,6 +62,7 @@ type Handler struct {
 	st        store.Store
 	auth      *service.Auth
 	items     *service.Items
+	shares    *service.Shares
 	log       *slog.Logger
 	mux       *http.ServeMux
 	templates map[string]*template.Template
@@ -67,25 +71,39 @@ type Handler struct {
 	baseHost  string
 	backupNow func(ctx context.Context) (string, error)
 	now       func() int64
+	// unlockKey signs the short-lived per-share "unlocked" cookie for
+	// password-protected publish links. Random per process.
+	unlockKey []byte
 }
 
-// New builds the web UI handler. backupNow may be nil (hides the backup page).
-func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
+// New builds the web UI handler. backupNow may be nil (hides the backup page);
+// shares is the sharing/publishing control plane (must be non-nil).
+func New(cfg config.Config, st store.Store, auth *service.Auth, items *service.Items, shares *service.Shares, log *slog.Logger, backupNow func(ctx context.Context) (string, error)) http.Handler {
 	h := &Handler{
 		cfg:       cfg,
 		st:        st,
 		auth:      auth,
 		items:     items,
+		shares:    shares,
 		log:       log,
 		mux:       http.NewServeMux(),
 		templates: parseTemplates(),
-		md:        goldmark.New(goldmark.WithExtensions(extension.GFM)),
+		md: goldmark.New(
+			goldmark.WithExtensions(extension.GFM),
+			// M9: sanitize link/image URLs (raw HTML stays escaped; WithUnsafe OFF).
+			goldmark.WithParserOptions(parser.WithASTTransformers(
+				util.Prioritized(urlSanitizer{}, 100))),
+		),
 		limiter:   newLoginLimiter(10, 15*time.Minute),
 		backupNow: backupNow,
 		now:       func() int64 { return time.Now().UnixMilli() },
 	}
 	if u, err := url.Parse(cfg.BaseURL); err == nil {
 		h.baseHost = u.Host
+	}
+	h.unlockKey = make([]byte, 32)
+	if _, err := rand.Read(h.unlockKey); err != nil {
+		panic(err) // crypto/rand failure is not recoverable
 	}
 	h.routes()
 	return h
@@ -111,6 +129,23 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /notes/{jopID}/edit", h.authed(h.handleNoteEdit))
 	h.mux.HandleFunc("POST /notes/{jopID}", h.authed(h.handleNoteSave))
 	h.mux.HandleFunc("POST /notes/{jopID}/delete", h.authed(h.handleNoteDelete))
+	h.mux.HandleFunc("POST /notes/{jopID}/publish", h.authed(h.handleNotePublish))
+	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
+
+	// Folder sharing + invitation controls (all authed + CSRF-protected).
+	h.mux.HandleFunc("POST /notebooks/{jopID}/share", h.authed(h.handleNotebookShare))
+	h.mux.HandleFunc("POST /shares/{shareID}/invite", h.authed(h.handleShareInvite))
+	h.mux.HandleFunc("POST /shares/{shareID}/unshare", h.authed(h.handleShareUnshare))
+	h.mux.HandleFunc("POST /share_users/{id}/accept", h.authed(h.handleShareUserAccept))
+	h.mux.HandleFunc("POST /share_users/{id}/reject", h.authed(h.handleShareUserReject))
+	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))
+	h.mux.HandleFunc("POST /share_users/{id}/remove", h.authed(h.handleShareUserRemove))
+
+	// Public published-note page: OUTSIDE the authed wrapper. No session is
+	// consulted; the share row is the sole authorization.
+	h.mux.HandleFunc("GET /shares/{id}", h.handlePublicShare)
+	h.mux.HandleFunc("POST /shares/{id}/unlock", h.handlePublicUnlock)
+	h.mux.HandleFunc("GET /shares/{id}/resource/{resourceID}", h.handlePublicResource)
 
 	h.mux.HandleFunc("GET /admin/users", h.adminOnly(h.handleAdminUsers))
 	h.mux.HandleFunc("POST /admin/users", h.adminOnly(h.handleAdminUserCreate))
@@ -241,16 +276,38 @@ func parseTemplates() map[string]*template.Template {
 			}
 			return m
 		},
+		// shareStatus labels a recipient's invitation response.
+		"shareStatus": func(s model.ShareUserStatus) string {
+			switch s {
+			case model.ShareAccepted:
+				return "accepted"
+			case model.ShareRejected:
+				return "rejected"
+			default:
+				return "pending"
+			}
+		},
+		// accessLabel labels a recipient's read/write capability.
+		"accessLabel": func(canWrite bool) string {
+			if canWrite {
+				return "read/write"
+			}
+			return "read-only"
+		},
 	}
 	pages := []string{
 		"login.html", "notebooks.html", "note.html", "note_edit.html",
 		"admin_users.html", "admin_backup.html", "error.html",
 	}
-	out := make(map[string]*template.Template, len(pages))
+	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
 		out[p] = template.Must(template.New("layout.html").Funcs(funcs).
 			ParseFS(templatesFS, "templates/layout.html", "templates/"+p))
 	}
+	// The public publish page is deliberately standalone: it does NOT extend
+	// the authenticated layout (no nav, no session, its own minimal chrome).
+	out["public_share.html"] = template.Must(template.New("public_share.html").Funcs(funcs).
+		ParseFS(templatesFS, "templates/public_share.html"))
 	return out
 }
 
@@ -273,16 +330,6 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	buf.WriteTo(w)
-}
-
-// renderMarkdown converts note body markdown to safe HTML (raw HTML escaped;
-// goldmark's unsafe renderer is deliberately not enabled).
-func (h *Handler) renderMarkdown(src string) template.HTML {
-	var buf bytes.Buffer
-	if err := h.md.Convert([]byte(src), &buf); err != nil {
-		return template.HTML(template.HTMLEscapeString(src))
-	}
-	return template.HTML(buf.String())
 }
 
 // --- errors & flash --------------------------------------------------------

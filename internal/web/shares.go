@@ -1,0 +1,177 @@
+package web
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/service"
+)
+
+// publicURL builds the shareable public link for a published note.
+func (h *Handler) publicURL(shareID string) string {
+	return strings.TrimRight(h.cfg.BaseURL, "/") + "/shares/" + shareID
+}
+
+// shareView is the note-view sharing panel state for a published note.
+type shareView struct {
+	ID                string
+	PublicURL         string
+	PasswordProtected bool
+	HasExpiry         bool
+	ExpiresLabel      string
+	Expired           bool
+}
+
+// newShareView renders a Share model into the note-view panel state.
+func (h *Handler) newShareView(s *model.Share) *shareView {
+	if s == nil {
+		return nil
+	}
+	v := &shareView{
+		ID:                s.ID,
+		PublicURL:         h.publicURL(s.ID),
+		PasswordProtected: s.PasswordHash != "",
+	}
+	if s.ExpiresTime > 0 {
+		v.HasExpiry = true
+		v.ExpiresLabel = time.UnixMilli(s.ExpiresTime).UTC().Format("2006-01-02 15:04 UTC")
+		v.Expired = h.now() > s.ExpiresTime
+	}
+	return v
+}
+
+// publishDurations maps the publish form's expiry select values to a duration
+// added to "now" (0 => never expires).
+var publishDurations = map[string]time.Duration{
+	"":      0,
+	"never": 0,
+	"1h":    time.Hour,
+	"1d":    24 * time.Hour,
+	"7d":    7 * 24 * time.Hour,
+	"30d":   30 * 24 * time.Hour,
+}
+
+func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	password := r.PostFormValue("password")
+	var expires int64
+	if d, ok := publishDurations[r.PostFormValue("expiry")]; ok && d > 0 {
+		expires = h.now() + d.Milliseconds()
+	}
+	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires); err != nil {
+		h.shareError(w, r, err, "/notes/"+jopID)
+		return
+	}
+	h.setFlash(w, "Note published.")
+	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID)
+	if err != nil {
+		h.shareError(w, r, err, "/notes/"+jopID)
+		return
+	}
+	if info.NoteShare != nil {
+		if err := h.shares.DeleteShare(r.Context(), user, info.NoteShare.ID); err != nil {
+			h.shareError(w, r, err, "/notes/"+jopID)
+			return
+		}
+	}
+	h.setFlash(w, "Note unpublished.")
+	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID); err != nil {
+		h.shareError(w, r, err, "/notebooks?folder="+jopID)
+		return
+	}
+	h.setFlash(w, "Notebook shared.")
+	http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	shareID := r.PathValue("shareID")
+	if err := h.shares.DeleteShare(r.Context(), user, shareID); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "Notebook unshared.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	shareID := r.PathValue("shareID")
+	email := strings.TrimSpace(r.PostFormValue("email"))
+	canWrite := r.PostFormValue("can_write") != ""
+	// masterKey (the sealed E2EE folder key) is a browser-side concern of a
+	// later phase; server-side we store what the form provides (empty here).
+	masterKey := r.PostFormValue("master_key")
+	if _, err := h.shares.AddRecipient(r.Context(), user, shareID, email, canWrite, masterKey); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "Invitation sent to "+email+".")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUserAccept(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if err := h.shares.Respond(r.Context(), user, r.PathValue("id"), true); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "Invitation accepted.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if err := h.shares.Respond(r.Context(), user, r.PathValue("id"), false); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "Invitation rejected.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if err := h.shares.Leave(r.Context(), user, r.PathValue("id")); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "You left the shared notebook.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if err := h.shares.RemoveShareUser(r.Context(), user, r.PathValue("id")); err != nil {
+		h.shareError(w, r, err, "/notebooks")
+		return
+	}
+	h.setFlash(w, "Recipient removed.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+// shareError maps a Shares service error to a user-facing status. Known
+// domain errors flash a message and redirect back; anything else is a 500.
+func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, back string) {
+	switch {
+	case errors.Is(err, service.ErrNotFound):
+		h.setFlash(w, "That item could not be found.")
+	case errors.Is(err, service.ErrForbidden):
+		h.setFlash(w, "You are not permitted to do that.")
+	case errors.Is(err, service.ErrShareNotAllowed):
+		h.setFlash(w, "That sharing action is not allowed.")
+	case errors.Is(err, service.ErrDuplicate):
+		h.setFlash(w, "That recipient is already invited.")
+	default:
+		h.serverError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}

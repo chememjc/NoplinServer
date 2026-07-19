@@ -110,7 +110,8 @@ func cmdServe(args []string) error {
 		auth := service.NewAuth(st, cfg.SessionTTL())
 		items := service.NewItems(st, cfg.MaxItemSize)
 		items.SetShareSyncNudge(shareSync.Nudge())
-		root.Handle("/", web.New(cfg, st, auth, items, logger, backupNow))
+		shares := service.NewShares(st)
+		root.Handle("/", web.New(cfg, st, auth, items, shares, logger, backupNow))
 		logger.Info("web ui enabled")
 	} else {
 		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

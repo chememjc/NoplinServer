@@ -153,3 +153,39 @@ table.grid th, table.grid td {
 .rowactions input[type=password] { width: 150px; }
 
 .editwrap { max-width: 100%; }
+
+/* share status badges */
+.badge {
+  display: inline-block;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: #eef1f5;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.badge-pub { background: #e7f0ff; color: #1c4fb0; border-color: #b9d2ff; }
+.badge-shared { background: #eaf7ee; color: #1f7a3d; border-color: #bfe6cb; }
+.notehead .badge { align-self: center; }
+
+/* sharing panel (note view) */
+.sharepanel {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+.sharepanel h2 { font-size: 1.1rem; }
+.sharemeta { list-style: none; padding: 0; color: var(--muted); }
+.sharemeta li { padding: 0.15rem 0; }
+.publiclink input[type=text] { width: 100%; max-width: 520px; padding: 0.4rem; }
+
+/* notebooks sharing sections */
+.sharing, .invitations { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.sharelist { list-style: none; padding: 0; }
+.shareitem { padding: 0.75rem 0; border-bottom: 1px solid var(--line); }
+.sharehead { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.rowform { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+.recipients { margin: 0.5rem 0; }
+.linkbtn.danger { color: var(--danger); }

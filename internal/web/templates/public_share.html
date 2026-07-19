@@ -1,0 +1,61 @@
+{{define "public_share.html"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{if .Title}}{{.Title}}{{else}}Shared note{{end}}</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 2rem 1rem;
+      font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: #1d2733; background: #f6f7f9;
+    }
+    main { max-width: 760px; margin: 0 auto; background: #fff; padding: 2rem;
+           border: 1px solid #dde1e6; border-radius: 10px; }
+    h1 { margin-top: 0; }
+    .rendered img { max-width: 100%; height: auto; }
+    .rendered pre { background: #f0f2f5; padding: 0.75rem; border-radius: 6px; overflow-x: auto; }
+    .rendered code { background: #f0f2f5; padding: 0.1rem 0.3rem; border-radius: 4px; }
+    .rendered pre code { background: none; padding: 0; }
+    .rendered blockquote { margin: 0.5rem 0; padding-left: 1rem; border-left: 3px solid #dde1e6; color: #6b7684; }
+    .rendered table { border-collapse: collapse; }
+    .rendered th, .rendered td { border: 1px solid #dde1e6; padding: 0.3rem 0.6rem; }
+    .notice { color: #6b7684; }
+    .err { color: #c23b3b; }
+    form.unlock { display: flex; flex-direction: column; gap: 0.75rem; max-width: 320px; }
+    input[type=password] { padding: 0.5rem; border: 1px solid #dde1e6; border-radius: 6px; }
+    button { padding: 0.5rem 1rem; border: 0; border-radius: 6px; background: #2f6fed; color: #fff; cursor: pointer; }
+    footer { max-width: 760px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <main>
+    {{if .NotFound}}
+      <h1>Not found</h1>
+      <p class="notice">This shared note does not exist.</p>
+    {{else if .Expired}}
+      <h1>Link expired</h1>
+      <p class="notice">This link has expired.</p>
+    {{else if .Encrypted}}
+      <h1>Encrypted note</h1>
+      <p class="notice">This published note is end-to-end encrypted and cannot be displayed here.</p>
+    {{else if .Locked}}
+      <h1>Password required</h1>
+      {{if .BadPass}}<p class="err">Incorrect password. Please try again.</p>{{end}}
+      <form class="unlock" method="post" action="/shares/{{.ShareID}}/unlock">
+        <label>Password
+          <input type="password" name="password" autocomplete="off" required autofocus>
+        </label>
+        <button type="submit">Unlock</button>
+      </form>
+    {{else}}
+      <h1>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</h1>
+      <div class="rendered">{{.Body}}</div>
+    {{end}}
+  </main>
+  <footer>Published with Noplin</footer>
+</body>
+</html>
+{{end}}
