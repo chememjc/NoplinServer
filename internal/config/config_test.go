@@ -61,6 +61,81 @@ func TestEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadSMTPAndTwoFA(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	body := `
+base_url = "https://notes.example.com"
+secret_key = "s3cr3t"
+[twofa]
+enabled = true
+issuer = "Example Notes"
+[smtp]
+enabled = true
+host = "smtp.example.com"
+port = 465
+username = "mailer"
+password = "pw"
+from = "noreply@example.com"
+tls_mode = "tls"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.SMTP.Enabled || cfg.SMTP.Host != "smtp.example.com" || cfg.SMTP.Port != 465 ||
+		cfg.SMTP.From != "noreply@example.com" || cfg.SMTP.TLSMode != "tls" {
+		t.Fatalf("smtp not parsed: %+v", cfg.SMTP)
+	}
+	if cfg.SecretKey != "s3cr3t" {
+		t.Fatalf("secret_key = %q", cfg.SecretKey)
+	}
+	if !cfg.TwoFA.Enabled || cfg.TwoFA.Issuer != "Example Notes" {
+		t.Fatalf("twofa not parsed: %+v", cfg.TwoFA)
+	}
+}
+
+func TestSMTPEnvOverridesAndValidation(t *testing.T) {
+	t.Setenv("NOPLIN_SMTP_ENABLED", "true")
+	t.Setenv("NOPLIN_SMTP_HOST", "mail.local")
+	t.Setenv("NOPLIN_SMTP_PORT", "587")
+	t.Setenv("NOPLIN_SMTP_FROM", "bot@mail.local")
+	t.Setenv("NOPLIN_SMTP_TLS_MODE", "starttls")
+	t.Setenv("NOPLIN_TWOFA_ISSUER", "EnvIssuer")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.SMTP.Enabled || cfg.SMTP.Host != "mail.local" || cfg.SMTP.Port != 587 ||
+		cfg.SMTP.From != "bot@mail.local" || cfg.SMTP.TLSMode != "starttls" {
+		t.Fatalf("smtp env overrides not applied: %+v", cfg.SMTP)
+	}
+	if cfg.TwoFA.Issuer != "EnvIssuer" {
+		t.Fatalf("twofa issuer env override not applied: %q", cfg.TwoFA.Issuer)
+	}
+
+	// Enabling SMTP without a host must fail validation.
+	bad := Default()
+	bad.SMTP.Enabled = true
+	bad.SMTP.From = "x@y.z"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("smtp.enabled without host should fail validation")
+	}
+	// Bad tls_mode must fail.
+	bad2 := Default()
+	bad2.SMTP.Enabled = true
+	bad2.SMTP.Host = "h"
+	bad2.SMTP.From = "f@x"
+	bad2.SMTP.Port = 25
+	bad2.SMTP.TLSMode = "bogus"
+	if err := bad2.Validate(); err == nil {
+		t.Fatal("bad smtp.tls_mode should fail validation")
+	}
+}
+
 func TestValidateRejectsBadValues(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"bad base_url":  func(c *Config) { c.BaseURL = "notaurl" },

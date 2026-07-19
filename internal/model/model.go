@@ -65,8 +65,36 @@ type User struct {
 	IsAdmin      bool
 	Enabled      bool
 	MaxItemSize  int64 // bytes; 0 = unlimited
+	// TOTPSecret is the AES-GCM encrypted (base64 nonce+ciphertext) TOTP
+	// secret; "" means no secret. The raw secret is never persisted.
+	TOTPSecret string
+	// TOTPEnabled is set once the user confirms a code during enrollment.
+	TOTPEnabled bool
+	// TOTPRequired lets an admin force this user to enroll in 2FA.
+	TOTPRequired bool
 	CreatedTime  int64
 	UpdatedTime  int64
+}
+
+// RecoveryCode is a one-time 2FA recovery code. CodeHash is a bcrypt hash of
+// the plaintext code shown to the user once at enrollment.
+type RecoveryCode struct {
+	ID          string
+	UserID      string
+	CodeHash    string
+	Used        bool
+	CreatedTime int64
+}
+
+// PasswordResetToken is a single-use, expiring password-reset grant.
+// TokenHash is the SHA-256 (hex) of the high-entropy token mailed to the user.
+type PasswordResetToken struct {
+	ID          string
+	UserID      string
+	TokenHash   string
+	Used        bool
+	ExpiresTime int64
+	CreatedTime int64
 }
 
 type Session struct {

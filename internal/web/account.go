@@ -1,0 +1,125 @@
+package web
+
+import (
+	"net/http"
+
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/twofa"
+)
+
+// accountData drives the /account page.
+type accountData struct {
+	TwoFAAvailable bool
+	Enabled        bool              // 2FA confirmed and active
+	Required       bool              // admin requires 2FA for this user
+	PendingSetup   bool              // a secret exists but is not yet confirmed
+	Enrollment     *twofa.Enrollment // shown while PendingSetup
+}
+
+func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	data := accountData{
+		TwoFAAvailable: h.featureEnabled("twofa"),
+		Enabled:        user.TOTPEnabled,
+		Required:       user.TOTPRequired,
+	}
+	// A stored-but-unconfirmed secret means enrollment is mid-flight: rebuild
+	// the QR so the user can finish. An enabled account never shows the QR.
+	if data.TwoFAAvailable && !user.TOTPEnabled && user.TOTPSecret != "" {
+		enr, err := h.twofa.PendingEnrollment(r.Context(), user)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		data.PendingSetup = true
+		data.Enrollment = enr
+	}
+	h.render(w, r, http.StatusOK, "account.html", "Account", user, sess, data)
+}
+
+// handleAccount2FASetup starts (or restarts) enrollment: generate a secret,
+// store it pending, and return to /account which renders the QR.
+func (h *Handler) handleAccount2FASetup(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !h.featureEnabled("twofa") {
+		h.notFound(w, r, "Two-factor authentication is not available.")
+		return
+	}
+	if user.TOTPEnabled {
+		h.setFlash(w, "Two-factor authentication is already enabled.")
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	if _, err := h.twofa.Setup(r.Context(), user); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/account", http.StatusSeeOther)
+}
+
+// handleAccount2FAEnable confirms enrollment with a code and reveals the
+// one-time recovery codes.
+func (h *Handler) handleAccount2FAEnable(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !h.featureEnabled("twofa") {
+		h.notFound(w, r, "Two-factor authentication is not available.")
+		return
+	}
+	if user.TOTPSecret == "" {
+		h.setFlash(w, "Start setup first.")
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	codes, err := h.twofa.Enable(r.Context(), user, r.PostFormValue("code"))
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if codes == nil {
+		h.setFlash(w, "That code was not valid. Scan the QR again and enter a fresh code.")
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	// Show the recovery codes exactly once. Reload the user so nav reflects the
+	// now-enabled state.
+	user.TOTPEnabled = true
+	h.render(w, r, http.StatusOK, "twofa_codes.html", "Recovery codes", user, sess, codes)
+}
+
+// handleAccount2FADisable turns off 2FA after re-verifying a current code or
+// the account password.
+func (h *Handler) handleAccount2FADisable(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !user.TOTPEnabled {
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	if user.TOTPRequired {
+		h.setFlash(w, "An administrator requires two-factor authentication on your account; it cannot be disabled.")
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	code := r.PostFormValue("code")
+	password := r.PostFormValue("password")
+	ok := false
+	if code != "" {
+		v, err := h.twofa.VerifyLogin(r.Context(), user, code)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		ok = v
+	}
+	if !ok && password != "" {
+		if _, err := h.auth.VerifyPassword(r.Context(), user.Email, password); err == nil {
+			ok = true
+		}
+	}
+	if !ok {
+		h.setFlash(w, "Provide a valid current code or your password to disable two-factor authentication.")
+		http.Redirect(w, r, "/account", http.StatusSeeOther)
+		return
+	}
+	if err := h.twofa.Disable(r.Context(), user.ID); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.setFlash(w, "Two-factor authentication disabled.")
+	http.Redirect(w, r, "/account", http.StatusSeeOther)
+}

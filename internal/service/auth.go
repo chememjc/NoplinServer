@@ -34,20 +34,46 @@ func NewAuth(st store.Store, ttl time.Duration) *Auth {
 
 // Login verifies credentials and creates a session. Disabled accounts and
 // unknown emails fail identically to wrong passwords.
+//
+// Login deliberately does NOT enforce TOTP: it is the sync-API credential path
+// (POST /api/sessions, X-API-AUTH), and sync clients cannot perform an
+// interactive second-factor challenge. This matches stock Joplin. The web UI
+// enforces 2FA itself by calling VerifyPassword + CreateSession around a TOTP
+// challenge (see internal/web).
 func (a *Auth) Login(ctx context.Context, email, password string, kind model.SessionKind) (*model.Session, *model.User, error) {
-	user, err := a.st.Read().UserByEmail(ctx, email)
+	user, err := a.VerifyPassword(ctx, email, password)
 	if err != nil {
 		return nil, nil, err
+	}
+	sess, err := a.CreateSession(ctx, user, kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sess, user, nil
+}
+
+// VerifyPassword checks an email/password pair and returns the enabled user,
+// or ErrBadCredentials. Unknown emails and disabled accounts fail identically
+// to a wrong password (constant-time). It creates no session — the web login
+// gate uses this to run a 2FA challenge before CreateSession.
+func (a *Auth) VerifyPassword(ctx context.Context, email, password string) (*model.User, error) {
+	user, err := a.st.Read().UserByEmail(ctx, email)
+	if err != nil {
+		return nil, err
 	}
 	if user == nil || !user.Enabled {
 		// Burn comparable time so account probing can't use timing.
 		bcrypt.CompareHashAndPassword(timingDummyHash, []byte(password))
-		return nil, nil, ErrBadCredentials
+		return nil, ErrBadCredentials
 	}
 	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
-		return nil, nil, ErrBadCredentials
+		return nil, ErrBadCredentials
 	}
+	return user, nil
+}
 
+// CreateSession issues a new session for an already-authenticated user.
+func (a *Auth) CreateSession(ctx context.Context, user *model.User, kind model.SessionKind) (*model.Session, error) {
 	now := a.now()
 	sess := &model.Session{
 		ID:          model.NewID(),
@@ -59,11 +85,10 @@ func (a *Auth) Login(ctx context.Context, email, password string, kind model.Ses
 	if kind == model.SessionWeb {
 		sess.CSRFToken = model.NewID()
 	}
-	err = a.st.WriteTx(ctx, func(q store.Q) error { return q.CreateSession(ctx, sess) })
-	if err != nil {
-		return nil, nil, err
+	if err := a.st.WriteTx(ctx, func(q store.Q) error { return q.CreateSession(ctx, sess) }); err != nil {
+		return nil, err
 	}
-	return sess, user, nil
+	return sess, nil
 }
 
 // SessionUser resolves a session id to its (enabled) user, or (nil, nil) if

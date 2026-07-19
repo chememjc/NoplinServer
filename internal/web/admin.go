@@ -19,6 +19,7 @@ const bcryptCost = 12
 type adminUsersData struct {
 	Users []model.User
 	Self  string
+	TwoFA bool // 2FA globally available (show columns/controls)
 }
 
 func (h *Handler) handleAdminUsers(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -31,7 +32,35 @@ func (h *Handler) handleAdminUsers(w http.ResponseWriter, r *http.Request, user 
 		return strings.ToLower(users[i].Email) < strings.ToLower(users[j].Email)
 	})
 	h.render(w, r, http.StatusOK, "admin_users.html", "Users", user, sess,
-		adminUsersData{Users: users, Self: user.ID})
+		adminUsersData{Users: users, Self: user.ID, TwoFA: h.featureEnabled("twofa")})
+}
+
+// handleAdminUser2FAReset clears a user's 2FA entirely (lockout recovery).
+func (h *Handler) handleAdminUser2FAReset(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	if err := h.twofa.AdminReset(r.Context(), id); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.setFlash(w, "Two-factor authentication reset for the user.")
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// handleAdminUser2FARequire toggles the admin "require 2FA" flag for a user.
+// When required and not yet enabled, the user is forced to enroll on next login.
+func (h *Handler) handleAdminUser2FARequire(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	required := r.PostFormValue("required") != ""
+	if err := h.twofa.SetRequired(r.Context(), id, required); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if required {
+		h.setFlash(w, "Two-factor authentication is now required for the user.")
+	} else {
+		h.setFlash(w, "Two-factor authentication requirement removed.")
+	}
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
 func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {

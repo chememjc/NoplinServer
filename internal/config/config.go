@@ -10,11 +10,21 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"curtisanalytical.com/noplin/internal/email"
 )
 
 type Web struct {
 	Enabled       bool `toml:"enabled"`
 	SecureCookies bool `toml:"secure_cookies"`
+}
+
+// TwoFA is the global 2FA policy. Enabled is an admin-level "allow 2FA" switch;
+// enrollment itself is per-user. Issuer labels the account in authenticator
+// apps (defaults to the BaseURL host when empty).
+type TwoFA struct {
+	Enabled bool   `toml:"enabled"`
+	Issuer  string `toml:"issuer"`
 }
 
 type Backup struct {
@@ -36,20 +46,26 @@ type DBConfig struct {
 }
 
 type Config struct {
-	Listen          string   `toml:"listen"`
-	BaseURL         string   `toml:"base_url"` // public URL behind the reverse proxy
-	Env             string   `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
-	DataDir         string   `toml:"data_dir"`
-	LogLevel        string   `toml:"log_level"`
-	MaxItemSize     int64    `toml:"max_item_size"`    // bytes, 0 = unlimited
-	MaxRequestSize  int64    `toml:"max_request_size"` // bytes
-	SessionTTLHours int      `toml:"session_ttl_hours"`
-	LockTTLSeconds  int      `toml:"lock_ttl_seconds"`
-	DeltaLimit      int      `toml:"delta_limit"`
-	ChangeTTLDays   int      `toml:"change_ttl_days"`
-	Web             Web      `toml:"web"`
-	Backup          Backup   `toml:"backup"`
-	DB              DBConfig `toml:"db"`
+	Listen          string `toml:"listen"`
+	BaseURL         string `toml:"base_url"` // public URL behind the reverse proxy
+	Env             string `toml:"env"`      // "prod" or "dev" (dev enables /api/debug)
+	DataDir         string `toml:"data_dir"`
+	LogLevel        string `toml:"log_level"`
+	MaxItemSize     int64  `toml:"max_item_size"`    // bytes, 0 = unlimited
+	MaxRequestSize  int64  `toml:"max_request_size"` // bytes
+	SessionTTLHours int    `toml:"session_ttl_hours"`
+	LockTTLSeconds  int    `toml:"lock_ttl_seconds"`
+	DeltaLimit      int    `toml:"delta_limit"`
+	ChangeTTLDays   int    `toml:"change_ttl_days"`
+	// SecretKey seeds the server key used to encrypt TOTP secrets at rest and
+	// sign short-lived tokens. When empty, a persistent random key is created
+	// under DataDir on first run.
+	SecretKey string       `toml:"secret_key"`
+	Web       Web          `toml:"web"`
+	TwoFA     TwoFA        `toml:"twofa"`
+	SMTP      email.Config `toml:"smtp"`
+	Backup    Backup       `toml:"backup"`
+	DB        DBConfig     `toml:"db"`
 }
 
 // Default returns the built-in defaults, suitable for development.
@@ -67,6 +83,8 @@ func Default() Config {
 		DeltaLimit:      200,
 		ChangeTTLDays:   180,
 		Web:             Web{Enabled: true, SecureCookies: true},
+		TwoFA:           TwoFA{Enabled: true},
+		SMTP:            email.Config{Enabled: false, Port: 587, TLSMode: "starttls"},
 		Backup: Backup{
 			Enabled:  true,
 			Interval: "24h",
@@ -130,6 +148,19 @@ func (c Config) Validate() error {
 	case "sqlite", "postgres", "mysql":
 	default:
 		return fmt.Errorf("db.driver must be sqlite|postgres|mysql, got %q", c.DB.Driver)
+	}
+	if c.SMTP.Enabled {
+		switch c.SMTP.TLSMode {
+		case "", "starttls", "tls", "none":
+		default:
+			return fmt.Errorf("smtp.tls_mode must be starttls|tls|none, got %q", c.SMTP.TLSMode)
+		}
+		if c.SMTP.Host == "" || c.SMTP.From == "" {
+			return fmt.Errorf("smtp.host and smtp.from are required when smtp.enabled")
+		}
+		if c.SMTP.Port <= 0 {
+			return fmt.Errorf("smtp.port must be positive when smtp.enabled")
+		}
 	}
 	if c.DB.Driver != "sqlite" {
 		if c.DB.DSN == "" {
@@ -208,4 +239,14 @@ func applyEnv(c *Config) {
 	str("NOPLIN_DB_DRIVER", &c.DB.Driver)
 	str("NOPLIN_DB_DSN", &c.DB.DSN)
 	num("NOPLIN_DB_MAX_CONNS", &c.DB.MaxConns)
+	str("NOPLIN_SECRET_KEY", &c.SecretKey)
+	boolean("NOPLIN_TWOFA_ENABLED", &c.TwoFA.Enabled)
+	str("NOPLIN_TWOFA_ISSUER", &c.TwoFA.Issuer)
+	boolean("NOPLIN_SMTP_ENABLED", &c.SMTP.Enabled)
+	str("NOPLIN_SMTP_HOST", &c.SMTP.Host)
+	num("NOPLIN_SMTP_PORT", &c.SMTP.Port)
+	str("NOPLIN_SMTP_USERNAME", &c.SMTP.Username)
+	str("NOPLIN_SMTP_PASSWORD", &c.SMTP.Password)
+	str("NOPLIN_SMTP_FROM", &c.SMTP.From)
+	str("NOPLIN_SMTP_TLS_MODE", &c.SMTP.TLSMode)
 }

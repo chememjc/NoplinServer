@@ -1,0 +1,168 @@
+package email
+
+import (
+	"bufio"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeSMTP is a minimal in-memory SMTP server speaking just enough of the
+// protocol for SMTPSender (no TLS/auth) to deliver one message. It records the
+// full DATA payload.
+type fakeSMTP struct {
+	ln   net.Listener
+	mu   sync.Mutex
+	data string
+	rcpt string
+	from string
+}
+
+func startFakeSMTP(t *testing.T) *fakeSMTP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSMTP{ln: ln}
+	go f.serve()
+	t.Cleanup(func() { ln.Close() })
+	return f
+}
+
+func (f *fakeSMTP) addr() string { return f.ln.Addr().String() }
+
+func (f *fakeSMTP) serve() {
+	conn, err := f.ln.Accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	write := func(s string) { conn.Write([]byte(s + "\r\n")) }
+
+	write("220 fake ESMTP")
+	inData := false
+	var body strings.Builder
+	for {
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+
+		if inData {
+			if trimmed == "." {
+				inData = false
+				f.mu.Lock()
+				f.data = body.String()
+				f.mu.Unlock()
+				write("250 OK queued")
+				continue
+			}
+			body.WriteString(trimmed + "\n")
+			continue
+		}
+
+		switch {
+		case strings.HasPrefix(trimmed, "EHLO"), strings.HasPrefix(trimmed, "HELO"):
+			write("250-fake")
+			write("250 OK")
+		case strings.HasPrefix(trimmed, "MAIL FROM:"):
+			f.mu.Lock()
+			f.from = trimmed
+			f.mu.Unlock()
+			write("250 OK")
+		case strings.HasPrefix(trimmed, "RCPT TO:"):
+			f.mu.Lock()
+			f.rcpt = trimmed
+			f.mu.Unlock()
+			write("250 OK")
+		case trimmed == "DATA":
+			write("354 End data with <CR><LF>.<CR><LF>")
+			inData = true
+		case trimmed == "QUIT":
+			write("221 Bye")
+			return
+		default:
+			write("250 OK")
+		}
+	}
+}
+
+func TestSMTPSenderSend(t *testing.T) {
+	f := startFakeSMTP(t)
+	host, port, _ := net.SplitHostPort(f.addr())
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSender(Config{
+		Enabled: true, Host: host, Port: p,
+		From: "noreply@noplin.test", TLSMode: "none",
+	})
+	if err := s.Send("user@example.com", "Hello", "Line one\nLine two\n"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	// Give the goroutine a moment to record.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		done := f.data != ""
+		f.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(f.rcpt, "user@example.com") {
+		t.Fatalf("RCPT TO not recorded: %q", f.rcpt)
+	}
+	if !strings.Contains(f.from, "noreply@noplin.test") {
+		t.Fatalf("MAIL FROM not recorded: %q", f.from)
+	}
+	if !strings.Contains(f.data, "Subject: Hello") {
+		t.Fatalf("subject missing from body:\n%s", f.data)
+	}
+	if !strings.Contains(f.data, "Line one") || !strings.Contains(f.data, "Line two") {
+		t.Fatalf("body not delivered:\n%s", f.data)
+	}
+}
+
+func TestDisabledSenderReturnsErrDisabled(t *testing.T) {
+	s := NewSender(Config{Enabled: false})
+	if err := s.Send("a@b.c", "s", "b"); err != ErrDisabled {
+		t.Fatalf("disabled sender err = %v, want ErrDisabled", err)
+	}
+}
+
+func TestSendPasswordResetUsesSender(t *testing.T) {
+	var captured struct{ to, subject, body string }
+	fake := senderFunc(func(to, subject, body string) error {
+		captured.to, captured.subject, captured.body = to, subject, body
+		return nil
+	})
+	if err := SendPasswordReset(fake, "user@example.com", "https://x/reset/abc"); err != nil {
+		t.Fatal(err)
+	}
+	if captured.to != "user@example.com" {
+		t.Fatalf("to = %q", captured.to)
+	}
+	if !strings.Contains(captured.body, "https://x/reset/abc") {
+		t.Fatalf("reset link missing from body: %q", captured.body)
+	}
+}
+
+// senderFunc adapts a function to the Sender interface for tests.
+type senderFunc func(to, subject, body string) error
+
+func (f senderFunc) Send(to, subject, body string) error { return f(to, subject, body) }

@@ -3,7 +3,7 @@
 
 <table class="grid">
   <thead>
-    <tr><th>Email</th><th>Admin</th><th>Enabled</th><th>Created</th><th></th></tr>
+    <tr><th>Email</th><th>Admin</th><th>Enabled</th>{{if .Data.TwoFA}}<th>2FA</th>{{end}}<th>Created</th><th></th></tr>
   </thead>
   <tbody>
     {{range .Data.Users}}
@@ -11,6 +11,11 @@
         <td>{{.Email}}{{if eq .ID $.Data.Self}} <span class="muted">(you)</span>{{end}}</td>
         <td>{{if .IsAdmin}}yes{{else}}no{{end}}</td>
         <td>{{if .Enabled}}yes{{else}}no{{end}}</td>
+        {{if $.Data.TwoFA}}
+          <td>
+            {{if .TOTPEnabled}}on{{else}}off{{end}}{{if .TOTPRequired}} <span class="muted">(required)</span>{{end}}
+          </td>
+        {{end}}
         <td>{{.CreatedTime}}</td>
         <td class="rowactions">
           {{if ne .ID $.Data.Self}}
@@ -24,6 +29,23 @@
             <input type="password" name="password" placeholder="new password" required>
             <button type="submit" class="linkbtn">Reset</button>
           </form>
+          {{if $.Data.TwoFA}}
+            <form class="inline" method="post" action="/admin/users/{{.ID}}/2fa/require">
+              <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+              {{if .TOTPRequired}}
+                <button type="submit" class="linkbtn">Unrequire 2FA</button>
+              {{else}}
+                <input type="hidden" name="required" value="1">
+                <button type="submit" class="linkbtn">Require 2FA</button>
+              {{end}}
+            </form>
+            {{if or .TOTPEnabled (ne .TOTPSecret "")}}
+              <form class="inline" method="post" action="/admin/users/{{.ID}}/2fa/reset">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <button type="submit" class="linkbtn">Reset 2FA</button>
+              </form>
+            {{end}}
+          {{end}}
         </td>
       </tr>
     {{end}}

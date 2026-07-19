@@ -24,7 +24,22 @@ import (
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
+	"curtisanalytical.com/noplin/internal/twofa"
 )
+
+// newTestTwoFA builds a 2FA service with a fixed test key.
+func newTestTwoFA(t *testing.T, st store.Store) *service.TwoFA {
+	t.Helper()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	mgr, err := twofa.NewManager(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service.NewTwoFA(st, mgr, "NoplinTest")
+}
 
 const (
 	userEmail  = "user@test.local"
@@ -76,9 +91,10 @@ func newTestEnv(t *testing.T) *testEnv {
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
+	twoFA := newTestTwoFA(t, st)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	backup := func(ctx context.Context) (string, error) { return "/backups/test.sqlite.gz", nil }
-	handler := New(cfg, st, auth, items, shares, log, backup)
+	handler := New(cfg, st, auth, items, shares, twoFA, nil, log, backup)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
