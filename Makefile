@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -36,6 +36,17 @@ test-e2ee:
 		exit 0; \
 	fi
 	node testdata/e2ee/conformance.mjs
+
+# test-rsa runs the browser RSA/PPK crypto (internal/web/static/vendor/rsa plus
+# the share-key additions in vendor/e2ee) under Node against node-rsa and
+# @joplin/lib as oracles (testdata/rsa). Requires node + integration
+# node_modules; no-op (exit 0) without node.
+test-rsa:
+	@if ! command -v node >/dev/null 2>&1; then \
+		echo "node not found; skipping test-rsa"; \
+		exit 0; \
+	fi
+	node testdata/rsa/conformance.mjs
 
 release:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o dist/noplin ./cmd/noplin

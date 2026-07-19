@@ -72,6 +72,17 @@
 		return s;
 	}
 
+	function hexToBytes(hex) {
+		if (hex.length % 2 !== 0) throw new Error('Invalid hex string length');
+		var out = new Uint8Array(hex.length / 2);
+		for (var i = 0; i < out.length; i++) {
+			var b = parseInt(hex.substr(i * 2, 2), 16);
+			if (isNaN(b)) throw new Error('Invalid hex string');
+			out[i] = b;
+		}
+		return out;
+	}
+
 	// Node's Buffer.toString('utf16le') and .from(str,'utf16le') operate on raw
 	// UTF-16 code units and preserve lone surrogates. TextDecoder('utf-16le')
 	// would replace unpaired surrogates with U+FFFD, so we do it manually to
@@ -173,14 +184,17 @@
 		return utf16leToStr(plain); // utf16le
 	}
 
-	async function gcmEncryptBlock(passwordStr, plaintextStr, iterations) {
+	async function gcmEncryptBlockBytes(passwordStr, dataBytes, iterations) {
 		requireSubtle();
 		var salt = getRandom(32);
 		var iv = getRandom(12);
 		var key = await deriveAesGcmKey(passwordStr, salt, iterations);
-		var data = strToUtf16le(plaintextStr);
-		var ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv: iv, tagLength: 128 }, key, data));
+		var ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv: iv, tagLength: 128 }, key, dataBytes));
 		return { salt: bytesToB64(salt), iv: bytesToB64(iv), ct: bytesToB64(ct) };
+	}
+
+	async function gcmEncryptBlock(passwordStr, plaintextStr, iterations) {
+		return gcmEncryptBlockBytes(passwordStr, strToUtf16le(plaintextStr), iterations);
 	}
 
 	// --- SJCL (legacy methods 1..7), decrypt-only -----------------------------
@@ -230,6 +244,21 @@
 
 	// --- item decrypt / encrypt ----------------------------------------------
 
+	// encryptMasterKeyContent encrypts a plaintext master key (as hex, the form
+	// decryptMasterKey returns) with a password using method 8 (KeyV1): one
+	// AES-256-GCM block over the hex-DECODED key bytes, PBKDF2-SHA512 iter
+	// 220000 — the format EncryptionService.encryptMasterKeyContent produces,
+	// so any Joplin client can decrypt the result with the same password.
+	// Returns the entity fields to store in info.json masterKeys[].
+	async function encryptMasterKeyContent(password, plainHex) {
+		var block = await gcmEncryptBlockBytes(password, hexToBytes(plainHex), 220000);
+		return {
+			encryption_method: 8,
+			checksum: '',
+			content: JSON.stringify(block),
+		};
+	}
+
 	// decryptItem decrypts a full JED cipherText into the serialized Joplin item
 	// (title/body/props text) using the master key referenced in the header.
 	async function decryptItem(masterPassword, masterKeys, cipherText) {
@@ -251,6 +280,44 @@
 			i += len;
 			out += await decryptBlock(header.method, mkPlain, block);
 		}
+		return out;
+	}
+
+	// decryptResourceBlob decrypts an encrypted resource blob (a JED text file
+	// stored as the ".resource/<id>" item) into the raw file bytes. Method 9
+	// (FileV1) blocks decrypt to raw bytes directly; legacy SJCL methods 1..7
+	// encrypted the base64 TEXT of the file, so their plaintext is base64 to
+	// decode. Methods 8/10 never appear on resource blobs.
+	async function decryptResourceBlob(masterPassword, masterKeys, cipherText) {
+		var header = decodeHeader(cipherText);
+		if (header.method === 8 || header.method === 10) {
+			throw new Error('Not a resource blob (encryption method ' + header.method + ')');
+		}
+		var mk = findMasterKey(masterKeys, header.masterKeyId);
+		if (!mk) throw new Error('Master key ' + header.masterKeyId + ' not available for this item');
+		var mkPlain = await decryptMasterKey(masterPassword, mk);
+
+		var parts = [];
+		var total = 0;
+		var i = header.bodyOffset;
+		while (i < cipherText.length) {
+			var lenHex = cipherText.substr(i, 6);
+			i += 6;
+			if (lenHex.length !== 6) throw new Error('Invalid block length header');
+			var len = parseInt(lenHex, 16);
+			if (isNaN(len)) throw new Error('Invalid block length: ' + lenHex);
+			if (!len) continue;
+			var block = cipherText.substr(i, len);
+			i += len;
+			// decryptBlock returns base64 for method 9; legacy methods yield the
+			// original base64 text — either way, decode to bytes.
+			var chunk = b64ToBytes(await decryptBlock(header.method, mkPlain, block));
+			parts.push(chunk);
+			total += chunk.length;
+		}
+		var out = new Uint8Array(total);
+		var pos = 0;
+		for (var j = 0; j < parts.length; j++) { out.set(parts[j], pos); pos += parts[j].length; }
 		return out;
 	}
 
@@ -302,6 +369,8 @@
 		decryptItem: decryptItem,
 		encryptItem: encryptItem,
 		decryptMasterKey: decryptMasterKey,
+		encryptMasterKeyContent: encryptMasterKeyContent,
+		decryptResourceBlob: decryptResourceBlob,
 		decryptBlock: decryptBlock,
 		roundTripOk: roundTripOk,
 		isValidHeaderIdentifier: isValidHeaderIdentifier,
