@@ -115,10 +115,10 @@ async function main() {
 	const resId = randHex(16);
 
 	// Original plaintext serializations (what a decrypted export must reproduce).
-	const folderPlain = serializeDoc({ title: 'Research', props: [['id', folderId], ['type_', '2']] });
-	const plainNotePlain = serializeDoc({ title: 'Plain note', body: 'hello world', props: [['id', plainNoteId], ['parent_id', folderId], ['type_', '1']] });
-	const encNotePlain = serializeDoc({ title: 'Secret note', body: 'top secret body\nsecond line', props: [['id', encNoteId], ['parent_id', folderId], ['type_', '1']] });
-	const resMdPlain = serializeDoc({ title: 'diagram.png', props: [['id', resId], ['mime', 'image/png'], ['filename', ''], ['file_extension', 'png'], ['type_', '4']] });
+	const folderPlain = serializeDoc({ title: 'Research', props: [['id', folderId], ['updated_time', '2023-11-14T22:13:20.000Z'], ['created_time', '2023-11-14T22:13:20.000Z'], ['type_', '2']] });
+	const plainNotePlain = serializeDoc({ title: 'Plain note', body: 'hello world', props: [['id', plainNoteId], ['parent_id', folderId], ['updated_time', '2023-11-14T22:13:20.000Z'], ['created_time', '2023-11-14T22:13:20.000Z'], ['type_', '1']] });
+	const encNotePlain = serializeDoc({ title: 'Secret note', body: 'top secret body\nsecond line', props: [['id', encNoteId], ['parent_id', folderId], ['updated_time', '2023-11-14T22:13:20.000Z'], ['created_time', '2023-11-14T22:13:20.000Z'], ['type_', '1']] });
+	const resMdPlain = serializeDoc({ title: 'diagram.png', props: [['id', resId], ['mime', 'image/png'], ['filename', ''], ['file_extension', 'png'], ['updated_time', '2023-11-14T22:13:20.000Z'], ['created_time', '2023-11-14T22:13:20.000Z'], ['type_', '4']] });
 	const fileBytes = randBytes(3000);
 
 	// Encrypt what needs encrypting (as a Joplin client / the web UI would).
@@ -244,7 +244,10 @@ async function stretchJoplinImport(jexPath) {
 		const ok = listing.indexOf('Secret note') >= 0 && listing.indexOf('Plain note') >= 0;
 		check('joplin CLI imported and lists the decrypted notes', ok, listing.slice(0, 400));
 	} catch (e) {
-		console.log('  SKIP  joplin CLI unavailable or misbehaved in this environment: ' + (e && e.message ? e.message.split('\n')[0] : e));
+		const detail = [e && e.message ? e.message.split('\n')[0] : String(e),
+			e && e.stderr ? String(e.stderr).slice(0, 500) : '',
+			e && e.stdout ? String(e.stdout).slice(0, 500) : ''].filter(Boolean).join(' | ');
+		console.log('  SKIP  joplin CLI unavailable or misbehaved in this environment: ' + detail);
 	} finally {
 		rmSync(profile, { recursive: true, force: true });
 	}
