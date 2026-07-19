@@ -128,6 +128,10 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /notes/{jopID}", h.authed(h.handleNoteView))
 	h.mux.HandleFunc("GET /notes/{jopID}/edit", h.authed(h.handleNoteEdit))
 	h.mux.HandleFunc("POST /notes/{jopID}", h.authed(h.handleNoteSave))
+	// E2EE (Phase 9): browser fetches ciphertext + master keys, decrypts and
+	// re-encrypts locally; the server only ever sees ciphertext.
+	h.mux.HandleFunc("GET /notes/{jopID}/raw", h.authed(h.handleNoteRaw))
+	h.mux.HandleFunc("POST /notes/{jopID}/raw", h.authed(h.handleNoteSaveEncrypted))
 	h.mux.HandleFunc("POST /notes/{jopID}/delete", h.authed(h.handleNoteDelete))
 	h.mux.HandleFunc("POST /notes/{jopID}/publish", h.authed(h.handleNotePublish))
 	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
