@@ -54,6 +54,10 @@ type Features struct {
 	FolderSharing bool `toml:"folder_sharing"`
 	WebJEXImport  bool `toml:"web_jex_import"`
 	WebJEXExport  bool `toml:"web_jex_export"`
+	// DeltaWithItems inlines each changed item's parsed content (jopItem) into
+	// delta responses so clients skip per-item fetches. Config default for the
+	// feature.delta_with_items setting (the runtime kill switch).
+	DeltaWithItems bool `toml:"delta_with_items"`
 }
 
 // Metrics configures the Prometheus endpoint, served on its own listener so it
@@ -105,7 +109,11 @@ type Config struct {
 	SessionTTLHours int    `toml:"session_ttl_hours"`
 	LockTTLSeconds  int    `toml:"lock_ttl_seconds"`
 	DeltaLimit      int    `toml:"delta_limit"`
-	ChangeTTLDays   int    `toml:"change_ttl_days"`
+	// DeltaMaxResponseBytes caps the serialized jopItem payload per delta page
+	// when delta-with-items is on; a page is truncated (with has_more) once the
+	// budget is hit. A single oversized item may still exceed it.
+	DeltaMaxResponseBytes int64 `toml:"delta_max_response_bytes"`
+	ChangeTTLDays         int   `toml:"change_ttl_days"`
 	// SecretKey seeds the server key used to encrypt TOTP secrets at rest and
 	// sign short-lived tokens. When empty, a persistent random key is created
 	// under DataDir on first run.
@@ -135,8 +143,9 @@ func Default() Config {
 		MaxRequestSize:  250 << 20,
 		SessionTTLHours: 12,
 		LockTTLSeconds:  180,
-		DeltaLimit:      200,
-		ChangeTTLDays:   180,
+		DeltaLimit:            200,
+		DeltaMaxResponseBytes: 4 << 20,
+		ChangeTTLDays:         180,
 		Web:             Web{Enabled: true, SecureCookies: true},
 		TwoFA:           TwoFA{Enabled: true},
 		SMTP:            email.Config{Enabled: false, Port: 587, TLSMode: "starttls"},
@@ -150,7 +159,7 @@ func Default() Config {
 			Driver:   "sqlite",
 			MaxConns: 20,
 		},
-		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true, WebJEXExport: true},
+		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true, WebJEXExport: true, DeltaWithItems: true},
 		Metrics:  Metrics{Enabled: false, Listen: "127.0.0.1:9101"},
 		Quota:    Quota{DefaultMaxTotalSize: 0},
 		Setup:    Setup{RequireWizard: false},
@@ -199,6 +208,9 @@ func (c Config) Validate() error {
 	}
 	if c.SessionTTLHours <= 0 || c.LockTTLSeconds <= 0 || c.DeltaLimit <= 0 || c.ChangeTTLDays <= 0 {
 		return fmt.Errorf("session_ttl_hours, lock_ttl_seconds, delta_limit and change_ttl_days must be positive")
+	}
+	if c.DeltaMaxResponseBytes <= 0 {
+		return fmt.Errorf("delta_max_response_bytes must be positive")
 	}
 	if c.MaxRequestSize <= 0 {
 		return fmt.Errorf("max_request_size must be positive")
@@ -324,6 +336,7 @@ func applyEnv(c *Config) {
 	num("NOPLIN_SESSION_TTL_HOURS", &c.SessionTTLHours)
 	num("NOPLIN_LOCK_TTL_SECONDS", &c.LockTTLSeconds)
 	num("NOPLIN_DELTA_LIMIT", &c.DeltaLimit)
+	i64("NOPLIN_DELTA_MAX_RESPONSE_BYTES", &c.DeltaMaxResponseBytes)
 	num("NOPLIN_CHANGE_TTL_DAYS", &c.ChangeTTLDays)
 	boolean("NOPLIN_WEB_ENABLED", &c.Web.Enabled)
 	boolean("NOPLIN_WEB_SECURE_COOKIES", &c.Web.SecureCookies)
@@ -349,6 +362,7 @@ func applyEnv(c *Config) {
 	boolean("NOPLIN_FEATURES_FOLDER_SHARING", &c.Features.FolderSharing)
 	boolean("NOPLIN_FEATURES_WEB_JEX_IMPORT", &c.Features.WebJEXImport)
 	boolean("NOPLIN_FEATURES_WEB_JEX_EXPORT", &c.Features.WebJEXExport)
+	boolean("NOPLIN_FEATURES_DELTA_WITH_ITEMS", &c.Features.DeltaWithItems)
 	boolean("NOPLIN_METRICS_ENABLED", &c.Metrics.Enabled)
 	str("NOPLIN_METRICS_LISTEN", &c.Metrics.Listen)
 	str("NOPLIN_METRICS_TOKEN", &c.Metrics.Token)

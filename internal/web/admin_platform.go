@@ -36,6 +36,7 @@ func (h *Handler) featureDefs() []struct {
 		{settings.FeatureFolderSharing, "Folder sharing", h.cfg.Features.FolderSharing},
 		{settings.FeatureWebJEXImport, "Web JEX import", h.cfg.Features.WebJEXImport},
 		{settings.FeatureWebJEXExport, "Web JEX export", h.cfg.Features.WebJEXExport},
+		{settings.FeatureDeltaWithItems, "Delta with items (faster sync)", h.cfg.Features.DeltaWithItems},
 		{settings.FeatureMetrics, "Prometheus metrics", h.cfg.Metrics.Enabled},
 	}
 }
@@ -77,7 +78,7 @@ func knownSettingKey(key string) bool {
 	switch key {
 	case settings.FeatureSMTP, settings.FeatureTwoFA, settings.FeaturePublishing,
 		settings.FeatureFolderSharing, settings.FeatureWebJEXImport, settings.FeatureWebJEXExport,
-		settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize:
+		settings.FeatureDeltaWithItems, settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize:
 		return true
 	}
 	return false

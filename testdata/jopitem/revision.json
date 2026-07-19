@@ -1,0 +1,29 @@
+{
+  "body_diff": [
+    [
+      -1,
+      "old body"
+    ],
+    [
+      1,
+      "new body"
+    ]
+  ],
+  "created_time": 1700000000000,
+  "encryption_applied": 0,
+  "encryption_cipher_text": "",
+  "id": "1234567890abcdef1234567890abcdef",
+  "item_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "item_type": 1,
+  "item_updated_time": 1700003600000,
+  "metadata_diff": "{\"new\":{\"is_todo\":1},\"deleted\":[]}",
+  "parent_id": "",
+  "title_diff": [
+    [
+      1,
+      "Renamed Note"
+    ]
+  ],
+  "type_": 13,
+  "updated_time": 1700003600000
+}
