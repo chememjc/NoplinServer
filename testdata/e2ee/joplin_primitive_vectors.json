@@ -1,0 +1,26 @@
+{
+ "_comment": "Real Joplin block-level ciphertext, copied verbatim from the Joplin source tree (packages/lib/services/e2ee/cryptoTestUtils.ts, 'Data generated on desktop, using node:crypto'). Proves the AES-256-GCM/PBKDF2-SHA512 primitive for methods StringV1(10), KeyV1(8), FileV1(9) independently of JED framing. The shortString plaintext contains a lone surrogate and a NUL, stored here as utf16le-hex to avoid JSON escaping ambiguity.",
+ "cases": [
+  {
+   "label": "shortString",
+   "method": 10,
+   "password": "4BfJl8YbM,nXx.LVgs!AzkWWA]",
+   "plaintext_utf16le_hex": "2d4e87656b3063307d30933054305cd56dadb4c53dd800de3dd800000d000a0065006e0067006c0069007300680030003100320033003400350036003700380039003000",
+   "ciphertext": "{\"salt\":\"6NKebMdcrFSGSzEWusbY8JUfG9rB98PxNZtk0QkYEFQ=\",\"iv\":\"zHdXu8V5SYsO+vR/\",\"ct\":\"4C3uyjOtRsNQZxCECvCeRaP+oPXMxjUMxsND67odnyiFg2A+fG6QW6O8axb6RHWU7QKHRG9/kHEs283DHL3hOAJbl4LS47R/dEDJbl8kWmGtLAsn\"}"
+  },
+  {
+   "label": "hexKey",
+   "method": 8,
+   "password": "4BfJl8YbM,nXx.LVgs!AzkWWA]",
+   "plaintext": "ea5d8dd43823a812c9a64f4eb09b57e1aa2dbfcda50bf9e416dcd1f8c569a6462f7f61861c3ccda0c7c16bf4192ed9c7ecaf3e1248517bd6f397d1080d2632fc69e1ead59a398a07e7478c8d90142745c0dce39c2105b6d34117424697de03879caa3b6410325f14dc5755b69efa944eb83f06970d04444e83fe054576af20576c0f3a5dc23e0d6dcfa3e84ec05c21139070c0809bd2bdc86a7782368c9d99eb072c858c61ec8926136e6e50dfd57b7e8e0084ad08b2d984db0436f50433cab44b3c462ccd22a8567c8ff86675fff618b11526030f09f735646a9f189f54ba5485d069ee25ac468ec0a873c1223eed34962bd219972020cc147041d4b00a3ab8",
+   "ciphertext": "{\"salt\":\"iv5kKP+scMyXKO2jqzef3q9y9p/o/mj6zAoKVltbPx0=\",\"iv\":\"Gz1PtbDzoaZzRx5m\",\"ct\":\"YSS4ga1Q0MeVpFbMn2V45TaAbbuJM12vU/qYQ/VEGYPXhNQ4YchfRt7+LjhVxwpvfc/rD0znt6kpAh4ROGS2CLDy27/n5VICgTVY2VVff+YjPAma6odKn2pm4Z88fZlkoJVLi7QyU96Mvb6bYVbuNjQ16hOjFQ3iIIztLcafsHaW6v6gUFrDWYVQPi1/xovmmCe/GaM3JeMye5QQiFrmLQIxEJMNv8YiNyppMVf5b1YGFtDlOjm3XE2H9bb+wWNAd82mcwcAe+ZUedz3AH9PKlsRyBGHfGQ/rfFzeoFj+Wjm4fvPniPa1muRSMQDHU2Zw5YGWQwMNVUHt+y7lDoqPF2NQv4DvPmY1kLz2yohIzc=\"}"
+  },
+  {
+   "label": "base64File",
+   "method": 9,
+   "password": "4BfJl8YbM,nXx.LVgs!AzkWWA]",
+   "plaintext": "5Lit5paH44Gr44Gj44G944KT44GU7ZWc6rWt7Ja08J+YgO+/vQANCmVuZ2xpc2gwMTIzNDU2Nzg5MA==",
+   "ciphertext": "{\"salt\":\"19Zx/+hxpZ+Trc7MGBt837SsTOJjHe9aiY5UPnXP6Oo=\",\"iv\":\"N4PTzsyh4wONNJWa\",\"ct\":\"LxAibOnVox1q2WBtLAKxeZxIIxKOEd6xdD3NKAn5mgHhv4i60yPiyPbr8rS+MzHmeq7Z3BhHjR7540rtdeBugbmf1+b3tYuRudI=\"}"
+  }
+ ]
+}

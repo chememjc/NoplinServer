@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -26,6 +26,16 @@ lint:
 integration:
 	cd integration && npm install --no-audit --no-fund
 	$(GO) test -tags integration -count=1 -timeout 20m ./integration/...
+
+# test-e2ee runs the browser E2EE crypto (internal/web/static/vendor/e2ee) under
+# Node against real Joplin ciphertext (testdata/e2ee), asserting exact plaintext
+# recovery and a full encrypt->decrypt round-trip. No-op (exit 0) without node.
+test-e2ee:
+	@if ! command -v node >/dev/null 2>&1; then \
+		echo "node not found; skipping test-e2ee"; \
+		exit 0; \
+	fi
+	node testdata/e2ee/conformance.mjs
 
 release:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o dist/noplin ./cmd/noplin

@@ -1,7 +1,7 @@
 {{define "body"}}
 <article class="note">
   <div class="notehead">
-    <h1>{{if .Data.Title}}{{.Data.Title}}{{else}}(untitled){{end}}</h1>
+    <h1 id="notetitle">{{if .Data.Title}}{{.Data.Title}}{{else if .Data.Encrypted}}🔒 Encrypted note{{else}}(untitled){{end}}</h1>
     {{if .Data.Share}}<span class="badge badge-pub" title="Published: this note has a public link">🌐 Published</span>{{end}}
     {{if .Data.FolderShared}}<span class="badge badge-shared" title="In a shared notebook with {{.Data.FolderRecipients}} recipient(s)">👥 Shared · {{.Data.FolderRecipients}}</span>{{end}}
     <div class="actions">
@@ -15,7 +15,47 @@
   </div>
 
   {{if .Data.Encrypted}}
-    <p class="notice">This note is end-to-end encrypted; view or edit it in a Joplin app.</p>
+    <div id="e2ee" class="e2ee" data-jopid="{{.Data.JopID}}" data-csrf="{{.CSRFToken}}">
+      <div class="notice e2ee-locked">
+        <p><strong>This note is end-to-end encrypted.</strong> Enter your Joplin E2EE master password to view or edit it here. Your password stays in this browser and is <strong>never sent to the server</strong>.</p>
+        <form id="e2ee-unlock" class="stack" autocomplete="off">
+          <label>Master password
+            <input type="password" id="e2ee-password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          </label>
+          <div class="actions">
+            <button type="submit">Unlock</button>
+            <label class="muted checkbox"><input type="checkbox" id="e2ee-remember"> Remember for this browser session</label>
+          </div>
+          <p class="e2ee-error danger" hidden></p>
+        </form>
+      </div>
+
+      <div class="e2ee-view" hidden>
+        <div class="rendered" id="e2ee-rendered"></div>
+        <div class="actions">
+          <button type="button" id="e2ee-edit">Edit</button>
+          <button type="button" id="e2ee-lock" class="btn">Lock</button>
+        </div>
+      </div>
+
+      <div class="e2ee-edit" hidden>
+        <label>Title
+          <input type="text" id="e2ee-title">
+        </label>
+        <label>Body (Markdown)
+          <textarea id="e2ee-body" rows="20"></textarea>
+        </label>
+        <div class="actions">
+          <button type="button" id="e2ee-save">Save (re-encrypt)</button>
+          <button type="button" id="e2ee-cancel" class="btn">Cancel</button>
+        </div>
+        <p class="e2ee-status muted" hidden></p>
+      </div>
+    </div>
+    <script src="/static/vendor/sjcl/sjcl.js" defer></script>
+    <script src="/static/vendor/marked/marked.min.js" defer></script>
+    <script src="/static/vendor/e2ee/noplin-e2ee.js" defer></script>
+    <script src="/static/app-e2ee.js" defer></script>
   {{else}}
     <div class="rendered">{{.Data.Body}}</div>
   {{end}}
