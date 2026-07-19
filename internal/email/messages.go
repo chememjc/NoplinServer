@@ -21,13 +21,7 @@ will not change.
 	return s.Send(to, "Reset your Noplin password", body)
 }
 
-// SendShareInvite mails a folder-share invitation. It is exposed as a hook the
-// sharing flow COULD call once wired; the web share handlers do not currently
-// invoke it (the sharing service is owned elsewhere), so this exists so that
-// wiring is a one-line change when that integration lands.
-//
-// TODO(sharing): call SendShareInvite from the share-invitation handler once
-// the shares service exposes the recipient's email at invite time.
+// SendShareInvite mails a folder-share invitation.
 func SendShareInvite(s Sender, to, inviterEmail, folderName, acceptURL string) error {
 	folder := strings.TrimSpace(folderName)
 	if folder == "" {
