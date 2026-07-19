@@ -162,8 +162,24 @@ func TestDeltaWithItemsE2EE(t *testing.T) {
 		t.Errorf("encrypted pull should also ride jopItem: saw %d per-item GETs", n)
 	}
 
-	// Decrypt on c2 and verify the plaintext survived the inline path.
-	mustRun(t, c2, "e2ee", "decrypt")
+	// Decrypt on c2 and verify the plaintext survived the inline path. The
+	// CLI loads master keys from the local sync info at app start, so the
+	// first `e2ee decrypt` invocation after the initial sync can race the key
+	// becoming available ("no master key is currently loaded") — re-sync and
+	// retry a few times to make this deterministic.
+	decrypted := false
+	for attempt := 0; attempt < 4 && !decrypted; attempt++ {
+		out, err := c2.Run("e2ee", "decrypt")
+		if err == nil && !strings.Contains(out, "no master key is currently loaded") {
+			decrypted = true
+			break
+		}
+		t.Logf("e2ee decrypt attempt %d: %v\n%s", attempt+1, err, out)
+		mustSync(t, c2, "c2 re-sync before decrypt retry")
+	}
+	if !decrypted {
+		t.Fatal("c2 never managed to load the master key for e2ee decrypt")
+	}
 	mustRun(t, c2, "use", "CipherBook")
 	if out := mustRun(t, c2, "cat", "Cipher Note"); !strings.Contains(out, "E2EE-JOPITEM-MARKER") {
 		t.Fatalf("encrypted note did not decrypt on c2 after jopItem sync:\n%s", out)
