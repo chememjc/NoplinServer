@@ -23,6 +23,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("UserCRUD", func(t *testing.T) { testUserCRUD(t, newStore(t)) })
 	t.Run("SessionLifecycle", func(t *testing.T) { testSessionLifecycle(t, newStore(t)) })
 	t.Run("ItemCRUDAndMeta", func(t *testing.T) { testItemCRUDAndMeta(t, newStore(t)) })
+	t.Run("ItemMetasByJopParent", func(t *testing.T) { testItemMetasByJopParent(t, newStore(t)) })
 	t.Run("ChangesOrderingAndPrune", func(t *testing.T) { testChangesOrderingAndPrune(t, newStore(t)) })
 	t.Run("LocksUpsertAndExpiry", func(t *testing.T) { testLocksUpsertAndExpiry(t, newStore(t)) })
 	t.Run("WriteTxRollback", func(t *testing.T) { testWriteTxRollback(t, newStore(t)) })
@@ -390,6 +391,73 @@ func testItemCRUDAndMeta(t *testing.T, s store.Store) {
 	})
 	if got, _ := s.Read().ItemByName(ctx, u.ID, it.Name); got != nil {
 		t.Fatal("item should be deleted")
+	}
+}
+
+// testItemMetasByJopParent exercises the parent-scoped child listing: it
+// returns an owner's children under a folder, filters by parent, hides items
+// from a second user with no grant, and surfaces a share-granted item.
+func testItemMetasByJopParent(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	owner := testUser(t, s)
+	other := testUserEmail(t, s, "other-"+model.NewID()+"@t.local")
+
+	folderJopID := model.NewID()
+	otherFolderJopID := model.NewID()
+
+	// Two notes under folderJopID and one under a different parent, all owned.
+	mkItem := func(parent string) *model.Item {
+		id := model.NewID()
+		return &model.Item{ID: id, UserID: owner.ID, Name: id + ".md",
+			Content: []byte("x"), ContentSize: 1, JopID: id, JopParentID: parent,
+			JopType: model.JopNote, CreatedTime: 1, UpdatedTime: 1}
+	}
+	childA := mkItem(folderJopID)
+	childB := mkItem(folderJopID)
+	elsewhere := mkItem(otherFolderJopID)
+	mustWrite(t, s, func(q store.Q) error {
+		for _, it := range []*model.Item{childA, childB, elsewhere} {
+			if err := q.CreateItem(ctx, it); err != nil {
+				return err
+			}
+			if _, err := q.CreateUserItem(ctx, owner.ID, it.ID, 1); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	// Owner sees both children under folderJopID, ordered by name, and nothing
+	// leaks from the other parent.
+	kids, err := s.Read().ItemMetasByJopParent(ctx, owner.ID, folderJopID)
+	if err != nil || len(kids) != 2 {
+		t.Fatalf("owner children = %+v err=%v, want 2", kids, err)
+	}
+	for _, k := range kids {
+		if k.JopParentID != folderJopID {
+			t.Fatalf("parent filter leaked: %+v", k)
+		}
+		if len(k.Content) != 0 {
+			t.Fatalf("meta should omit content: %+v", k)
+		}
+	}
+	if kids[0].Name > kids[1].Name {
+		t.Fatalf("children not ordered by name: %q, %q", kids[0].Name, kids[1].Name)
+	}
+
+	// A second user with no user_items grant sees nothing under the folder.
+	if got, _ := s.Read().ItemMetasByJopParent(ctx, other.ID, folderJopID); len(got) != 0 {
+		t.Fatalf("ungranted user should see no children, got %d", len(got))
+	}
+
+	// Grant childA to the other user; now they see exactly that one.
+	mustWrite(t, s, func(q store.Q) error {
+		_, err := q.CreateUserItem(ctx, other.ID, childA.ID, 1)
+		return err
+	})
+	got, err := s.Read().ItemMetasByJopParent(ctx, other.ID, folderJopID)
+	if err != nil || len(got) != 1 || got[0].JopID != childA.JopID {
+		t.Fatalf("share-granted user children = %+v err=%v, want childA only", got, err)
 	}
 }
 

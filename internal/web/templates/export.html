@@ -1,0 +1,50 @@
+{{define "body"}}
+<h1>Export a JEX archive</h1>
+<p class="muted">Download your notes as a Joplin JEX export. Choose what to include, then download a <code>.jex</code> archive you can import into any Joplin app or back into Noplin.</p>
+
+{{with .Data}}
+<div class="card">
+  <form method="post" action="/export.jex">
+    <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+
+    <fieldset>
+      <legend>What to export</legend>
+
+      <label>
+        <input type="radio" name="scope" value="mine" checked>
+        My notes ({{.OwnedCount}} item{{if ne .OwnedCount 1}}s{{end}})
+      </label><br>
+
+      <label>
+        <input type="radio" name="scope" value="shared">
+        Notes shared with me ({{.SharedCount}} item{{if ne .SharedCount 1}}s{{end}})
+      </label><br>
+
+      <label>
+        <input type="radio" name="scope" value="notebook">
+        A single notebook:
+      </label>
+      <select name="folder">
+        {{range .Folders}}<option value="{{.JopID}}">{{.Title}}</option>{{end}}
+      </select>
+    </fieldset>
+
+    <button type="submit">Download .jex</button>
+  </form>
+</div>
+
+{{if or (gt .OwnedEncrypted 0) (gt .SharedEncrypted 0)}}
+  <div class="flash">
+    {{.OwnedEncrypted}} of your items and {{.SharedEncrypted}} shared items are
+    end-to-end encrypted and will be excluded from the plain export above — the
+    decrypted export (browser) will be available below.
+  </div>
+{{end}}
+
+<div id="e2ee-export"
+     data-owned-encrypted="{{.OwnedEncrypted}}"
+     data-shared-encrypted="{{.SharedEncrypted}}">
+  <!-- The browser-side decrypted-export panel is wired in a later phase. -->
+</div>
+{{end}}
+{{end}}
