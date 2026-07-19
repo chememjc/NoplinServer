@@ -32,6 +32,7 @@ type testEnv struct {
 	srv     *httptest.Server
 	session string
 	userID  string
+	st      store.Store
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -62,7 +63,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	srv := httptest.NewServer(New(cfg, st, logger, "test", nil))
 	t.Cleanup(srv.Close)
 
-	env := &testEnv{srv: srv, userID: user.ID}
+	env := &testEnv{srv: srv, userID: user.ID, st: st}
 	env.session = env.login(t)
 	return env
 }

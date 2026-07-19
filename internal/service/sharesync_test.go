@@ -102,7 +102,7 @@ func acceptedFolderShare(t *testing.T, st store.Store, owner, recipient *model.U
 	ctx := context.Background()
 	shares := NewShares(st)
 	folder := makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
-	share, err := shares.CreateFolderShare(ctx, owner, "folderjop")
+	share, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
 	if err != nil {
 		t.Fatal(err)
 	}
