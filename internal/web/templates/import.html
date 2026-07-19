@@ -1,0 +1,26 @@
+{{define "body"}}
+<h1>Import a JEX archive</h1>
+<p class="muted">Import a Joplin JEX export into your own account. All item ids are remapped, so importing is always additive and safe to repeat.</p>
+
+{{with .Data}}
+  {{if .Error}}<div class="flash">{{.Error}}</div>{{end}}
+  {{if .Done}}
+    <div class="card">
+      <h2>Import complete</h2>
+      <p>{{.Folders}} folders, {{.Notes}} notes, {{.Resources}} resources, {{.Tags}} tags, {{.NoteTags}} note-tags imported.</p>
+      {{if .Skipped}}
+        <p class="muted">Skipped {{len .Skipped}} entr{{if eq (len .Skipped) 1}}y{{else}}ies{{end}}:</p>
+        <ul>{{range .Skipped}}<li>{{.}}</li>{{end}}</ul>
+      {{end}}
+    </div>
+  {{end}}
+{{end}}
+
+<div class="card">
+  <form method="post" action="/import" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>JEX file <input type="file" name="file" accept=".jex"></label>
+    <button type="submit">Import</button>
+  </form>
+</div>
+{{end}}

@@ -13,7 +13,8 @@
     <nav>
       {{if .User}}
         <a href="/notebooks">Notebooks</a>
-        {{if .User.IsAdmin}}<a href="/admin/users">Users</a>{{if .Backup}}<a href="/admin/backup">Backup</a>{{end}}{{end}}
+        {{if .WebImport}}<a href="/import">Import</a>{{end}}
+        {{if .User.IsAdmin}}<a href="/admin/users">Users</a><a href="/admin/settings">Settings</a><a href="/admin/database">Database</a><a href="/admin/audit">Audit</a>{{if .Backup}}<a href="/admin/backup">Backup</a>{{end}}{{end}}
         <a href="/account">Account</a>
         <span class="who">{{.User.Email}}</span>
         <form class="inline" method="post" action="/logout">

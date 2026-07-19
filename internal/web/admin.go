@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
 )
@@ -42,6 +43,7 @@ func (h *Handler) handleAdminUser2FAReset(w http.ResponseWriter, r *http.Request
 		h.serverError(w, r, err)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.TwoFAReset, id, "", h.clientIP(r))
 	h.setFlash(w, "Two-factor authentication reset for the user.")
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
@@ -55,6 +57,7 @@ func (h *Handler) handleAdminUser2FARequire(w http.ResponseWriter, r *http.Reque
 		h.serverError(w, r, err)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.TwoFARequire, id, "required="+boolStr(required), h.clientIP(r))
 	if required {
 		h.setFlash(w, "Two-factor authentication is now required for the user.")
 	} else {
@@ -96,8 +99,17 @@ func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, 
 		h.serverError(w, r, err)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.UserCreate, email, "admin="+boolStr(u.IsAdmin), h.clientIP(r))
 	h.setFlash(w, "Created user "+email+".")
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// boolStr renders a bool as "true"/"false" for audit detail strings.
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
 }
 
 func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -107,6 +119,9 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
+	var email string
+	var nowEnabled bool
+	found := false
 	err := h.st.WriteTx(r.Context(), func(q store.Q) error {
 		target, err := q.UserByID(r.Context(), id)
 		if err != nil {
@@ -115,13 +130,22 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 		if target == nil {
 			return nil
 		}
+		found = true
 		target.Enabled = !target.Enabled
 		target.UpdatedTime = h.now()
+		email, nowEnabled = target.Email, target.Enabled
 		return q.UpdateUser(r.Context(), target)
 	})
 	if err != nil {
 		h.serverError(w, r, err)
 		return
+	}
+	if found {
+		act := audit.UserDisable
+		if nowEnabled {
+			act = audit.UserEnable
+		}
+		h.audit.Record(r.Context(), user, "", act, email, "", h.clientIP(r))
 	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
@@ -139,6 +163,7 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 		h.serverError(w, r, err)
 		return
 	}
+	var email string
 	err = h.st.WriteTx(r.Context(), func(q store.Q) error {
 		target, err := q.UserByID(r.Context(), id)
 		if err != nil {
@@ -147,6 +172,7 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 		if target == nil {
 			return nil
 		}
+		email = target.Email
 		target.PasswordHash = string(hash)
 		target.UpdatedTime = h.now()
 		return q.UpdateUser(r.Context(), target)
@@ -155,6 +181,7 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 		h.serverError(w, r, err)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.UserPassword, email, "", h.clientIP(r))
 	h.setFlash(w, "Password reset.")
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }

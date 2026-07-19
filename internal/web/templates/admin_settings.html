@@ -1,0 +1,45 @@
+{{define "body"}}
+<h1>Settings</h1>
+<p class="muted">A stored value overrides the config default. Toggling takes effect within a few seconds, no restart required.</p>
+<table class="grid">
+  <thead><tr><th>Feature</th><th>Effective</th><th>Source</th><th>Change</th></tr></thead>
+  <tbody>
+  {{range .Data.Features}}
+    <tr>
+      <td>{{.Label}}</td>
+      <td>{{if .Effective}}on{{else}}off{{end}}</td>
+      <td>{{.Source}}</td>
+      <td>
+        <form class="inline" method="post" action="/admin/settings/{{.Key}}">
+          <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+          <input type="hidden" name="value" value="{{if .Effective}}false{{else}}true{{end}}">
+          <button type="submit">Turn {{if .Effective}}off{{else}}on{{end}}</button>
+        </form>
+        <form class="inline" method="post" action="/admin/settings/{{.Key}}">
+          <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+          <input type="hidden" name="action" value="reset">
+          <button type="submit" class="linkbtn">Reset to default</button>
+        </form>
+      </td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+
+<h2>Default storage quota</h2>
+<div class="card">
+  <p><strong>Current default:</strong> {{.Data.Quota}} bytes ({{.Data.QuotaSrc}}) &mdash; 0 means unlimited.</p>
+  <form method="post" action="/admin/settings/quota.default_max_total_size">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Default per-user quota (bytes)
+      <input type="number" name="value" min="0" value="{{.Data.Quota}}">
+    </label>
+    <button type="submit">Save</button>
+  </form>
+  <form class="inline" method="post" action="/admin/settings/quota.default_max_total_size">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="reset">
+    <button type="submit" class="linkbtn">Reset to config default</button>
+  </form>
+</div>
+{{end}}

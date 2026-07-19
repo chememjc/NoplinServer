@@ -1,0 +1,197 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/db"
+	"curtisanalytical.com/noplin/internal/jex"
+	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/settings"
+	"curtisanalytical.com/noplin/internal/store"
+	"curtisanalytical.com/noplin/internal/store/sqldb"
+)
+
+// buildProdEnv builds a handler+server in prod mode with a fixed BaseURL so the
+// M6 origin checks can be exercised.
+func buildProdEnv(t *testing.T, baseURL string) (*httptest.Server, *http.Client) {
+	t.Helper()
+	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := sqldb.New(d)
+	t.Cleanup(func() { st.Close() })
+
+	hash, _ := bcrypt.GenerateFromPassword([]byte(userPass), bcrypt.MinCost)
+	now := time.Now().UnixMilli()
+	u := &model.User{ID: model.NewID(), Email: userEmail, PasswordHash: string(hash),
+		Enabled: true, CreatedTime: now, UpdatedTime: now}
+	if err := st.WriteTx(context.Background(), func(q store.Q) error {
+		return q.CreateUser(context.Background(), u)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Env = "prod"
+	cfg.BaseURL = baseURL
+	auth := service.NewAuth(st, cfg.SessionTTL())
+	items := service.NewItems(st, 0)
+	shares := service.NewShares(st)
+	twoFA := newTestTwoFA(t, st)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := New(cfg, st, auth, items, shares, twoFA, nil, settings.NewService(st), audit.New(st, log), log, nil)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	return srv, client
+}
+
+// TestLoginOriginFailClosed asserts M6: in prod, a login POST with neither
+// Origin nor Referer is rejected, while a matching Origin is accepted.
+func TestLoginOriginFailClosed(t *testing.T) {
+	srv, client := buildProdEnv(t, "https://noplin.example")
+
+	form := "email=" + userEmail + "&password=" + userPass
+
+	// No Origin/Referer: fail closed (403).
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/login", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("headerless prod login must be 403, got %d", resp.StatusCode)
+	}
+
+	// Matching Origin: allowed through to credential handling (303 on success).
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/login", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://noplin.example")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("matching-origin login must not be rejected, got %d", resp.StatusCode)
+	}
+
+	// Mismatched Origin: rejected.
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/login", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin login must be 403, got %d", resp.StatusCode)
+	}
+}
+
+// TestAuditLoginRecorded verifies a successful web login lands in the audit log.
+func TestAuditLoginRecorded(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+
+	rows, err := e.st.Read().AuditPage(context.Background(),
+		store.AuditFilter{Action: audit.LoginSuccess, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("expected a login.success audit row")
+	}
+	if rows[0].ActorEmail != userEmail {
+		t.Fatalf("audit actor = %q, want %q", rows[0].ActorEmail, userEmail)
+	}
+}
+
+// TestWebJEXImportRoundTrip imports a small JEX archive through the web UI and
+// verifies the items appear and the action is audited.
+func TestWebJEXImportRoundTrip(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+
+	// Seed a folder + note, then export the account to a JEX archive.
+	folderID := e.createFolder("Research", token)
+	e.createNote(folderID, "First note", "hello body", token)
+
+	var archive bytes.Buffer
+	if _, err := jex.Export(context.Background(), e.st.Read(), e.userID, &archive); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	notesBefore := e.countNotes()
+
+	// Build the multipart upload (csrf field + .jex file) and POST /import.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("csrf", token)
+	fw, _ := mw.CreateFormFile("file", "backup.jex")
+	fw.Write(archive.Bytes())
+	mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/import", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("import status %d:\n%s", resp.StatusCode, page)
+	}
+	if !strings.Contains(string(page), "Import complete") {
+		t.Fatalf("import result page missing summary:\n%s", page)
+	}
+
+	if after := e.countNotes(); after <= notesBefore {
+		t.Fatalf("import did not add notes: before %d after %d", notesBefore, after)
+	}
+
+	// The import is audited.
+	rows, _ := e.st.Read().AuditPage(context.Background(),
+		store.AuditFilter{Action: audit.JEXImport, Limit: 10})
+	if len(rows) == 0 {
+		t.Fatal("expected a jex.import audit row")
+	}
+}
+
+// countNotes counts the user's Joplin note items.
+func (e *testEnv) countNotes() int {
+	e.t.Helper()
+	metas, err := e.st.Read().ItemMetasByJopType(context.Background(), e.userID, model.JopNote)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(metas)
+}

@@ -37,7 +37,13 @@ type ShareSync struct {
 	nudge    chan struct{}
 	now      func() int64
 	cycles   int
+	// onPass, when set, is called with each pass's duration for metrics.
+	onPass func(time.Duration)
 }
+
+// SetOnPass registers a callback invoked with the duration of each reconciler
+// pass (for metrics). Safe to call before Schedule; not safe concurrently.
+func (rs *ShareSync) SetOnPass(fn func(time.Duration)) { rs.onPass = fn }
 
 // NewShareSync builds a reconciler polling every interval (default 5s), with a
 // buffered nudge channel (cap 1) the item write path pings after touching a
@@ -71,8 +77,12 @@ func (rs *ShareSync) Schedule(ctx context.Context) {
 		case <-ticker.C:
 		case <-rs.nudge:
 		}
+		passStart := time.Now()
 		if err := rs.RunOnce(ctx); err != nil {
 			rs.log.Error("share sync pass failed", "error", err)
+		}
+		if rs.onPass != nil {
+			rs.onPass(time.Since(passStart))
 		}
 		rs.cycles++
 		if rs.cycles%shareSyncRepairEvery == 0 {

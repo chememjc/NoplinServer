@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/service"
 )
@@ -65,6 +66,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 		h.shareError(w, r, err, "/notes/"+jopID)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.Publish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note published.")
 	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
 }
@@ -82,6 +84,7 @@ func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, us
 			return
 		}
 	}
+	h.audit.Record(r.Context(), user, "", audit.Unpublish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note unpublished.")
 	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
 }
@@ -92,6 +95,7 @@ func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, us
 		h.shareError(w, r, err, "/notebooks?folder="+jopID)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareCreate, jopID, "folder", h.clientIP(r))
 	h.setFlash(w, "Notebook shared.")
 	http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
 }
@@ -102,6 +106,7 @@ func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, use
 		h.shareError(w, r, err, "/notebooks")
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareUnshare, shareID, "", h.clientIP(r))
 	h.setFlash(w, "Notebook unshared.")
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
@@ -117,6 +122,7 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 		h.shareError(w, r, err, "/notebooks")
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
 	h.setFlash(w, "Invitation sent to "+email+".")
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
@@ -126,6 +132,7 @@ func (h *Handler) handleShareUserAccept(w http.ResponseWriter, r *http.Request, 
 		h.shareError(w, r, err, "/notebooks")
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareAccept, r.PathValue("id"), "", h.clientIP(r))
 	h.setFlash(w, "Invitation accepted.")
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
@@ -135,6 +142,7 @@ func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, 
 		h.shareError(w, r, err, "/notebooks")
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareReject, r.PathValue("id"), "", h.clientIP(r))
 	h.setFlash(w, "Invitation rejected.")
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }

@@ -237,6 +237,8 @@ func mapServiceErr(err error) error {
 		return errUnprocessable(err.Error())
 	case errors.Is(err, service.ErrTooLarge):
 		return errTooLarge(err.Error())
+	case errors.Is(err, service.ErrQuotaExceeded):
+		return errTooLarge(err.Error())
 	case errors.Is(err, service.ErrResyncRequired):
 		return errResyncRequired()
 	case errors.Is(err, service.ErrHasExclusiveLock):

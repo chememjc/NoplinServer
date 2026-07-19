@@ -23,10 +23,48 @@ type Items struct {
 	// nudge, when set, is pinged after a mutation touching a shared item so
 	// the reconciler runs promptly instead of waiting for its next tick.
 	nudge chan<- struct{}
+	// defaultQuota, when set, returns the global default per-user total-size
+	// quota (bytes; 0 = unlimited) from runtime settings. A user's own
+	// MaxTotalSize, when set, overrides it.
+	defaultQuota func() int64
 }
 
 func NewItems(st store.Store, maxItemSize int64) *Items {
 	return &Items{st: st, maxItemSize: maxItemSize, now: func() int64 { return time.Now().UnixMilli() }}
+}
+
+// SetDefaultQuota wires the global default total-size quota provider (typically
+// backed by runtime settings). Owner-charged: a user's stored total is compared
+// against their own MaxTotalSize, or this default when they have none.
+func (s *Items) SetDefaultQuota(fn func() int64) { s.defaultQuota = fn }
+
+// quotaFor returns the effective total-size quota (bytes; 0 = unlimited) for an
+// owner: their per-user MaxTotalSize when set, else the global default.
+func (s *Items) quotaFor(owner *model.User) int64 {
+	if owner != nil && owner.MaxTotalSize > 0 {
+		return owner.MaxTotalSize
+	}
+	if s.defaultQuota != nil {
+		return s.defaultQuota()
+	}
+	return 0
+}
+
+// chargeQuota adjusts an owner's maintained total_size by delta inside the
+// current write tx, rejecting a positive delta that would push the owner past
+// their quota. A non-positive delta (unchanged or shrinking content) always
+// applies — freeing or holding space is never blocked.
+func (s *Items) chargeQuota(ctx context.Context, q store.Q, ownerID string, delta int64) error {
+	if delta > 0 {
+		owner, err := q.UserByID(ctx, ownerID)
+		if err != nil {
+			return err
+		}
+		if limit := s.quotaFor(owner); limit > 0 && owner != nil && owner.TotalSize+delta > limit {
+			return fmt.Errorf("%w: %d bytes would exceed the %d byte quota", ErrQuotaExceeded, owner.TotalSize+delta, limit)
+		}
+	}
+	return q.AddUserTotalSize(ctx, ownerID, delta)
 }
 
 // SetShareSyncNudge wires a non-blocking channel the reconciler drains; Save
@@ -111,6 +149,11 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 			it.ID = model.NewID()
 			it.CreatedTime = now
 			it.UpdatedTime = now
+			// Owner-charged quota: a newly created item is owned by the
+			// uploader, so charge it against the uploader's total.
+			if err := s.chargeQuota(ctx, q, user.ID, it.ContentSize); err != nil {
+				return err
+			}
 			if err := q.CreateItem(ctx, it); err != nil {
 				return err
 			}
@@ -135,6 +178,11 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 		it.UserID = existing.UserID // ownership does not transfer on edit
 		it.CreatedTime = existing.CreatedTime
 		it.UpdatedTime = now
+		// Owner-charged quota: the size delta is charged to the item's owner
+		// (not the editor), matching Joplin's shared-item accounting.
+		if err := s.chargeQuota(ctx, q, existing.UserID, it.ContentSize-existing.ContentSize); err != nil {
+			return err
+		}
 		if err := q.UpdateItem(ctx, it); err != nil {
 			return err
 		}
@@ -217,6 +265,10 @@ func (s *Items) Delete(ctx context.Context, userID, name string) error {
 			return err
 		}
 		if err := q.DeleteItemByID(ctx, existing.ID); err != nil {
+			return err
+		}
+		// Free the owner's charged bytes.
+		if err := q.AddUserTotalSize(ctx, existing.UserID, -existing.ContentSize); err != nil {
 			return err
 		}
 		if err := q.DeleteUserItemsByItem(ctx, existing.ID); err != nil {

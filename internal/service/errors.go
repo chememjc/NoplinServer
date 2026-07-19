@@ -10,6 +10,9 @@ var (
 	ErrMalformed = errors.New("malformed item")
 	// ErrTooLarge: content exceeds the per-user or global size limit (413).
 	ErrTooLarge = errors.New("item too large")
+	// ErrQuotaExceeded: the owner's total stored bytes would exceed their
+	// quota (413).
+	ErrQuotaExceeded = errors.New("storage quota exceeded")
 	// ErrResyncRequired: delta cursor unknown or expired (400 + code).
 	ErrResyncRequired = errors.New("resync required")
 	// ErrHasExclusiveLock / ErrHasSyncLock: lock conflicts (409 + code).
