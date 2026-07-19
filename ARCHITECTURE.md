@@ -20,8 +20,13 @@ This document's sections 1-7 describe the Round 1 core (protocol, data
 model, request flow) and remain accurate; §8-§13 cover everything Round 2
 added on top of it — multi-database support, folder sharing and note
 publishing, browser-side E2EE, TOTP 2FA, and the admin platform (settings,
-setup wizard, quotas, metrics, audit log). §14 is a running list of
-observed inconsistencies across both rounds.
+setup wizard, quotas, metrics, audit log). **Round 3** builds on those same
+seams rather than adding new subsystems: the delta-with-items sync
+optimization (§2.4), browser-side E2EE key sealing for encrypted folder shares
+(§11.5), scoped and browser-decrypted web JEX export (§11.6), and
+share-invitation email (§12.6) — the extension points §6 previously listed as
+open. §14 is a running list of observed inconsistencies across all three
+rounds.
 
 The protocol was reconstructed by reading the Joplin client library and
 writing down its observable behavior; no Joplin code is vendored or copied.
@@ -143,7 +148,7 @@ Everything in this section lives under `internal/api` (HTTP surface) and
 | POST | `/api/locks` | `handleLockAcquire` | session | Acquire/refresh a sync lock |
 | GET | `/api/locks` | `handleLockList` | session | List active locks |
 | DELETE | `/api/locks/{name}` | `handleLockRelease` | session | Release lock `<type>_<clientType>_<clientId>` |
-| POST | `/api/shares` | `handleShareCreate` | session | Create a folder share (`folder_id`) or publish a note (`note_id` + optional `password`/`expires_time`) |
+| POST | `/api/shares` | `handleShareCreate` | session | Create a folder share (`folder_id` + optional `master_key_id`) or publish a note (`note_id` + optional `password`/`expires_time`) |
 | GET | `/api/shares` | `handleSharesList` | session | The caller's own owned shares |
 | GET | `/api/shares/{id}` | `handleShareGet` | **none** | Published-note metadata only; folder shares 404 regardless of ownership |
 | DELETE | `/api/shares/{id}` | `handleShareDelete` | session | Unshare / unpublish (owner only) |
@@ -152,7 +157,7 @@ Everything in this section lives under `internal/api` (HTTP surface) and
 | GET | `/api/share_users` | `handleShareUsersList` | session | The caller's own **incoming** invitations |
 | PATCH | `/api/share_users/{id}` | `handleShareUserRespond` | session | Accept (`status:1`) or reject (`status:2`) an invitation |
 | DELETE | `/api/share_users/{id}` | `handleShareUserDelete` | session | Leave (invitee) or remove a recipient (owner) |
-| GET | `/api/users/{email}/public_key` | `handleUserPublicKey` | session | A user's E2EE public key, for sealing a folder-share key to them client-side |
+| GET | `/api/users/{email}/public_key` | `handleUserPublicKey` | session | A user's E2EE **ppk** (`{id, keySize, publicKey}` from their `info.json`), for sealing a folder-share key to them client-side. `id` is the ppk's own id, not the account id (§11.5) |
 | POST | `/api/events` | `handleEvents` | session | Only `syncStart` accepted (no-op) |
 | POST | `/api/debug` | `handleDebug` | session | Dev builds only (`env="dev"`); `clearKeyValues` drops locks |
 
@@ -252,11 +257,38 @@ Clients pull changes by polling `GET /api/items/root:/:/delta?cursor=&limit=`.
   the item is already gone (a later page carries its delete), the stale entry
   is skipped. `has_more` is `len(raw) >= limit` on the **raw** rows, so
   pagination is driven by unfiltered fetch size, not the compressed count.
-- **`jopItem` is deliberately omitted** from `DeltaItem`. Including a
-  serialized item body in the delta would signal "delta-with-items" capability
-  to the client and make it skip content downloads; Noplin doesn't implement
-  that optimization, so the field is never emitted (see the comment in
-  `delta.go`).
+- **`jopItem` (delta-with-items).** When the `feature.delta_with_items`
+  toggle is on (`Delta.withItems`, default on — see §6), `Delta.Changes`
+  routes to `buildPageWithItems` and inlines each changed item's content into
+  the `DeltaItem.JopItem` field, so an up-to-date client applies the page
+  directly and skips the per-item content GET a plain delta would force. Three
+  invariants make this wire-safe:
+
+  - **Per-page key presence is the mode switch.** A Joplin client decides
+    whether a page is "with items" by whether the `jopItem` *key is present*
+    on its entries. So the field is all-or-nothing per page: when the feature
+    is **off**, `JopItem` is nil and `omitempty` drops the key from every
+    entry (a byte-identical classic page from `buildPage`); when **on**,
+    *every* entry carries the key — a JSON object for a jop-typed create/update,
+    explicit JSON `null` for raw blobs (`.resource/*`, `info.json`) and for
+    deletes (the client checks `isDeleted` before reading it). `jsonNull` is
+    the sentinel used for the null case so the key is still emitted.
+  - **The `jopItem` object mirrors the client's own `unserialize`.**
+    `loadContent` reads the item's content once per page and runs
+    `serial.BuildJopItem` (§4's `internal/serial` entry, verified against the
+    real client), caching the result so the byte-budget rebuild loop never
+    re-reads or re-parses.
+  - **A byte budget bounds each page, preserving cursor semantics.** Inlining
+    content makes pages large, so `buildPageWithItems` sums the serialized
+    `jopItem` sizes and, if they exceed `maxBytes`
+    (`delta_max_response_bytes`, default 4 MiB), **halves the raw-change
+    prefix in memory and rebuilds** from the cache, repeating until it fits.
+    The cursor is always set to the id of the last raw row of the prefix
+    *actually used* (`raw[prefix-1].ID`), exactly as in the classic path — so
+    truncating a page never re-serves a compressed-away or dropped row, and
+    `has_more` is set (a truncated page always has more). The floor is one raw
+    row: a single item larger than the budget still ships (the client would
+    have had to download it individually anyway).
 
 ### 2.5 Locks
 
@@ -347,8 +379,10 @@ line, so implementation detail never leaks to clients.
 Schema lives in `internal/db/migrations/{sqlite,postgres,mysql}/0001_init.sql`
 (base schema) plus three Round-2 migrations, `0002_sharing.sql` (§3.8-3.10),
 `0003_twofa.sql` (§3.14-3.15 and the `users` 2FA columns), and
-`0004_platform.sql` (§3.11-3.13 and the `users` quota columns) — each present,
-in parallel, under all three dialect directories (§8.2). Go structs in
+`0004_platform.sql` (§3.11-3.13 and the `users` quota columns), and one
+Round-3 migration, `0005_item_parent_index.sql` (an index on
+`items.jop_parent_id` backing the scoped-export subtree walk, §11.6) — each
+present, in parallel, under all three dialect directories (§8.2). Go structs in
 `internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
 every backend (stored as `INTEGER` on SQLite, `BIGINT` on Postgres/MySQL —
 never a native timestamp type, so the Go code always scans `int64`; see §8.4).
@@ -460,17 +494,22 @@ Noplin doesn't need to match it byte-for-byte since sharing wasn't part of
 Round 1's frozen wire surface), `folder_id`, `note_id`, `master_key_id`,
 `recursive`, `password_hash` (bcrypt, `""` = no password — publish links
 only), `expires_time` (unix-ms, `0` = never — publish links only),
-`created_time`, `updated_time`. One `shares` row per shared folder or
-published note; `items.jop_share_id` on every item under a folder share
-points back at this row's `id`. See §10 for the service layer.
+`created_time`, `updated_time`. `master_key_id` is the id of the E2EE master
+key protecting a shared *encrypted* folder (empty for unencrypted folders); it
+is set when the folder share is created (`POST /api/shares` carries it, and the
+web share button reads it from the folder's props tail) and is what tells the
+invite path a sealed recipient key is required (§11.5). One `shares` row per
+shared folder or published note; `items.jop_share_id` on every item under a
+folder share points back at this row's `id`. See §10 for the service layer.
 
 ### 3.10 `share_users`
 
 `id`, `share_id` (FK → `shares`), `user_id` (the recipient), `status` (`0`
 waiting, `1` accepted, `2` rejected), `master_key` (the folder's E2EE key,
 sealed to the recipient's public key client-side — the server stores and
-relays this opaque blob but never reads or generates it; see §11's note on
-the currently-unwired invite-time key sealing), `can_write` (a Noplin
+relays this opaque blob but never reads or generates it; the browser sealing
+that populates it, and the owner's re-seal repair, are described in §11.5),
+`can_write` (a Noplin
 extension, not part of the official protocol — the server-enforced read-only
 flag), `created_time`, `updated_time`. One row per (share, recipient) pair.
 
@@ -599,6 +638,9 @@ See §8 for the full multi-database design; this is the file-level summary.
   2FA columns, `password_reset_tokens`, `recovery_codes` (§3.1, §3.14-3.15).
 - **`migrations/{sqlite,postgres,mysql}/0004_platform.sql`** — the `users`
   quota columns, `settings`, `audit_log`, `key_values` (§3.1, §3.11-3.13).
+- **`migrations/{sqlite,postgres,mysql}/0005_item_parent_index.sql`** (Round 3)
+  — an index on `items(jop_parent_id)` backing `ItemMetasByJopParent`, the
+  parent-filtered listing the scoped JEX export's subtree walk uses (§11.6).
 
 ### `internal/store` — persistence interface
 
@@ -652,7 +694,11 @@ differ between SQLite/Postgres/MySQL.
   `ItemMetasByPrefix` uses `LIKE ? ESCAPE '!'` with `escapeLike` neutralizing
   `%`/`_`/`!` — `!`, not the more conventional `\`, because backslash is
   MySQL's default string-literal escape character, so `!` is the one escape
-  char that's portable verbatim across all three dialects.
+  char that's portable verbatim across all three dialects. **Round 3
+  addition:** `ItemMetasByJopParent(userID, parentJopID)` — a
+  `user_items`-scoped listing of a folder's direct children by
+  `jop_parent_id`, backed by the `0005` index, which the scoped-export subtree
+  BFS walks (§11.6).
 - **`changes.go`** — Change insert/lookup/paging and
   `PruneSupersededChanges` (the correlated-subquery delete described in
   §3.7), plus (Round 2) `ChangesAfterGlobal` for the share reconciler (§9.3),
@@ -696,6 +742,20 @@ differ between SQLite/Postgres/MySQL.
   as the block boundary, whereas `ParseProps` rejects keys with spaces and
   splits strictly on `\n\n` — the two parsers have slightly different notions
   of a valid tail (see §14).
+- **`jopitem.go`** (Round 3) — `BuildJopItem(content)`, which reproduces
+  **exactly** what the Joplin client's `BaseItem.unserialize` returns for a
+  serialized item, as a JSON-marshalable `map[string]any`. This is the payload
+  the delta-with-items path inlines (§2.4), and the client consumes it with no
+  fallback, so the value *types* must match the client after JSON marshaling.
+  It transcribes the client's per-`type_` field-type schema (INT/NUMERIC/TEXT
+  columns, the `latitude`/`longitude`/`altitude` `toFixed` string coercions,
+  the `title_diff`/`body_diff` JSON fields, unknown-field dropping) from the
+  pinned 3.6.2 `@joplin/lib`. **Notable correction:** the four ISO timestamp
+  fields come out as *numbers* (epoch-ms), not strings — those columns are
+  declared INT, so `unserialize_format` runs the parsed string back through
+  `formatValue(INT)`; `testdata/FORMAT.md` and the serial fixtures' older
+  claim of strings was wrong and is now fixed. This is proven live against the
+  real `BaseItem.unserialize` by `testdata/jopitem/oracle.mjs` (§5).
 
 ### `internal/service` — domain logic (the single write path)
 
@@ -728,8 +788,12 @@ differ between SQLite/Postgres/MySQL.
   rests on. **Round 2 addition:** `SetShareSyncNudge`/`SetDefaultQuota` wire
   in the reconciler nudge channel (§9.3) and the quota provider (§13.3).
 - **`delta.go`** — `Delta.Changes` and the page shaping described in §2.4,
-  including `compressChanges`/`mergeChangeType` and the deliberate omission of
-  `jopItem`. `defaultLimit` from config, `maxLimit` hard-capped at 1000.
+  including `compressChanges`/`mergeChangeType`, the classic `buildPage`, and
+  the delta-with-items `buildPageWithItems`/`loadContent` (jopItem inlining,
+  per-page key-presence contract, and the byte-budget prefix-halving loop).
+  `SetWithItems` installs the runtime toggle (§6); `SetMaxResponseBytes` sets
+  the per-page budget. `defaultLimit` from config, `maxLimit` hard-capped at
+  1000.
 - **`locks.go`** — `Locks.Acquire`/`Release`/`List` and validation, per §2.5.
   All of `Acquire` runs in a single `WriteTx` for atomic conflict-check +
   upsert.
@@ -749,11 +813,18 @@ differ between SQLite/Postgres/MySQL.
   companion "canRead" — a caller only reaches an item at all through the
   `user_items`-joined read path (§9.1), so read access is already proven by
   that point.
-- **`shares.go`** (Round 2) — `Shares`, the sharing/publishing control plane
-  (§10.1): `CreateFolderShare`, `PublishNote`, `DeleteShare`, `AddRecipient`,
-  `Respond`, `Leave`, `RemoveShareUser`, `SharesFor`, `Recipients`,
-  `IncomingInvitations`, `ShareInfoByJopID`, `PublicNoteShare`,
-  `PublicKeyForEmail`.
+- **`shares.go`** (Round 2, extended in Round 3) — `Shares`, the
+  sharing/publishing control plane (§10.1): `CreateFolderShare` (Round 3: now
+  takes and persists a `masterKeyID`, idempotent-updating it on re-share, never
+  clobbering with an empty value), `PublishNote`, `DeleteShare`,
+  `AddRecipient` (persists the sealed `masterKey`), `Respond`, `Leave`,
+  `RemoveShareUser`, `SetRecipientMasterKey` (Round 3 — the owner-only re-seal
+  that stores a sealed key onto an existing recipient), `SharesFor`,
+  `Recipients`, `IncomingInvitations`, `ShareInfoByJopID`, `PublicNoteShare`,
+  and `PublicKeyForEmail` (Round 3: now returns a `RecipientPpk`
+  `{userID, ppkID, keySize, publicKey}` read from the recipient's `info.json`,
+  where `ppkID` is the ppk's own id — the earlier version handed back the
+  account id, which real clients then rejected when unsealing, §11.5).
 - **`sharesync.go`** (Round 2) — `ShareSync`, the fan-out reconciler (§9.3):
   `RunOnce`, `reconcileItem`, `checkForMissingUserItems`, `Schedule`,
   `Nudge()`.
@@ -810,11 +881,17 @@ differ between SQLite/Postgres/MySQL.
 - **`events.go`** — `POST /api/events` (only `syncStart`, else 404) and the
   dev-only `POST /api/debug` (`clearKeyValues` drops the user's locks via a
   far-future cutoff).
-- **`shares.go`** (Round 2) — the real `GET/POST /api/shares`,
-  `/api/shares/{id}`, `/api/shares/{id}/users`, `/api/share_users` and
-  `/api/users/{email}/public_key` handlers described in §2's endpoint table.
-  Thin: request parsing/JSON shaping only, all authorization and mutation
-  logic lives in `service.Shares` (§10.1) and `service.canWriteItem` (§9.2).
+- **`shares.go`** (Round 2, wire fixes in Round 3) — the real `GET/POST
+  /api/shares`, `/api/shares/{id}`, `/api/shares/{id}/users`,
+  `/api/share_users` and `/api/users/{email}/public_key` handlers described in
+  §2's endpoint table. Thin: request parsing/JSON shaping only, all
+  authorization and mutation logic lives in `service.Shares` (§10.1) and
+  `service.canWriteItem` (§9.2). Round 3 corrected two wire bugs that made
+  real clients unable to use encrypted shares: `POST /api/shares` now accepts
+  and persists `master_key_id` (and `toShareJSON` echoes it back), and
+  `handleUserPublicKey` returns the recipient's **ppk** `{id, keySize,
+  publicKey}` — the ppk's own id, not the account id it previously returned
+  (which clients then rejected when unsealing, §11.5).
 - **`limiter.go`** — Per-IP fixed-window login limiter, now resolving the
   client IP through `clientip.Trust` (§13.6) instead of raw header
   precedence. `newLoginLimiter(max, window)` genuinely uses both arguments
@@ -873,12 +950,23 @@ record change rows and sync to Joplin apps like any other client.
   (`handleAdminSettings`/`handleAdminSettingSet`, §13.1), the database health
   page (`handleAdminDatabase`/`handleAdminDatabaseMigrate`), and the audit
   log viewer (`handleAdminAudit`, keyset-paginated by `before` id, §13.5).
-- **`shares.go`** (Round 2) — the web-form share/publish handlers
-  (`handleNotebookShare`, `handleShareInvite`, `handleShareUnshare`,
+- **`shares.go`** (Round 2, extended in Round 3) — the web-form share/publish
+  handlers (`handleNotebookShare`, `handleShareInvite`, `handleShareUnshare`,
   `handleShareUserAccept/Reject/Leave/Remove`, `handleNotePublish`,
   `handleNoteUnpublish`); all redirect back with a flash message,
   authorization/state errors mapped by `shareError()` to friendly flashes.
   Thin wrapper over `service.Shares` (§10.1); all audit-record the action.
+  Round 3 additions: `handleShareUserSetMasterKey`
+  (`POST /share_users/{id}/master_key`, the owner "Send key" re-seal, audit
+  `share.reseal`); `folderMasterKeyID` reads a root folder's `master_key_id`
+  prop so a web-initiated share of an *unencrypted* E2EE folder carries its
+  key id like a client-created share (encrypted folders' tails aren't readable
+  server-side, so it yields `""` for them); `handleShareInvite` now accepts a
+  browser-sealed `master_key`, **refuses** an invite to an encrypted share
+  (`share.MasterKeyID != ""`) that arrives without one (the server backstop
+  behind the browser's own block), shape-checks any sealed key with
+  `validSealedOrReencryptedEntry`, and fires a best-effort
+  `sendShareInviteEmail` goroutine when SMTP is on.
 - **`public.go`** (Round 2) — the unauthenticated `/shares/{id}` publish page:
   not-found/expired/encrypted/locked/rendered states (§10.2), the
   password-unlock cookie (HMAC-SHA256 over `shareID‖PasswordHash`, keyed by a
@@ -904,6 +992,27 @@ record change rows and sync to Joplin apps like any other client.
   import described in §13.7: spools the upload to a private temp file, then
   calls the same `internal/jex.Import` the CLI uses, into the caller's own
   account only.
+- **`export.go`** (Round 3) — the web JEX export surface (§11.6):
+  `GET /export` (scope picker with a pre-flight item/encrypted count per
+  scope), `POST /export.jex` (server-streamed tar via `jex.ExportItems`, with
+  a per-user one-at-a-time guard `acquireExport`/`releaseExport` and a
+  `jex.export` audit record), plus the two browser-decrypted-export support
+  endpoints `GET /export/manifest` (the item list + the account's still-
+  encrypted master keys) and `GET /export/item` (raw bytes for one item, gated
+  by a strict `exportItemNameRe` name allowlist — a `.md` item, a
+  `.resource/<id>` blob, or exactly `info.json`). `scopeMetas` resolves the
+  `mine`/`shared`/`notebook` scope to metas via the `internal/jex` scope
+  helpers (§11.6). All reads are access-scoped to the caller.
+- **`e2ee_keys.go`** (Round 3) — the key-blind endpoints the browser-side
+  folder-share sealing uses (§11.5): `GET /e2ee/keys` (the caller's own ppk +
+  master keys, verbatim from their `info.json`), `GET /e2ee/recipient_key`
+  (a recipient's ppk, same shape as the sync API's `public_key`), and
+  `POST /e2ee/master_keys` (surgically upserts one ciphertext-shaped
+  master-key entry into the caller's *own* `info.json` through `items.Save` so
+  it syncs — never creating `info.json`). `validSealedOrReencryptedEntry`
+  shape-checks any entry the browser asks to store: a JSON object with a
+  plausible id, a known `encryption_method`, and JSON-object (never plaintext)
+  content.
 - **`limiter.go`** — A copy of the API's per-IP login limiter, duplicated
   (not imported) to keep the web package self-contained; also now resolves
   the client IP through `clientip.Trust` (§13.6) rather than raw headers.
@@ -911,7 +1020,8 @@ record change rows and sync to Joplin apps like any other client.
   EasyMDE + `site.css` + deferred `app.js`), plus `login`, `login_2fa`,
   `notebooks`, `note`, `note_edit`, `admin_users`, `admin_backup`,
   `admin_settings`, `admin_database`, `admin_audit`, `account`,
-  `twofa_codes`, `forgot`, `reset`, `import`, `error` — each composed with
+  `twofa_codes`, `forgot`, `reset`, `import`, `export` (Round 3 — the scope
+  picker and the browser decrypted-export panel), `error` — each composed with
   `layout.html` — and the deliberately **standalone**
   `public_share.html` (Round 2), which does *not* extend `layout.html` (no
   nav, no session, its own inline CSS) since it's served to unauthenticated
@@ -920,10 +1030,17 @@ record change rows and sync to Joplin apps like any other client.
   pre-sanitized `template.HTML`.
 - **`static/`** — `site.css`, `app.js` (progressive enhancement: confirm
   dialogs and upgrading the body textarea to EasyMDE; the UI works with JS
-  off), `app-e2ee.js` (Round 2 — the E2EE UI controller, §11.3), and the
-  vendored EasyMDE 2.20.0, `vendor/e2ee/noplin-e2ee.js` (Round 2, §11.1-11.2),
+  off), `app-e2ee.js` (Round 2 — the E2EE UI controller, §11.3), and the Round
+  3 controllers `app-share-e2ee.js` (the folder-share seal/re-seal/unseal flows,
+  §11.5) and `app-export-e2ee.js` (the browser decrypted-export panel, §11.6).
+  Vendored libraries: EasyMDE 2.20.0; `vendor/e2ee/noplin-e2ee.js` (Round 2,
+  §11.1-11.2, extended in Round 3 with `encryptMasterKeyContent` (method 8
+  KeyV1) and `decryptResourceBlob` (method 9 FileV1 + legacy)); the Round 3
+  `vendor/rsa/noplin-rsa.js` (a clean-room RSA/PPK implementation, §11.5) and
+  `vendor/tar/` (`noplin-tar.js`, a clean-room USTAR writer, and
+  `noplin-export-core.js`, the DOM-free export assembler, §11.6);
   `vendor/sjcl/` (legacy Joplin encryption-method decrypt support) and
-  `vendor/marked/` (client-side markdown rendering for decrypted E2EE notes)
+  `vendor/marked/` (client-side markdown rendering for decrypted E2EE notes) —
   so there's no runtime CDN dependency (CSP forbids external hosts).
 
 ### `internal/backup` — SQLite snapshots
@@ -956,12 +1073,29 @@ database's own backup tooling when not on SQLite. See README's
 
 ### `internal/jex` — JEX import/export
 
-- **`export.go`** — Streams a user's items as an uncompressed tar: each
-  serialized item as `<jop_id>.md` (verbatim bytes) and each resource's blob as
+- **`export.go`** — Streams items as an uncompressed tar: each serialized item
+  as `<jop_id>.md` (verbatim bytes) and each resource's blob as
   `resources/<jop_id>[.<file_extension>]`. A missing/unparseable resource blob
   is a warning, not a failure. `extRe` restricts the file-extension suffix to
   alphanumerics (defense in depth). Tar headers leave `Format` unset so
-  `archive/tar` picks the narrowest USTAR-compatible encoding.
+  `archive/tar` picks the narrowest USTAR-compatible encoding. **Round 3
+  refactor:** the core is now `ExportItems(ctx, q, userID, metas, w,
+  skipEncrypted)`, which packs a *caller-supplied* meta set and returns an
+  `*ExportStats{Warnings, EncryptedSkipped}` — so the web scoped export (§11.6)
+  can hand it a `mine`/`shared`/`notebook` subset and, with `skipEncrypted =
+  true`, have E2EE items omitted-and-counted rather than shipped as
+  undecryptable ciphertext. The whole-account CLI `Export` is now a thin
+  wrapper that lists every meta and calls `ExportItems`.
+- **`scope.go`** (Round 3) — the scope resolvers backing the web export
+  (§11.6): `OwnedMetas`/`SharedMetas` (partition the account's metas by whether
+  the user is the owner) and `SubtreeMetas(folderJopID)` — a BFS over
+  `jop_parent_id` (via `ItemMetasByJopParent`, a `visited` set plus a
+  `maxSubtreeDepth` cap guarding against cycles) that collects the folder and
+  its descendant folders/notes, then a resource pass (32-hex ids scanned out of
+  each note body, kept when they resolve to an accessible resource) and a tags
+  pass (note_tags whose `note_id` is in the subtree, plus the tags they
+  reference), deduped by jop id and deterministically ordered. All reads are
+  access-scoped to the caller.
 - **`import.go`** — Two-pass import. Pass 1 streams the tar once, buffering
   small `.md` entries in memory and spooling resource blobs to a temp dir (so a
   huge archive never sits fully in RAM). **Remapping rules:** every archive id
@@ -983,7 +1117,15 @@ database's own backup tooling when not on SQLite. See README's
 ## 5. Testing architecture
 
 Seven layers as of Round 2 (Round 1 had five), from pure unit tests up to
-real-client and multi-database end-to-end harnesses.
+real-client and multi-database end-to-end harnesses. Round 3 did not add a new
+layer so much as extend two of them: three more **browser conformance
+harnesses** (RSA/PPK sealing, the `jopItem` builder, and the decrypted JEX
+export) that, like the E2EE one, oracle Noplin's JS against the *real* Joplin
+libraries; and integration coverage for delta-with-items and encrypted
+sharing. A recurring principle across all of them is to verify against real
+Joplin output — the CLI's ciphertext, `@joplin/lib`'s `unserialize`,
+`node-rsa`'s sealing, the `joplin` CLI's own JEX import — rather than settling
+for self-consistency.
 
 **Unit tests (`go test ./...`).**
 - `internal/config/config_test.go` — defaults valid, file+env layering,
@@ -1012,6 +1154,16 @@ real-client and multi-database end-to-end harnesses.
   connection holds the DB open, rapid-gzip succession, and same-second unique
   naming (exercising `uniqueBase`). SQLite-only, per §4's `internal/backup`
   caveat.
+- `internal/jex/scope_test.go` (Round 3) — the export scope resolvers:
+  owned/shared partitioning and the notebook subtree walk (descendants,
+  referenced resources, tags, cycle guard); see §11.6.
+- `internal/serial/jopitem_test.go` (Round 3) — `BuildJopItem` field typing
+  and coercions, plus the `@joplin/lib` oracle test (below); see §2.4.
+- `internal/web/export_test.go`, `e2ee_keys_test.go`, `shares_test.go`,
+  `rsa_test.go`, `export_conformance_test.go` (Round 3) — the web export
+  handlers and scope gating, the key-blind e2ee key endpoints and
+  `validSealedOrReencryptedEntry` shape check, the encrypted-invite backstop,
+  and the Node-backed RSA/export conformance shells (§11.5-11.6).
 
 **Fixture-driven serialization tests (`internal/serial`).** The reverse-
 engineered format is pinned by eight hand-built fixtures in
@@ -1042,6 +1194,30 @@ Joplin's own primitive test vectors — not just self-consistency. Wired into
 catches a regression here as well as the standalone `make test-e2ee` target.
 No-ops without `node`. See §11.1.
 
+**RSA/PPK share-key conformance (Round 3, `testdata/rsa/`, `make test-rsa`).**
+`conformance.mjs` drives `vendor/rsa/noplin-rsa.js` plus the share-key
+additions in `vendor/e2ee/noplin-e2ee.js` against **`node-rsa`** (the library
+Joplin desktop/CLI use for PPK `RsaV1`) *and* **`@joplin/lib`**'s own crypto as
+oracles, in both directions — proving a key Noplin's browser seals is one a
+real client unseals, and vice versa. Wired into `internal/web/rsa_test.go`;
+needs `node` + the integration `node_modules`. See §11.5.
+
+**`jopItem` builder oracle (Round 3, `testdata/jopitem/`, `make test-jopitem`).**
+`oracle.mjs` boots the real Joplin 3.6.2 client (`@joplin/lib`) against
+in-memory SQLite and prints what `BaseItem.unserialize` returns for every
+`testdata/serialized/` fixture (golden files checked in). `internal/serial`'s
+`TestBuildJopItemOracleNode` consumes it and asserts `serial.BuildJopItem`
+reproduces the same value **types and values** — the check that keeps
+delta-with-items (§2.4) wire-safe. See §4's `jopitem.go`.
+
+**Browser decrypted-export conformance (Round 3, `testdata/export/`,
+`make test-export-js`).** `conformance.mjs` builds an in-memory account fixture
+(including a method-9/FileV1 resource blob), packs a `.jex` with the same
+`vendor/tar` core the browser uses (decrypting via `noplin-e2ee.js`), and
+asserts the archive extracts with the **system `tar`** with byte-exact
+decrypted contents and — the strongest check — **imports into the real
+`joplin` CLI** when present. See §11.6.
+
 **Integration harness with the real Joplin CLI (`integration/`, build tag
 `integration`, `make integration`).** `harness.go` builds the real `noplin`
 binary once per run, starts `noplin serve` on a free port with a temp
@@ -1069,6 +1245,11 @@ proves:
   web UI and the CLI's own error handling) asserted to fail with **403
   `isReadOnly`**; plus unsharing and its propagation. `TestPublishNoteHTTP`:
   publishing via the API and fetching `GET /api/shares/{id}` unauthenticated.
+- `deltaitems_test.go` (Round 3) — proves the delta-with-items sync
+  optimization (§2.4) against the real CLI: with `feature.delta_with_items` on,
+  a fresh sync makes **zero** per-item content GETs; with it off it falls back
+  cleanly to per-item fetches; and an E2EE item rides through inline and still
+  decrypts on the client either way.
 
 ### Testing layers at a glance
 
@@ -1079,17 +1260,21 @@ proves:
 | Protocol conformance | `internal/api/api_test.go` | Wire behavior, status codes, frozen error codes |
 | Multi-backend conformance | `internal/store/storetest` + `sqldb/conformance_test.go` | Identical store behavior across SQLite/Postgres/MySQL, incl. `WriteTx` retry |
 | E2EE crypto conformance | `testdata/e2ee/`, `make test-e2ee` | Browser crypto matches real Joplin CLI ciphertext |
+| RSA/PPK conformance | `testdata/rsa/`, `make test-rsa` | Browser share-key sealing matches node-rsa / `@joplin/lib`, both directions |
+| jopItem oracle | `testdata/jopitem/`, `make test-jopitem` | `BuildJopItem` matches the real client's `unserialize` (delta-with-items) |
+| Export conformance | `testdata/export/`, `make test-export-js` | Browser-built `.jex` extracts with system tar and imports into the real joplin CLI |
 | Fuzz | `serial.FuzzParseProps` | Untrusted-input crash-freedom |
-| Integration | `integration/` (real joplin CLI) | Real clients sync; web UI, JEX, and sharing interop |
+| Integration | `integration/` (real joplin CLI) | Real clients sync; web UI, JEX, sharing, and delta-with-items interop |
 
 ---
 
 ## 6. Extension points
 
-Three of Round 1's four listed extension points shipped in Round 2; they're
-summarized here with a pointer to the new section that documents them, so the
-original seam description isn't lost. One point remains open, plus two new
-ones surfaced by Round 2 itself.
+Three of Round 1's four listed extension points shipped in Round 2, and the
+three seams Round 2 left open (the `jopItem` delta optimization, client-side
+E2EE key sealing for folder shares, and share-invitation email) **all shipped
+in Round 3**. They're summarized here with a pointer to the section that
+documents each, so the original seam description isn't lost.
 
 **Additional database backends — shipped (§8).** The `store.Store`/`store.Q`
 seam described here in Round 1 is exactly how PostgreSQL and MySQL/MariaDB
@@ -1114,32 +1299,28 @@ editor still refuses encrypted notes (unchanged, permanent), but a parallel
 `/notes/{id}/raw` path now lets the browser decrypt/re-encrypt E2EE notes
 locally via WebCrypto, with the server remaining key-blind throughout.
 
-**`jopItem` delta optimization — still open.** `DeltaItem` intentionally
-omits the serialized item body today (`delta.go`). Implementing the
-delta-with-items capability — inlining item content in the delta response so
-clients skip a per-item content GET — is a bounded optimization: populate
-`jopItem` and advertise the capability, at the cost of larger delta pages.
-The comment in `delta.go` marks exactly where and why it's currently
-withheld.
+**`jopItem` delta optimization — shipped (§2.4).** `DeltaItem.JopItem`
+now inlines each changed item's content when `feature.delta_with_items` is on,
+built by `serial.BuildJopItem` to match the client's own `unserialize` output
+byte-for-byte, with a per-page key-presence contract and a byte-budgeted
+prefix-truncation loop that preserves cursor semantics. A fresh CLI sync makes
+zero per-item content GETs with it on and falls back cleanly with it off
+(`integration/deltaitems_test.go`).
 
-**Client-side E2EE key sealing for shared folders — partially open.** The
-schema and API already carry the headroom: `share_users.master_key` is meant
-to hold the folder's E2EE master key sealed (encrypted) to each recipient's
-public key, and `GET /api/users/{email}/public_key` exists precisely to fetch
-that public key client-side. But the web invite form (`internal/web/shares.go`)
-currently always submits an empty `master_key` — the browser-side sealing
-step itself was never wired up. Unencrypted folder sharing is unaffected and
-fully server-enforced (§10); sharing an **encrypted** folder today grants
-access to the ciphertext but not (through this path) to a wrapped copy of its
-key. Building this out means adding a client-side "seal this key to that
-public key" step to the invite flow's JS, symmetrical to the existing E2EE
-decrypt/encrypt engine (§11).
+**Client-side E2EE key sealing for shared folders — shipped (§11.5).**
+`share_users.master_key` is now populated end to end: the owner's browser
+(`app-share-e2ee.js`) seals the folder's master key to the recipient's ppk
+(clean-room `vendor/rsa/noplin-rsa.js`) at invite time, an owner "Send key"
+button re-seals for recipients missing a key, and the recipient's browser
+unseals it and re-encrypts it under their own master password on accept. The
+two wire bugs that had blocked this — `public_key` returning the account id and
+`POST /api/shares` dropping `master_key_id` — were fixed in the same round. The
+server stays key-blind throughout.
 
-**Share-invitation email — open, small.** `email.SendShareInvite`
-(`internal/email/messages.go`) is fully implemented and tested but not called
-from anywhere — the share-invite handler doesn't yet know the invitee's email
-at the point it would need to send it. Wiring it up (now that SMTP exists at
-all, per §12) is a small, self-contained follow-up.
+**Share-invitation email — shipped (§12.6).** `email.SendShareInvite` is now
+called from `handleShareInvite` (`internal/web/shares.go`) as a best-effort
+async goroutine when SMTP is enabled, carrying the folder title and an accept
+URL, and never failing the invitation.
 
 ---
 
@@ -1412,24 +1593,32 @@ don't cause it to loop forever reconciling itself).
 Exported surface:
 
 ```go
-CreateFolderShare(ctx, owner, folderJopID) (*model.Share, error)
+CreateFolderShare(ctx, owner, folderJopID, masterKeyID string) (*model.Share, error)
 PublishNote(ctx, owner, noteJopID, password string, expiresTime int64) (*model.Share, error)
 DeleteShare(ctx, owner, shareID) error
 AddRecipient(ctx, owner, shareID, email string, canWrite bool, masterKey string) (*model.ShareUser, error)
 Respond(ctx, user, shareUserID string, accept bool) error
 Leave(ctx, user, shareUserID string) error
 RemoveShareUser(ctx, requester, shareUserID string) error
+SetRecipientMasterKey(ctx, owner, shareUserID, masterKey string) error
 SharesFor(ctx, owner) ([]model.Share, error)
 Recipients(ctx, owner, shareID) ([]ShareUserView, error)
 IncomingInvitations(ctx, user) ([]InvitationView, error)
 ShareInfoByJopID(ctx, owner, jopID) (*ShareInfo, error)
 PublicNoteShare(ctx, shareID) (*model.Share, error)
-PublicKeyForEmail(ctx, email) (userID, publicKey string, err error)
+PublicKeyForEmail(ctx, email) (RecipientPpk, error)
 ```
 
 Notable behavior: `CreateFolderShare` only accepts a **root** folder
 (`JopParentID == ""`) and is idempotent (resharing returns the existing
-share). `PublishNote` only accepts notes, bcrypt-hashes a non-empty password
+share); Round 3 added the `masterKeyID` parameter — a re-share with a non-empty
+value that differs updates the stored id, but an empty value never clobbers a
+previously stored one (§3.9). `SetRecipientMasterKey` (Round 3, owner-only)
+stores a browser-sealed folder key onto an existing recipient membership,
+backing the "Send key" re-seal (§11.5); `PublicKeyForEmail` now returns a
+`RecipientPpk` carrying the recipient's *ppk* id (not the account id) so a
+sealed key the client can actually unseal is produced. `PublishNote` only
+accepts notes, bcrypt-hashes a non-empty password
 (cost 12, same as the account password hash), and is idempotent per note
 (republishing updates password/expiry on the existing row rather than
 creating a second one). `DeleteShare` on a folder share walks every accepted
@@ -1591,6 +1780,107 @@ long as it stays encrypted, full stop. `TestEncryptedPublishGraceful` pins
 this: publish succeeds server-side, the public page never leaks ciphertext
 or errors, it just declines to render.
 
+### 11.5 Browser-side E2EE key sealing for folder shares (Round 3)
+
+Sharing an **encrypted** notebook requires wrapping the folder's E2EE master
+key to each recipient so their clients can read it — and doing so without the
+server ever seeing the plaintext key. Round 3 implements this end to end in the
+browser (`internal/web/static/app-share-e2ee.js`), on top of two clean-room JS
+primitives and three key-blind endpoints (`internal/web/e2ee_keys.go`, §4):
+
+- **RSA/PPK crypto** — `vendor/rsa/noplin-rsa.js` is an independently written
+  implementation of Joplin's PPK `RsaV1` format (PKCS#1/SPKI/PKCS#8 PEM import,
+  BigInt RSAES-PKCS1-v1_5, node-rsa-compatible multi-block). Its header
+  documents the deliberate trade-off that it is **not** constant-time: this
+  runs only in the folder owner's / recipient's own browser against their own
+  keys, with no remote decryption oracle, so the timing channel a server-side
+  RSA would expose doesn't exist here. `noplin-e2ee.js` gained
+  `encryptMasterKeyContent` (method 8 / KeyV1, to re-encrypt an unsealed key
+  under a master password) and `decryptResourceBlob` (method 9 / FileV1 +
+  legacy).
+- **Endpoints (all key-blind):** `GET /e2ee/keys` (the caller's own ppk +
+  master keys, verbatim from `info.json`), `GET /e2ee/recipient_key?email=`
+  (a recipient's ppk), and `POST /e2ee/master_keys` (upserts one
+  ciphertext-shaped entry into the caller's *own* `info.json` through
+  `items.Save` so it syncs; never creates `info.json`). The owner re-seal is
+  `POST /share_users/{id}/master_key` (audit `share.reseal`).
+
+**The three flows** (`app-share-e2ee.js`), all keeping the server key-blind:
+
+1. **Invite (owner).** The owner's browser fetches the folder's own master key
+   (`GET /e2ee/keys`), decrypts it with the owner's master password, fetches
+   the recipient's ppk (`GET /e2ee/recipient_key`), RSA-seals the key to it,
+   and submits the sealed blob with the invite. It blocks with a clear error if
+   the recipient has no ppk or a non-`RsaV1` key. The server backstops this:
+   an invite to an encrypted share (`share.MasterKeyID != ""`) that arrives
+   with no sealed key is **refused** (`handleShareInvite`), so a recipient can
+   never end up able to sync the folder but not read it.
+2. **Re-seal / "Send key" (owner).** For a recipient whose membership has an
+   empty sealed key (e.g. an invite created before sealing existed), the owner
+   sees a **Send key** button that runs the same sealing and stores the result
+   via `SetRecipientMasterKey`.
+3. **Accept (recipient).** On accept, the recipient's browser decrypts their
+   own ppk private key with their master password, unseals the received folder
+   key, **re-encrypts it under their own master password** (method 8 / KeyV1)
+   and installs it into their `info.json` (`POST /e2ee/master_keys`) **before**
+   the accept is submitted — so every one of their synced devices, and the web
+   note viewer, can immediately read the shared notes.
+
+**Wire fixes this depended on.** Two Round-2 bugs would have made real clients
+unable to unseal: `GET /api/users/{email}/public_key` returned the *account*
+id rather than the ppk's own id (the client stamps that id into the sealed
+JSON as `ppkId` and rejects a mismatch on unseal), and `POST /api/shares`
+silently dropped `master_key_id`. Both are fixed (§2 endpoint table, the
+`internal/api/shares.go` and `service.Shares` per-file entries). The crypto is
+proven by `testdata/rsa/conformance.mjs` (`make test-rsa`) against **node-rsa
+and `@joplin/lib`** as oracles, in both directions (§5).
+
+**Known limitation:** the web UI can *use* an existing ppk but cannot
+*generate* one — a user who has never enabled E2EE in a Joplin client has no
+keypair to seal to or unseal with, and must run a Joplin client once first
+(§6).
+
+### 11.6 Web JEX export: scoped, server-streamed and browser-decrypted (Round 3)
+
+The web export (`internal/web/export.go`, gated by `feature.web_jex_export`)
+lets a user export their own notes to a `.jex` archive, choosing a **scope**
+resolved by the `internal/jex` scope helpers (§4's `scope.go`): `mine`
+(`OwnedMetas`), `shared` (`SharedMetas`), or a single `notebook`
+(`SubtreeMetas` — the folder's whole subtree plus referenced resources and
+tags, walked over `jop_parent_id` via `ItemMetasByJopParent`, which the
+Round-3 `0005` index backs). `GET /export` shows a scope picker with pre-flight
+item/encrypted counts; a per-user one-at-a-time guard
+(`acquireExport`/`releaseExport`) bounces a second concurrent export; every run
+records a `jex.export` audit row. Two export paths share the scope resolution:
+
+- **Server-streamed** (`POST /export.jex`) calls `jex.ExportItems(…,
+  skipEncrypted=true)` and streams the tar straight to the response. Because
+  the server is key-blind, any E2EE item is **skipped and counted**
+  (`ExportStats.EncryptedSkipped`) rather than written as undecryptable
+  ciphertext.
+- **Browser-decrypted** (E2EE accounts) keeps the server key-blind while still
+  producing a fully readable archive: `GET /export/manifest` returns the item
+  list plus the account's still-encrypted master keys; the browser fetches each
+  item's bytes from `GET /export/item` (a strict name allowlist —
+  `<32hex>.md`, `.resource/<id>`, or `info.json`), decrypts everything with the
+  master password using `noplin-e2ee.js`, and assembles a real USTAR `.jex`
+  entirely in JS. The stack is clean-room: `vendor/tar/noplin-tar.js` (a USTAR
+  *writer*), `vendor/tar/noplin-export-core.js` (the DOM-free assembler) and
+  `app-export-e2ee.js` (the page controller), which downloads the finished
+  archive as a `Blob`. A per-item decrypt failure becomes a warning, not a
+  whole-export failure.
+
+  **Memory note:** the browser path builds the **entire archive in RAM** before
+  the download begins, so a very large encrypted account is bounded by browser
+  memory; the CLI `noplin export` streams to disk without that ceiling (but
+  can't decrypt E2EE items).
+
+This is proven by `testdata/export/conformance.mjs` (`make test-export-js`):
+it packs a JEX with the same core the browser uses and asserts the archive
+extracts with the **system `tar`** with byte-exact decrypted contents, and —
+the strongest check — **imports into the real `joplin` CLI** when it's present
+(§5).
+
 ---
 
 ## 12. Two-factor authentication, email, and password reset
@@ -1677,8 +1967,11 @@ connection strategy at `dial` time: `"tls"` — implicit/full TLS from connect
 (port 465-style); `"starttls"` (default) — plain connect, then `STARTTLS`
 upgrade if the server advertises it, else continues in cleartext; `"none"` —
 cleartext throughout (trusted local relay only). A disabled sender's `Send`
-returns `ErrDisabled` immediately. Only `SendPasswordReset` is currently
-called anywhere; `SendShareInvite` exists and is tested but unwired (§6).
+returns `ErrDisabled` immediately. `SendPasswordReset` is called from the
+password-reset flow (§12.7); `SendShareInvite` is called from the folder-share
+invite handler (Round 3 — `internal/web/shares.go`'s `sendShareInviteEmail`,
+fired as a best-effort async goroutine when SMTP is enabled, carrying the
+folder title and an accept URL and never failing the invite; §11.5).
 
 ### 12.7 Password reset flow
 
@@ -1713,9 +2006,11 @@ process-wide within a few seconds even across multiple `noplin serve`
 instances sharing one external database. A transient store error during
 `reload` preserves the last-known cache rather than reverting to defaults
 ("a transient DB blip never flips a feature" — package comment). The
-complete key set (seven keys, no others exist):
+complete key set (nine keys, no others exist):
 `feature.smtp`, `feature.twofa`, `feature.publishing`,
-`feature.folder_sharing`, `feature.web_jex_import`, `feature.metrics`,
+`feature.folder_sharing`, `feature.web_jex_import`, `feature.web_jex_export`
+(Round 3), `feature.delta_with_items` (Round 3 — the delta-with-items kill
+switch, §2.4), `feature.metrics`,
 `quota.default_max_total_size`. `internal/web/admin_platform.go`'s
 `handleAdminSettings`/`handleAdminSettingSet` are the only writers, and
 record `audit.SettingsChange`/`audit.QuotaChange`.
@@ -1835,7 +2130,7 @@ reverse-proxy deployment, so an operator must set one mode or the other (see
 login rate limiters (`internal/api/limiter.go`, `internal/web/limiter.go`)
 and the audit log's `ip` field.
 
-### 13.7 Web JEX import
+### 13.7 Web JEX import and export
 
 `GET/POST /import` (`internal/web/import.go`), gated by the live
 `feature.web_jex_import` setting, calls the **identical**
@@ -1848,10 +2143,15 @@ import always targets the **currently logged-in user's own account** (no
 private (`0600`) temp file rather than held fully in memory. Size is capped
 by `jex.max_import_bytes` via the same `MaxBytesReader` mechanism `ServeHTTP`
 applies to every other web route (§ Security notes), just with a larger,
-route-specific limit. There is no `/export` web route — export stays
-CLI-only, since it can target *any* account (an operator capability, not a
-self-service one) and streams a potentially large archive better suited to a
-CLI/cron context.
+route-specific limit.
+
+**Web export** (Round 3) is the mirror of import, but scoped rather than
+whole-account: `GET/POST /export` plus the browser-support endpoints, gated by
+`feature.web_jex_export`, in `internal/web/export.go` — see §11.6 for the full
+flow (scope resolution, the server-streamed vs. browser-decrypted paths, and
+the per-user one-at-a-time guard). The CLI `noplin export` remains the tool for
+a whole-account, any-account operator export streamed to a file/stdout; the web
+export is self-service and scoped to the caller.
 
 ---
 
@@ -1862,8 +2162,10 @@ Round 1 review have since been fixed (login timing now compares against a
 real precomputed bcrypt hash; the limiter's dead parameter was removed;
 backups run on the reader pool so the single writer connection is never
 blocked). Round 2 fixed one more (item 5, below) and resolved the sharing/
-E2EE/multi-database gaps this document used to list as future work (§6). The
-rest are recorded for future attention:
+E2EE/multi-database gaps this document used to list as future work (§6), and
+Round 3 fixed item 8 (browser-side folder-share key sealing now populates
+`share_users.master_key` end to end — §11.5). The rest are recorded for future
+attention:
 
 1. **Two serial parsers with divergent leniency.** `serial.ParseProps`
    (upload path) rejects keys containing whitespace and splits strictly on the
@@ -1903,9 +2205,22 @@ rest are recorded for future attention:
    constant exists (§13.5) but the setup wizard doesn't call
    `audit.Record` on completion — a first-run database setup leaves no audit
    trail, unlike every other admin-facing action in Round 2.
-8. **Web folder-share invites always seal an empty `master_key`.** The
+8. **Browser-side folder-share key sealing — fixed in Round 3.** The
    `share_users.master_key`/`GET /api/users/{email}/public_key` plumbing for
-   wrapping an E2EE folder key to a recipient exists end-to-end in the schema
-   and API, but the web invite form never populates it client-side (§6, §10.1)
-   — unencrypted folder sharing is unaffected, but an encrypted folder's key
-   isn't currently sealed to new recipients through this flow.
+   wrapping an E2EE folder key to a recipient is now driven end to end by
+   `app-share-e2ee.js` (seal on invite, owner re-seal, recipient unseal on
+   accept), and the two wire bugs that had made it unusable by real clients
+   (`public_key` returning the account id, `POST /api/shares` dropping
+   `master_key_id`) were fixed alongside it. See §11.5. The one remaining
+   limitation is that the web UI can *use* existing ppk keys but cannot
+   *generate* a keypair — a user with no E2EE keys must run a Joplin client
+   once first.
+9. **`internal/serial`'s legacy timestamp-typing claim was wrong.** Older
+   `testdata/FORMAT.md` / `EXPECTED.json` text said the four ISO timestamp
+   fields come out of `BaseItem.unserialize` as strings; the pinned 3.6.2
+   client actually yields numbers (those columns are INT). Round 3 corrected
+   the spec and `serial.BuildJopItem` implements the number typing, verified
+   live against `@joplin/lib` (§4's `jopitem.go`, §5's oracle). Noted because
+   it's exactly the kind of spec drift a wire-compatibility change can hinge
+   on — an item that decodes to the wrong value type would silently corrupt a
+   delta-with-items client.

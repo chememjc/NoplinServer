@@ -35,8 +35,15 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
   databases. See [Admin dashboard](#admin-dashboard) and
   [Metrics](#metrics).
 - **JEX export/import** of a whole account from the command line, plus
-  self-service import from the web UI.
+  self-service import *and* export from the web UI — including a browser-side
+  decrypted export for E2EE accounts that assembles the archive entirely in
+  your browser, so the server stays key-blind. See [Web JEX
+  import/export](#web-jex-importexport).
 - **Built-in backup scheduler** with retention and optional gzip.
+- **Faster sync (delta-with-items).** The sync change feed can inline each
+  changed item's content, so an up-to-date client skips the per-item content
+  downloads a plain delta would require. On by default, with an admin kill
+  switch. See [Sync performance](#sync-performance).
 
 For internal design and architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -98,8 +105,12 @@ Noplin Server itself is released under the **MIT License** (see
   binary without the local toolchain, pass it in: `make build GO=/path/to/go`.
 - **Integration tests only:** `node`/`npm`, used to install the official
   `joplin` CLI as a test client, and also used (optionally) to run the browser
-  E2EE crypto conformance suite (`make test-e2ee`) against real Joplin
-  ciphertext fixtures — it no-ops if `node` isn't installed.
+  crypto/format conformance suites — E2EE decrypt (`make test-e2ee`), RSA/PPK
+  share-key sealing (`make test-rsa`), the delta-with-items `jopItem` builder
+  (`make test-jopitem`), and the browser decrypted JEX export
+  (`make test-export-js`) — against real Joplin fixtures and, where relevant,
+  the real `@joplin/lib`/`node-rsa`/`joplin` CLI as oracles. All of them no-op
+  if `node` isn't installed.
 - **PostgreSQL/MySQL conformance tests only:** `docker`, used by `make test-pg`
   / `make test-mysql` to spin up a throwaway `postgres:16` / `mariadb:11`
   container. Both targets no-op if `docker` isn't installed, so `make test`
@@ -216,11 +227,14 @@ With the default `[db] driver = "sqlite"`, the database file is always
 external server instead — see [Multi-database
 support](#multi-database-support).
 
-Six of the settings below (the `[features]` block, plus
-`quota.default_max_total_size`) are only *defaults*: an admin can override
-each one live from the web UI's [admin dashboard](#admin-dashboard), and a
-stored override wins over the config default without a restart. Everything
-else is fixed at process start.
+Eight of the settings below (the `[features]` block — publishing, folder
+sharing, web JEX import, web JEX export, and delta-with-items — plus
+`metrics.enabled`, `twofa.enabled`, and `quota.default_max_total_size`) are
+only *defaults*: an admin can override each one live from the web UI's [admin
+dashboard](#admin-dashboard), and a stored override wins over the config
+default without a restart. (`smtp.enabled` also has a live `feature.smtp`
+mirror, but it's informational — sending still needs a configured host.)
+Everything else is fixed at process start.
 
 | Option | Env override | Default | Meaning |
 | --- | --- | --- | --- |
@@ -234,6 +248,7 @@ else is fixed at process start.
 | `session_ttl_hours` | `NOPLIN_SESSION_TTL_HOURS` | `12` | Session lifetime (API + web). Must be positive. |
 | `lock_ttl_seconds` | `NOPLIN_LOCK_TTL_SECONDS` | `180` | Sync-lock TTL. Must be positive. |
 | `delta_limit` | `NOPLIN_DELTA_LIMIT` | `200` | Max changes per delta page. Must be positive. |
+| `delta_max_response_bytes` | `NOPLIN_DELTA_MAX_RESPONSE_BYTES` | `4194304` (4 MiB) | Per-page byte budget for the inlined item content when [delta-with-items](#sync-performance) is on; an over-budget page is truncated in memory and the client paginates. Must be positive. No effect when delta-with-items is off. |
 | `change_ttl_days` | `NOPLIN_CHANGE_TTL_DAYS` | `180` | Change-log retention in days. Must be positive. |
 | `secret_key` | `NOPLIN_SECRET_KEY` | *(empty)* | Seeds the server key that encrypts TOTP secrets at rest and the setup wizard's `bootstrap.json.enc`. Empty = a random key is generated once and persisted to `<data_dir>/secret.key` (mode 0600); a non-empty value is SHA-256-stretched into the same 32-byte key deterministically, which lets you fix the key across redeploys/restores instead of relying on the generated file. Keep it secret; losing it makes stored TOTP secrets and the bootstrap file undecryptable. |
 | `[web] enabled` | `NOPLIN_WEB_ENABLED` | `true` | Serve the web UI; when false only `/api` is served. |
@@ -248,7 +263,7 @@ else is fixed at process start.
 | `[db] max_conns` | `NOPLIN_DB_MAX_CONNS` | `20` | Connection pool size for `postgres`/`mysql` (ignored for `sqlite`, which always uses a fixed 1-writer/8-reader pool pair). Must be positive when a non-sqlite driver has a non-empty DSN. |
 | `[twofa] enabled` | `NOPLIN_TWOFA_ENABLED` | `true` | Admin-level "allow 2FA" switch (enrollment is still opt-in per user unless an admin sets `totp_required` on the account). See [Two-factor authentication](#two-factor-authentication-2fa). |
 | `[twofa] issuer` | `NOPLIN_TWOFA_ISSUER` | *(empty)* | Issuer label shown in authenticator apps. Empty = the `base_url` host (e.g. `notes.example.com`), falling back to `"Noplin"` if `base_url` doesn't parse. |
-| `[smtp] enabled` | `NOPLIN_SMTP_ENABLED` | `false` | Enable outbound email (currently used for password-reset links only). See [Email / SMTP](#email--smtp). |
+| `[smtp] enabled` | `NOPLIN_SMTP_ENABLED` | `false` | Enable outbound email (password-reset links and folder-share invitations). See [Email / SMTP](#email--smtp). |
 | `[smtp] host` | `NOPLIN_SMTP_HOST` | *(empty)* | SMTP server hostname. Required when `smtp.enabled`. |
 | `[smtp] port` | `NOPLIN_SMTP_PORT` | `587` | SMTP server port. Required positive when `smtp.enabled`. |
 | `[smtp] username` | `NOPLIN_SMTP_USERNAME` | *(empty)* | SMTP auth username (optional; unauthenticated relays leave this empty). |
@@ -258,6 +273,8 @@ else is fixed at process start.
 | `[features] publishing` | `NOPLIN_FEATURES_PUBLISHING` | `true` | Config default for note publishing. Overridable live in the admin dashboard. |
 | `[features] folder_sharing` | `NOPLIN_FEATURES_FOLDER_SHARING` | `true` | Config default for folder sharing. Overridable live. |
 | `[features] web_jex_import` | `NOPLIN_FEATURES_WEB_JEX_IMPORT` | `true` | Config default for the web UI's `/import` page. Overridable live. |
+| `[features] web_jex_export` | `NOPLIN_FEATURES_WEB_JEX_EXPORT` | `true` | Config default for the web UI's `/export` page (server-streamed and browser-decrypted JEX export). Overridable live. |
+| `[features] delta_with_items` | `NOPLIN_FEATURES_DELTA_WITH_ITEMS` | `true` | Config default for [delta-with-items](#sync-performance) (inlining item content in the sync change feed). Overridable live as `feature.delta_with_items` — the admin kill switch. |
 | `[metrics] enabled` | `NOPLIN_METRICS_ENABLED` | `false` | Config default for serving `GET /metrics`. Overridable live. See [Metrics](#metrics). |
 | `[metrics] listen` | `NOPLIN_METRICS_LISTEN` | `127.0.0.1:9101` | Bind address for the **separate** metrics listener — never served on the main app port. |
 | `[metrics] token` | `NOPLIN_METRICS_TOKEN` | *(empty)* | Optional bearer token; when set, `/metrics` requires `Authorization: Bearer <token>`. |
@@ -528,9 +545,10 @@ noplin import --config /etc/noplin/config.toml \
 Import reports counts of folders, notes, resources/blobs, tags, and note-tags,
 plus anything skipped. `--email` lets an operator target *any* account.
 
-**Web JEX import** is also available (self-service, into your *own* account
-only): see [Web JEX import/export](#web-jex-importexport). CLI `export` has
-no web equivalent — exporting is still CLI-only.
+**Web JEX import and export** are also available (self-service, scoped to
+your *own* account): see [Web JEX import/export](#web-jex-importexport). The
+CLI `export` here differs in that it can target *any* account (an operator
+capability) and always exports the whole account.
 
 ### version
 
@@ -568,8 +586,9 @@ The UI lets you:
   see [Sharing & publishing](#sharing--publishing).
 - Enroll in **TOTP two-factor authentication** from your account page — see
   [Two-factor authentication](#two-factor-authentication-2fa).
-- Import a `.jex` archive into your own account — see [Web JEX
-  import/export](#web-jex-importexport).
+- Import a `.jex` archive into your own account, and export your notes to a
+  `.jex` archive (choose a scope; E2EE accounts can decrypt in the browser) —
+  see [Web JEX import/export](#web-jex-importexport).
 - **Admin only:** manage users (create, enable/disable, reset password, set a
   per-user storage quota, reset/require 2FA), run a backup on demand ("backup
   now"), toggle feature settings, inspect database health, and browse the
@@ -594,13 +613,36 @@ shared directly) with another Noplin user on the same server:
    (idempotent — sharing an already-shared folder returns the existing
    share).
 2. **Invite** a recipient by email, choosing **read-write** or **read-only**
-   access.
+   access. When SMTP is configured the recipient also gets a notification
+   email (see [Email / SMTP](#email--smtp)); the invite never fails if the
+   email can't be sent.
 3. The recipient sees the invitation under "Shared with you" on their
    `/notebooks` page and **accepts** or **rejects** it. Accepting grants them
    access to every note currently in the folder (and, going forward, every
    note added to it); rejecting or later **leaving** revokes it again.
 4. The owner can **remove** a recipient, or **unshare** the whole folder,
    at any time.
+
+**Sharing an E2EE-encrypted notebook seals its key in your browser.** If the
+notebook is end-to-end encrypted, inviting a recipient also wraps the
+folder's master key to that recipient's public key entirely client-side (the
+server never sees the plaintext key). This requires JavaScript, a [secure
+context](#browser-e2ee), and that the recipient already has E2EE keys — the
+invite is blocked with a clear message otherwise (a server-side backstop also
+refuses an encrypted-share invite that arrives without a sealed key). When the
+recipient **accepts**, their browser unseals the folder key with their own
+E2EE master password, re-encrypts it under that password, and installs it into
+their account's sync metadata *before* accepting — so all their Joplin devices
+(and the web note viewer) can read the shared notes. For invitations created
+before a key was sealed (or if sealing was skipped), the owner sees a **Send
+key** button next to that recipient to seal and deliver the key after the
+fact.
+
+> **Note:** the web UI can *use* existing E2EE keys but cannot **generate** a
+> keypair. A recipient (or owner) who has never enabled encryption in a Joplin
+> desktop/mobile/CLI client has no public key to seal to; they must run a
+> Joplin client once to create their keys before an encrypted notebook can be
+> shared with them.
 
 **Read-only is server-enforced, not just hidden in the UI.** A read-only
 recipient's attempt to save or delete a shared note — whether from the web UI
@@ -761,7 +803,7 @@ never in plaintext, and shown to the user only once at enrollment time.
 
 ## Email / SMTP
 
-Outbound email (currently used for **password-reset links only**) is
+Outbound email (**password-reset links** and **folder-share invitations**) is
 disabled by default. Configure it under `[smtp]`:
 
 ```toml
@@ -791,6 +833,13 @@ oracle), the reset link is single-use and expires after **one hour**, and
 completing a reset invalidates every other session (web and API) on the
 account.
 
+When SMTP is enabled, inviting a recipient to a shared folder (see [Sharing &
+publishing](#sharing--publishing)) also sends them a notification email with
+the notebook title and a link to their `/notebooks` page. This is
+**best-effort and asynchronous**: it never blocks or fails the invitation, so
+a misconfigured or unreachable mailer only means the recipient doesn't get an
+email — the in-app invitation still appears under "Shared with you".
+
 ## Admin dashboard
 
 Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
@@ -798,11 +847,12 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
 - **Users** (`/admin/users`) — create/enable/disable/reset-password, plus
   Round 2 additions: set a per-user storage quota, and reset/require 2FA (see
   [Two-factor authentication](#two-factor-authentication-2fa)).
-- **Settings** (`/admin/settings`) — live toggles for the six
+- **Settings** (`/admin/settings`) — live toggles for the eight
   `[features]`/`[metrics]`/`[quota]` settings listed in the [Configuration
-  reference](#configuration): publishing, folder sharing, web JEX import,
-  metrics, SMTP (reflects `smtp.enabled`, informational — SMTP still needs a
-  configured host to actually send), TOTP 2FA, and the default storage quota.
+  reference](#configuration): publishing, folder sharing, web JEX import, web
+  JEX export, delta-with-items, metrics, SMTP (reflects `smtp.enabled`,
+  informational — SMTP still needs a configured host to actually send), TOTP
+  2FA, and the default storage quota.
   Each row shows the **effective** value and its **source** ("db" if an admin
   override exists, else "default" from `config.toml`), with a one-click
   "reset to default" to remove the override. Changes take effect for all
@@ -816,9 +866,9 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
 - **Audit log** (`/admin/audit`) — a paginated, filterable
   (by actor / action) log of security-relevant events: logins
   (success/failure), logouts, 2FA enroll/disable/admin-reset/admin-require,
-  share create/invite/accept/reject/unshare, publish/unpublish, user
+  share create/invite/accept/reject/unshare/re-seal, publish/unpublish, user
   create/disable/enable/password-reset, settings/quota changes, migrations
-  run, and JEX imports. Every row records actor, action, target, a short
+  run, and JEX imports/exports. Every row records actor, action, target, a short
   detail string, client IP, and timestamp.
 
 ### Per-user quotas
@@ -874,6 +924,35 @@ instance needs either an SSH tunnel, a firewalled internal network path, or
 `metrics.listen` changed to a non-loopback address (in which case set
 `metrics.token` — the endpoint has no other access control).
 
+## Sync performance
+
+### Delta-with-items
+
+When a Joplin client syncs, it first pulls a **delta** (the list of changed
+items) and then downloads each changed item's content one request at a time.
+Noplin can collapse that second step: with **delta-with-items** enabled, every
+entry in a delta page carries the changed item's parsed content inline
+(`jopItem`), so an up-to-date client applies the page directly and issues
+**zero** per-item content downloads. A client that doesn't understand the
+capability is unaffected — the feature only inlines content when the client
+opts in, and a plain delta is served otherwise. End-to-end-encrypted items
+ride through inline exactly like any other content and are decrypted on the
+client as usual; the server never reads them.
+
+This is **on by default**. Because inlining content makes delta pages larger,
+each page is held to a byte budget (`delta_max_response_bytes`, default 4
+MiB): a page that would exceed it is truncated and the client simply paginates,
+so cursor/resume semantics are unchanged (a single oversized item still ships,
+since the client would have had to download it anyway).
+
+An admin can turn the whole optimization off live from **Admin → Settings**
+(the `feature.delta_with_items` kill switch) without a restart; the config
+default is `features.delta_with_items` and the env override is
+`NOPLIN_FEATURES_DELTA_WITH_ITEMS` (see [Configuration](#configuration)). It is
+verified against the official `joplin` CLI 3.6.2 in the integration suite: a
+fresh sync makes no per-item content GETs with it on, falls back cleanly with
+it off, and E2EE items sync and decrypt either way.
+
 ## Web JEX import/export
 
 Any logged-in user can import a `.jex` archive into their **own** account
@@ -885,9 +964,42 @@ remapping (always additive, safe to re-run), same folders → resources →
 notes → tags → note-tags ordering, same per-type result summary. Every
 import (success or failure) is recorded in the [audit log](#admin-dashboard).
 
-**Export remains CLI-only** (`noplin export`, which — unlike web import — can
-target *any* account, not just the caller's own). There is no `/export` web
-route.
+### Web export
+
+Any logged-in user can also **export** their notes to a `.jex` archive from
+**Export** in the web UI (`GET /export`), gated by the live-toggleable
+`feature.web_jex_export` setting. The page first shows pre-flight item counts,
+then you choose a **scope**:
+
+- **My notes** — everything you own.
+- **Shared with me** — the items other users have shared into your account.
+- **A single notebook** — that notebook and everything under it (its whole
+  subtree of sub-notebooks and notes, plus the resources those notes link to
+  and the tags applied to them).
+
+Two export paths are offered:
+
+- **Server export** (`POST /export.jex`) streams the archive straight from the
+  server. Because the server is key-blind, any **E2EE-encrypted** item is
+  **skipped** and reported as a warning count — the server can't decrypt it,
+  so it can't put readable content in the archive.
+- **Browser decrypted export** (E2EE accounts) fetches the items and your
+  (still-encrypted) master keys, decrypts everything **in your browser** with
+  your E2EE master password, and assembles a real Joplin `.jex` archive
+  entirely client-side before downloading it — the server never sees a key or
+  any plaintext. Items that fail to decrypt become per-item warnings rather
+  than failing the whole export. This requires JavaScript and a [secure
+  context](#browser-e2ee).
+
+  > **Note:** the browser export builds the **entire archive in memory** before
+  > downloading it, so a very large account can be constrained by available
+  > browser RAM. For a whole-account operator export that streams to disk, use
+  > the CLI `noplin export` instead.
+
+Only one export per user runs at a time (a second concurrent request is
+bounced), and every export is recorded in the [audit log](#admin-dashboard).
+Unlike the web UI, the CLI `noplin export` can target *any* account and always
+streams the whole account to a file or stdout.
 
 ## Backups
 
@@ -952,6 +1064,9 @@ make integration   # end-to-end tests against the real joplin CLI
 make test-pg       # store conformance suite against a throwaway postgres:16 container
 make test-mysql    # store conformance suite against a throwaway mariadb:11 container
 make test-e2ee     # browser E2EE crypto conformance against real Joplin ciphertext
+make test-rsa      # browser RSA/PPK share-key crypto vs node-rsa + @joplin/lib oracles
+make test-jopitem  # delta-with-items jopItem builder vs the real @joplin/lib unserialize
+make test-export-js # browser decrypted-JEX-export stack: packs a JEX, extracts it with system tar, imports it into the real joplin CLI
 ```
 
 `make integration` installs the official `joplin` CLI (3.6.2) under
@@ -960,7 +1075,14 @@ real sync client against a **throwaway** Noplin instance in a temp directory. It
 requires `node`/`npm`. The harness only touches `t.TempDir()` and the
 `integration/` directory — it never reads or writes an existing Joplin profile
 or install on your machine. `make test-pg`/`make test-mysql` require `docker`
-and no-op without it; `make test-e2ee` requires `node` and no-ops without it.
+and no-op without it; the browser-crypto/format conformance targets
+(`make test-e2ee`, `test-rsa`, `test-jopitem`, `test-export-js`) require
+`node` and no-op without it (`test-rsa` and `test-jopitem` also use the
+`@joplin/lib`/`node-rsa` packages installed by `make integration`, and
+`test-export-js` additionally uses a system `tar` and the real `joplin` CLI
+when present). Note that the jopItem builder and browser E2EE/RSA/export
+crypto also run as ordinary `go test` cases, so `make test` already exercises
+them when `node` is available.
 
 ## Security notes
 
@@ -1013,30 +1135,31 @@ and no-op without it; `make test-e2ee` requires `node` and no-ops without it.
 
 ## Future directions
 
-These are recognised gaps / planned work, several of which have deliberate seams
-in the code:
+The larger items previously listed here have now shipped. Notebook sharing and
+note publishing, the additional storage backends (PostgreSQL, MySQL/MariaDB),
+and browser-side E2EE shipped earlier; this round added the
+[delta-with-items](#sync-performance) sync optimization, browser-side E2EE key
+sealing for [encrypted notebook shares](#sharing--publishing),
+[share-invitation email](#email--smtp), and [web JEX
+export](#web-jex-importexport) (server-streamed and browser-decrypted). See the
+respective sections above.
 
-- **Delta-with-items (`jopItem`) optimization.** The delta response
-  deliberately omits `jopItem` today, so clients fetch changed items
-  individually; including it would let clients skip per-item fetches.
-- **Client-side E2EE key sealing for folder shares.** `ShareUser.MasterKey`
-  (the E2EE folder key sealed to a recipient's public key) and the
-  `GET /api/users/{email}/public_key` lookup exist in the schema/API, but the
-  web UI's invite form currently always submits an empty `master_key` — full
-  browser-side key wrapping for shared *encrypted* folders is not yet wired
-  up (unencrypted folder sharing is fully implemented and server-enforced).
-  See [ARCHITECTURE.md](ARCHITECTURE.md).
-- **Share-invitation email.** `email.SendShareInvite` exists but isn't called
-  from the share-invite handler yet (only password-reset email is currently
-  sent); wiring it up is a small follow-up now that SMTP exists.
-- **Web-based JEX export.** Web import is implemented; export remains
-  CLI-only (`noplin export`).
+What remains are deliberate, honestly-scoped limitations rather than
+half-built seams:
 
-Everything else previously listed here — notebook sharing and note
-publishing, additional storage backends (PostgreSQL, MySQL/MariaDB), and
-browser-side E2EE — **shipped in this round**; see
-[Sharing & publishing](#sharing--publishing), [Multi-database
-support](#multi-database-support), and [Browser E2EE](#browser-e2ee).
+- **The web UI can use E2EE keys but cannot generate them.** There is no
+  browser flow to create a Joplin public/private keypair (ppk). A user who has
+  never turned on encryption in a Joplin desktop/mobile/CLI client has no key
+  to seal a shared notebook to (or to unseal one with), so they must run a
+  Joplin client once to create their keys first. Sealing and unsealing, once
+  keys exist, are fully implemented in the browser.
+- **Browser decrypted export builds the whole archive in memory.** The
+  client-side E2EE export (see [Web JEX
+  import/export](#web-jex-importexport)) assembles the entire `.jex` in browser
+  RAM before downloading, so a very large encrypted account can hit browser
+  memory limits. The CLI `noplin export` streams to disk and has no such
+  ceiling (but, being server-side, exports only what the server can read —
+  i.e. it can't decrypt E2EE items).
 
 ## License
 
