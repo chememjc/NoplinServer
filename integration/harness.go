@@ -102,6 +102,11 @@ type Harness struct {
 	BaseURL    string // "http://127.0.0.1:<port>"
 	StderrPath string // server stderr log, for debugging test failures
 
+	// ExtraConfig, when set before StartServer, is appended verbatim to the
+	// generated config.toml (after the [web] section — start it with a section
+	// header, e.g. "[features]\n...").
+	ExtraConfig string
+
 	cmd *exec.Cmd
 }
 
@@ -136,6 +141,7 @@ enabled = true
 # Tests talk plain HTTP to 127.0.0.1; Secure cookies would never be sent.
 secure_cookies = false
 `, addr, baseURL, dataDir)
+	cfgBody += h.ExtraConfig
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
 		t.Fatalf("write config.toml: %v", err)
 	}

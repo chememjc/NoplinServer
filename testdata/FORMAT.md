@@ -324,11 +324,11 @@ columns the target schema doesn't recognize.
 reverse in `BaseItem.unserialize_format`, `BaseItem.ts:424-451`)
 
 ### Timestamp fields
-Exactly these five prop names get special handling on both sides:
+These prop names get special handling: on serialize, five —
 `created_time`, `updated_time`, `sync_time`, `user_updated_time`,
 `user_created_time` (`sync_time` is a `BaseItem` concept, not itself a
-column on notes/folders/resources/tags/note_tags, but the list is shared
-code).
+column on notes/folders/resources/tags/note_tags); on unserialize, only
+the four without `sync_time` (3.6.2 `BaseItem.unserialize_format`).
 
 - **Serialize**: if the value is falsy (0, null, undefined, ''), the prop
   serializes to the **empty string** (not `"0"`, not a zero-date) — line
@@ -336,25 +336,24 @@ code).
   — i.e. exactly ISO-8601 UTC with millisecond precision and a literal
   trailing `Z`, e.g. `2023-11-14T22:13:20.000Z`. This is byte-identical to
   JavaScript's `new Date(ms).toISOString()`.
-- **Unserialize**: if falsy/missing, the prop becomes the **string**
-  `"0"` (not the number `0`!) — line 438. Otherwise
-  `moment(value, 'YYYY-MM-DDTHH:mm:ss.SSSZ').format('x')`, and `moment`'s
-  `'x'` format token returns **a string** of the millisecond Unix
-  timestamp, not a JS number (e.g. `"1700003600000"`, with quotes, is what
-  actually comes out of `BaseItem.unserialize()` for every timestamp
-  field). This is a very easy thing to get wrong in a reimplementation:
-  **timestamps stay as strings straight out of `unserialize()`** — they
-  only become real numbers later, when the caller runs the result through
-  `Model.filter()` (which does `parseInt` on any column whose SQL type is
-  `INT`, `BaseModel.ts:744-747`). `models/BaseItem.test.ts`'s sibling test
-  in `services/e2ee/EncryptionService.test.ts:300` explicitly chains
-  `Note.filter(await Note.unserialize(serialized))` for this reason —
-  never call `unserialize()` alone and assume you have typed numbers.
-  Confirmed empirically: `EXPECTED.json`'s `props_after_unserialize_format`
-  shows `"user_updated_time": "1700003500000"` as a JSON *string* for every
-  fixture, while sibling INT fields like `is_conflict` come out as a JSON
-  *number* `0` (because those go through `Database.formatValue`, not the
-  timestamp branch — see next section).
+- **Unserialize** (as pinned: joplin 3.6.2, verified live against
+  `BaseItem.unserialize` by `testdata/jopitem/oracle.mjs`): the timestamp
+  branch first turns the value into a millisecond string — falsy/missing
+  becomes the string `"0"`, otherwise
+  `moment(value, 'YYYY-MM-DDTHH:mm:ss.SSSZ').format('x')` — and then, in
+  3.6.2, **falls through to `Database.formatValue(fieldType, value)` like
+  every other field** (`BaseItem.js`: the timestamp conversion is inside
+  the final `else`, not an `else if`). All four timestamp columns are SQL
+  `INT`, so `formatValue` runs `Number(...)` and **timestamps come out of
+  `unserialize()` as JS numbers** (e.g. `1700003600000`), missing ones as
+  the number `0`. (An earlier revision of this document claimed they stay
+  strings until `Model.filter()`; that matched an older code shape where
+  the timestamp branch bypassed `formatValue`. For 3.6.2 — the version
+  this spec pins — the empirical oracle shows numbers, and
+  `Synchronizer`'s `content.updated_time > local.updated_time` comparison
+  relies on it. The typed goldens live in `testdata/jopitem/*.json`;
+  `EXPECTED.json`'s `props_after_unserialize_format` still shows the
+  older string-typed view and is only used for string-level parse tests.)
 
 ### Non-timestamp, non-diff fields — `Database.formatValue` (`database.ts:272-278`)
 Every other prop name funnels through `Database.formatValue(fieldType, value)`
