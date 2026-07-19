@@ -1,5 +1,12 @@
 # Noplin Server
 
+I really like Joplin for taking notes, but the restrictive selfhosted Joplin Server 
+license annoyed me, so I created this.  Additionally, it adds support for
+viewing and editing notes from the web browser.  I did my best to make it
+as secure as possible, but at the end of the day it is something that I just threw
+together over the course of a couple of days.  Feel free to use or adapt it
+in any way you would like fully under a MIT do-whatever-you-want license.
+
 Noplin Server is a clean-room, MIT-licensed reimplementation of the
 [Joplin](https://joplinapp.org/) Server sync protocol, written in Go. It is a
 single static binary that lets Joplin desktop, mobile, and CLI clients sync
@@ -15,7 +22,7 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
   support](#multi-database-support). With SQLite, all notes, notebooks,
   resources (attachments), tags, users, and sessions live in one
   `noplin.sqlite` file, so a backup is a single-file snapshot of *everything*.
-- **First-class web UI.** Browse, create, edit, and delete notes and notebooks
+- **Web UI.** Browse, create, edit, and delete notes and notebooks
   in the browser; manage users; take backups on demand. Edits made in the web
   UI sync to your other Joplin clients like any other client's changes.
 - **Sharing & publishing.** Share a notebook with another user (read-write or
