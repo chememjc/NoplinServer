@@ -362,3 +362,8 @@ func applyEnv(c *Config) {
 // BootstrapPath is the encrypted first-run bootstrap file location, holding the
 // connection string chosen through the setup wizard.
 func (c Config) BootstrapPath() string { return c.DataDir + "/bootstrap.json.enc" }
+
+// SetupTokenPath is the one-time first-run setup token file. It is written
+// (0600) when the server enters setup mode and removed once the wizard
+// completes; the token gates every /setup* request to a local operator.
+func (c Config) SetupTokenPath() string { return c.DataDir + "/setup.token" }
