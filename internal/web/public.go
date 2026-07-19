@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"html/template"
 	"net/http"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -177,6 +178,20 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	// The resource id is only shape-checked (32 hex); confirm it is actually
+	// referenced by the published note before streaming it. Otherwise a valid
+	// share id could be used to read ANY of the owner's resources by guessing or
+	// enumerating ids. A resource is referenced when its Joplin link form
+	// (`:/<resID>`) appears in the note body.
+	note, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	if err != nil {
+		h.publicServerError(w, err)
+		return
+	}
+	if note == nil || !noteReferencesResource(note, resID) {
+		http.NotFound(w, r)
+		return
+	}
 	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), share.OwnerID, ".resource/"+resID)
 	if err != nil {
 		h.publicServerError(w, err)
@@ -212,6 +227,18 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 
 func isImageMime(m string) bool {
 	return len(m) >= 6 && m[:6] == "image/"
+}
+
+// noteReferencesResource reports whether the published note links to resID via
+// the Joplin `:/<resourceId>` resource-link form. It is the authorization check
+// for the public resource sub-route: only resources the note actually embeds may
+// be streamed.
+func noteReferencesResource(note *model.Item, resID string) bool {
+	doc, err := serial.ParseDoc(note.Content)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(doc.Body, ":/"+resID)
 }
 
 // renderPublic writes the standalone public page with its tight CSP. It never

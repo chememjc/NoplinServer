@@ -82,6 +82,83 @@ func TestMarkdownSanitizerM9(t *testing.T) {
 	}
 }
 
+// TestMarkdownDataURLScope asserts the tightened data: rules (Fix 4): data:image
+// is allowed only for <img>, never as a link href, and SVG (script-capable) is
+// rejected even as an image.
+func TestMarkdownDataURLScope(t *testing.T) {
+	e := newTestEnv(t)
+
+	// A data:image/png used as a LINK destination must be neutralized.
+	linkOut := string(e.handler.renderMarkdown("[x](data:image/png;base64,AAAA)"))
+	if strings.Contains(linkOut, "data:image/png") {
+		t.Errorf("data:image link href should be neutralized:\n%s", linkOut)
+	}
+	if !strings.Contains(linkOut, `href="#"`) {
+		t.Errorf("neutralized link should point at #:\n%s", linkOut)
+	}
+
+	// A data:image/png used as an IMAGE is allowed.
+	imgOut := string(e.handler.renderMarkdown("![x](data:image/png;base64,AAAA)"))
+	if !strings.Contains(imgOut, "data:image/png;base64,AAAA") {
+		t.Errorf("data:image/png image should be allowed:\n%s", imgOut)
+	}
+
+	// A data:image/svg+xml image is script-capable and must be neutralized.
+	svgOut := string(e.handler.renderMarkdown("![x](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)"))
+	if strings.Contains(svgOut, "data:image/svg") {
+		t.Errorf("data:image/svg image should be neutralized:\n%s", svgOut)
+	}
+	if !strings.Contains(svgOut, `src="#"`) {
+		t.Errorf("neutralized image should point at #:\n%s", svgOut)
+	}
+}
+
+// TestPublicResourceReferencedOnly asserts the public resource sub-route only
+// streams resources actually referenced by the published note (Fix 3): a
+// referenced resource streams; an unreferenced resource owned by the same user
+// is 404 even though its blob exists.
+func TestPublicResourceReferencedOnly(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+
+	resID := model.NewID()
+	otherID := model.NewID()
+	noteID := e.createNote(folderID, "With image", "See ![pic](:/"+resID+") here", token)
+
+	// Two resource blobs owned by the same user: one referenced by the note's
+	// body, one not.
+	ctx := context.Background()
+	if _, err := e.items.Save(ctx, e.user, ".resource/"+resID, []byte("REFERENCED-BLOB"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.items.Save(ctx, e.user, ".resource/"+otherID, []byte("SECRET-BLOB"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByNote(ctx, e.userID, noteID)
+	if err != nil || share == nil {
+		t.Fatalf("share not created: %v", err)
+	}
+
+	pub := e.publicClient()
+	// The referenced resource streams.
+	presp, pbody := e.publicGet(pub, "/shares/"+share.ID+"/resource/"+resID)
+	if presp.StatusCode != http.StatusOK || pbody != "REFERENCED-BLOB" {
+		t.Fatalf("referenced resource: status %d body %q", presp.StatusCode, pbody)
+	}
+	// The unreferenced resource (same owner) is 404.
+	presp, _ = e.publicGet(pub, "/shares/"+share.ID+"/resource/"+otherID)
+	if presp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unreferenced resource: status %d, want 404", presp.StatusCode)
+	}
+}
+
 // TestPublishAndUnpublish covers the happy path: publish -> public 200 with
 // the rendered body -> unpublish -> public 404.
 func TestPublishAndUnpublish(t *testing.T) {

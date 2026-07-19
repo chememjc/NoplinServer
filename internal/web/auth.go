@@ -49,8 +49,11 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	// 2FA gate: if the user has TOTP enabled, defer the session and run a
 	// second-factor challenge. The password check is remembered only via the
-	// short-lived signed pending cookie.
-	if h.featureEnabled("twofa") && user.TOTPEnabled {
+	// short-lived signed pending cookie. This is deliberately NOT gated on the
+	// feature.twofa flag: turning the feature off governs enrollment (the
+	// /account enable UI and the forced-enrollment redirect), but must never
+	// downgrade a user who has already enabled TOTP to password-only login.
+	if user.TOTPEnabled {
 		h.setPending2FA(w, user.ID)
 		http.Redirect(w, r, "/login/2fa", http.StatusSeeOther)
 		return

@@ -41,20 +41,26 @@ func (urlSanitizer) Transform(doc *ast.Document, _ text.Reader, pc parser.Contex
 		}
 		switch node := n.(type) {
 		case *ast.Link:
-			node.Destination = cleanURL(node.Destination, resolve)
+			node.Destination = cleanURL(node.Destination, resolve, false)
 		case *ast.Image:
-			node.Destination = cleanURL(node.Destination, resolve)
+			node.Destination = cleanURL(node.Destination, resolve, true)
 		}
 		return ast.WalkContinue, nil
 	})
 }
 
+// dataImageSubtypes are the only data:image/* media types permitted, and only
+// in an <img> destination. SVG is deliberately excluded: an inline SVG can carry
+// scripts, so `data:image/svg+xml` is treated like any other unsafe scheme.
+var dataImageSubtypes = []string{"png", "jpeg", "gif", "webp"}
+
 // cleanURL returns a safe destination for dest. Joplin `:/<id>` resource links
 // are rewritten via resolve when one is provided; otherwise scheme rules apply:
-// http/https/mailto and relative URLs pass, data: is allowed only for images
-// (data:image/*), and everything else (javascript:, data:text/html, vbscript:,
-// file:, …) is neutralized to "#".
-func cleanURL(dest []byte, resolve func(string) string) []byte {
+// http/https/mailto and relative URLs pass, and everything else (javascript:,
+// data:text/html, vbscript:, file:, …) is neutralized to "#". data: URLs are
+// allowed ONLY for images (isImage), and only for the raster subtypes in
+// dataImageSubtypes — never as a link (<a href>) destination, and never SVG.
+func cleanURL(dest []byte, resolve func(string) string, isImage bool) []byte {
 	s := string(dest)
 	if strings.HasPrefix(s, ":/") {
 		if resolve != nil {
@@ -68,11 +74,31 @@ func cleanURL(dest []byte, resolve func(string) string) []byte {
 	case "", "http", "https", "mailto":
 		return dest
 	case "data":
-		if strings.HasPrefix(strings.ToLower(s), "data:image/") {
+		if isImage && allowedDataImage(s) {
 			return dest
 		}
 	}
 	return []byte("#")
+}
+
+// allowedDataImage reports whether s is a data: URL for one of the permitted
+// raster image subtypes (dataImageSubtypes). The subtype must be delimited by
+// the media-type terminator (';' for parameters or ',' for the payload) so that
+// e.g. "data:image/svg+xml" is not matched by the "png"/"gif" prefixes.
+func allowedDataImage(s string) bool {
+	const prefix = "data:image/"
+	low := strings.ToLower(s)
+	if !strings.HasPrefix(low, prefix) {
+		return false
+	}
+	rest := low[len(prefix):]
+	for _, sub := range dataImageSubtypes {
+		if strings.HasPrefix(rest, sub) &&
+			(len(rest) == len(sub) || rest[len(sub)] == ';' || rest[len(sub)] == ',') {
+			return true
+		}
+	}
+	return false
 }
 
 // scheme returns the lowercase URL scheme of s per RFC 3986, or "" when s has

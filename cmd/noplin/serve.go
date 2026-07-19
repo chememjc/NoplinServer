@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -72,6 +73,16 @@ func resolveBoot(ctx context.Context, cfg config.Config, key []byte, logger *slo
 	// Setup mode: serve ONLY the wizard until it completes (or we're signaled).
 	logger.Warn("entering first-run setup mode", "listen", cfg.Listen)
 	wz := setup.NewWizard(cfg, key, logger)
+	// Gate the wizard behind a one-time token so it is not exposed to an
+	// unauthenticated visitor on the public listener; only an operator with
+	// log/filesystem access can complete first-run setup.
+	token, err := wz.ArmToken()
+	if err != nil {
+		return cfg, fmt.Errorf("setup token: %w", err)
+	}
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	logger.Warn(fmt.Sprintf("Setup token: %s — open %s/setup?token=%s", token, baseURL, token),
+		"token_file", cfg.SetupTokenPath())
 	srv := &http.Server{Addr: cfg.Listen, Handler: wz.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	errCh := make(chan error, 1)
 	go func() {

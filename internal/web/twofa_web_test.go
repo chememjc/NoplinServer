@@ -99,6 +99,35 @@ func TestLogin2FAChallengeFlow(t *testing.T) {
 	}
 }
 
+// TestLogin2FAEnforcedWhenFeatureDisabled asserts that turning feature.twofa
+// off does NOT downgrade an already-enrolled user to password-only login
+// (Fix 2): the second-factor challenge still runs and no full session is issued
+// before the code.
+func TestLogin2FAEnforcedWhenFeatureDisabled(t *testing.T) {
+	e := newTestEnv(t)
+	e.enroll2FA(t)
+
+	// Globally disable the 2FA feature flag.
+	if err := e.handler.settings.SetBool(context.Background(), settings.FeatureTwoFA, false); err != nil {
+		t.Fatal(err)
+	}
+	if e.handler.featureEnabled("twofa") {
+		t.Fatal("precondition: feature.twofa should be disabled")
+	}
+
+	// Correct password must STILL yield the challenge, not a session.
+	resp := e.postForm("/login", url.Values{"email": {userEmail}, "password": {userPass}})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/login/2fa" {
+		t.Fatalf("enrolled user with feature off: status %d loc %q, want /login/2fa",
+			resp.StatusCode, resp.Header.Get("Location"))
+	}
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookie && c.Value != "" {
+			t.Fatal("feature-disabled 2FA login must not set a full session before the challenge")
+		}
+	}
+}
+
 func TestLogin2FARecoveryCodeSingleUse(t *testing.T) {
 	e := newTestEnv(t)
 	_, recovery := e.enroll2FA(t)
