@@ -184,6 +184,29 @@ func TestSharedItemReadOnlyEnforcement(t *testing.T) {
 	}
 }
 
+// TestReadOnlyMemberCannotInjectViaUpdate covers the audit HIGH finding: a
+// read-only member must not be able to move one of their own items into a
+// victim's share by re-uploading it with the share id (which the reconciler
+// would then fan out to every member).
+func TestReadOnlyMemberCannotInjectViaUpdate(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	ro := itemsTestUser(t, st, 0)
+
+	share, _ := acceptedFolderShare(t, st, owner, ro, false, "n1")
+	items := NewItems(st, 0)
+
+	// The read-only member creates their own private item (no share).
+	if _, err := items.Save(ctx, ro, "attacker-item", []byte("mine"), ""); err != nil {
+		t.Fatalf("create own item: %v", err)
+	}
+	// Re-uploading it INTO the victim's share must be rejected.
+	if _, err := items.Save(ctx, ro, "attacker-item", []byte("mine"), share.ID); err != ErrReadOnlyItem {
+		t.Fatalf("injecting into share via update err = %v, want ErrReadOnlyItem", err)
+	}
+}
+
 func TestReconcilerGrantsNewSharedItem(t *testing.T) {
 	st := itemsTestStore(t)
 	ctx := context.Background()

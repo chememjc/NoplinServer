@@ -173,6 +173,20 @@ func (s *Items) Save(ctx context.Context, user *model.User, name string, content
 		if !ok {
 			return ErrReadOnlyItem
 		}
+		// If this update moves the item into a DIFFERENT share, the caller must
+		// be allowed to place items into that share — otherwise a read-only
+		// member could re-upload one of their own items with a victim share's
+		// id and have the reconciler fan it out to every member. This mirrors
+		// the create-path check (canCreateInShare).
+		if it.JopShareID != "" && it.JopShareID != existing.JopShareID {
+			okShare, err := s.canCreateInShare(ctx, q, user.ID, it.JopShareID)
+			if err != nil {
+				return err
+			}
+			if !okShare {
+				return ErrReadOnlyItem
+			}
+		}
 		prevShare := existing.JopShareID
 		it.ID = existing.ID
 		it.UserID = existing.UserID // ownership does not transfer on edit
