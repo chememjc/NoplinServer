@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -64,6 +65,13 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, nil)
+}
+
+// newTestEnvWith builds a test env, letting the caller adjust the config
+// before the handler is constructed.
+func newTestEnvWith(t *testing.T, tweak func(*config.Config)) *testEnv {
+	t.Helper()
 	d, err := db.OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +101,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	// Dev env: the test harness posts without Origin/Referer headers, which the
 	// M6 fail-closed rule permits only in dev.
 	cfg.Env = "dev"
+	if tweak != nil {
+		tweak(&cfg)
+	}
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
@@ -129,6 +140,44 @@ func (e *testEnv) get(path string) (*http.Response, string) {
 func (e *testEnv) postForm(path string, form url.Values) *http.Response {
 	e.t.Helper()
 	resp, err := e.client.PostForm(e.srv.URL+path, form)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
+}
+
+// freshClient returns a client with its own cookie jar, for tests that need
+// several independent "browsers" against the same server.
+func (e *testEnv) freshClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+// postFormFrom posts as a given client claiming a given client IP. The test
+// server trusts the loopback peer, so X-Forwarded-For is honored.
+func (e *testEnv) postFormFrom(c *http.Client, path, clientIP string, form url.Values) *http.Response {
+	e.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, e.srv.URL+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-For", clientIP)
+	resp, err := c.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
+}
+
+// postFormAs is postForm against a caller-supplied client.
+func (e *testEnv) postFormAs(c *http.Client, path string, form url.Values) *http.Response {
+	e.t.Helper()
+	resp, err := c.PostForm(e.srv.URL+path, form)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -395,8 +444,19 @@ func TestAdminAccessControl(t *testing.T) {
 		t.Fatalf("admin /admin/users status %d", resp.StatusCode)
 	}
 	token := e.csrf()
+	// Below the minimum: rejected, and no account is created.
 	resp = e.postForm("/admin/users", url.Values{
-		"email": {"new@test.local"}, "password": {"pw12345"}, "admin": {"1"}, "csrf": {token},
+		"email": {"short@test.local"}, "password": {"pw12345"}, "admin": {"1"}, "csrf": {token},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("short-password create status %d", resp.StatusCode)
+	}
+	if u, _ := e.st.Read().UserByEmail(context.Background(), "short@test.local"); u != nil {
+		t.Fatal("a password below MinPasswordLen created an account")
+	}
+
+	resp = e.postForm("/admin/users", url.Values{
+		"email": {"new@test.local"}, "password": {"pw123456"}, "admin": {"1"}, "csrf": {token},
 	})
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("create user status %d", resp.StatusCode)
@@ -408,7 +468,75 @@ func TestAdminAccessControl(t *testing.T) {
 	if !created.IsAdmin {
 		t.Fatal("admin checkbox not honored")
 	}
-	if bcrypt.CompareHashAndPassword([]byte(created.PasswordHash), []byte("pw12345")) != nil {
+	if bcrypt.CompareHashAndPassword([]byte(created.PasswordHash), []byte("pw123456")) != nil {
 		t.Fatal("stored password hash does not verify")
+	}
+}
+
+// TestAdminPasswordResetRevokesSessions pins the break-glass behaviour: an
+// admin resetting a compromised account's password must invalidate the
+// attacker's existing session immediately, not leave it live for the rest of
+// its TTL.
+func TestAdminPasswordResetRevokesSessions(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	// Stand in for the attacker: a valid session on the victim's account.
+	auth := service.NewAuth(e.st, config.Default().SessionTTL())
+	victimSess, err := auth.CreateSession(ctx, e.user, model.SessionWeb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := auth.SessionUser(ctx, victimSess.ID, model.SessionWeb); got == nil {
+		t.Fatal("precondition: session should be valid")
+	}
+
+	e.login(adminEmail, adminPass)
+	token := e.csrf()
+	resp := e.postForm("/admin/users/"+e.userID+"/password", url.Values{
+		"csrf": {token}, "password": {"a-brand-new-password"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin password reset status %d", resp.StatusCode)
+	}
+
+	if got, _, _ := auth.SessionUser(ctx, victimSess.ID, model.SessionWeb); got != nil {
+		t.Fatal("session survived an admin password reset")
+	}
+}
+
+// TestFailedLoginsDoNotLockOutTheRealUser pins the property the per-account
+// throttle is supposed to have: an attacker who knows a victim's email must
+// not be able to lock them out of their own account by burning the account's
+// failure budget. The account bucket therefore gates only the failure path —
+// a correct password always works.
+func TestFailedLoginsDoNotLockOutTheRealUser(t *testing.T) {
+	// Trust the loopback peer so each request can present its own client
+	// address: otherwise every request shares one per-IP bucket and that,
+	// not the per-account bucket, would be what refuses the victim.
+	e := newTestEnvWith(t, func(c *config.Config) {
+		c.Security.TrustedProxies = []string{"127.0.0.1/32", "::1/128"}
+	})
+	limit := config.Default().Security.LoginMaxAttempts
+
+	// Attacker: exhaust the victim's per-account budget with wrong passwords,
+	// each from a different source address (a botnet, or one IPv6 /64).
+	for i := 0; i < limit+5; i++ {
+		resp := e.postFormFrom(e.freshClient(), "/login", fmt.Sprintf("203.0.113.%d", i%250+1),
+			url.Values{"email": {userEmail}, "password": {"definitely-not-the-password"}})
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status %d, want 401", i, resp.StatusCode)
+		}
+	}
+
+	// Victim, from their own address, with the correct password: must get in.
+	resp := e.postFormFrom(e.freshClient(), "/login", "198.51.100.7",
+		url.Values{"email": {userEmail}, "password": {userPass}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("correct password after %d failed attempts: status %d, want 303 — "+
+			"the account bucket is locking the real user out", limit+5, resp.StatusCode)
+	}
+	if resp.Header.Get("Location") != "/notebooks" {
+		t.Fatalf("login redirect = %q, want /notebooks", resp.Header.Get("Location"))
 	}
 }

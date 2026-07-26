@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,8 +36,24 @@ const (
 // gzip-compresses it, prunes old snapshots per opts.Retain, and returns the
 // final snapshot path.
 func Run(ctx context.Context, conn *sql.DB, opts Options) (string, error) {
+	var dirModeWarning string
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return "", fmt.Errorf("backup: create dir %s: %w", opts.Dir, err)
+	}
+	// MkdirAll does not tighten a directory that already exists, and the
+	// documented Docker setup has the operator pre-create ./backups on the
+	// host (typically 0755). Try to correct it: a snapshot is a complete copy
+	// of the database — every password hash, every wrapped TOTP secret, every
+	// note.
+	//
+	// Best-effort on purpose. Chmod returns EPERM when the process does not
+	// OWN the directory, which is the normal case for a bind-mounted host
+	// directory; failing the run there would break every backup in the
+	// documented Docker layout. The snapshot file itself is chmod'ed below and
+	// that one must succeed, since we create it.
+	if err := os.Chmod(opts.Dir, 0o700); err != nil {
+		dirModeWarning = fmt.Sprintf("could not tighten backup dir %s to 0700 (%v); "+
+			"ensure it is not readable by other local accounts", opts.Dir, err)
 	}
 
 	base := namePrefix + time.Now().UTC().Format(timeLayout)
@@ -54,6 +71,13 @@ func Run(ctx context.Context, conn *sql.DB, opts Options) (string, error) {
 	if _, err := conn.ExecContext(ctx, `VACUUM INTO ?`, rawPath); err != nil {
 		return "", fmt.Errorf("backup: vacuum into %s: %w", rawPath, err)
 	}
+	// SQLite creates this file itself, at 0666 &^ umask — so with a default
+	// 0022 umask it lands world-readable. Only the gzip output was explicitly
+	// locked down, leaving the raw snapshot exposed for the whole compression
+	// window, and permanently when backup.gzip is off.
+	if err := os.Chmod(rawPath, 0o600); err != nil {
+		return "", fmt.Errorf("backup: tighten snapshot %s: %w", rawPath, err)
+	}
 
 	finalPath := rawPath
 	if opts.Gzip {
@@ -61,6 +85,12 @@ func Run(ctx context.Context, conn *sql.DB, opts Options) (string, error) {
 		if err != nil {
 			return "", err
 		}
+	}
+
+	if dirModeWarning != "" {
+		// Surfaced through the returned path's caller via the log; the backup
+		// itself succeeded, so this must not be an error.
+		slog.Warn("backup: " + dirModeWarning)
 	}
 
 	if opts.Retain > 0 {

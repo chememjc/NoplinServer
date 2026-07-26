@@ -38,6 +38,19 @@ type Q interface {
 	// delta (bytes; may be negative). Kept in the same tx as the item write so
 	// the owner-charged quota running total stays consistent.
 	AddUserTotalSize(ctx context.Context, userID string, delta int64) error
+	// ChargeUserTotalSize adds a positive delta only if the result stays
+	// within limit (0 = unlimited), reporting whether it applied. The check
+	// and the increment are one statement so the database enforces the quota:
+	// a read-then-write in Go is only serialized by SQLite's single writer and
+	// is racy on Postgres and MySQL, where N concurrent uploads all observe
+	// the same pre-increment total and all pass.
+	ChargeUserTotalSize(ctx context.Context, userID string, delta, limit int64) (bool, error)
+	// ConsumeTOTPStep records step as used for userID, reporting false if a
+	// step at least that recent was already consumed. This is the one-time-use
+	// check for TOTP codes (RFC 6238 section 5.2) and must be a
+	// compare-and-set: a read-then-write would let two concurrent submissions
+	// of the same captured code both observe the old value and both succeed.
+	ConsumeTOTPStep(ctx context.Context, userID string, step int64) (bool, error)
 
 	// Two-factor recovery codes (bcrypt-hashed, one-time).
 	CreateRecoveryCodes(ctx context.Context, codes []model.RecoveryCode) error

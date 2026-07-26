@@ -217,7 +217,7 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	twoFA := newTestTwoFA(t, st)
 	sender := &captureSender{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler := New(cfg, st, auth, items, shares, twoFA, sender, settings.NewService(st), audit.New(st, log), log, nil)
+	handler := NewHandler(cfg, st, auth, items, shares, twoFA, sender, settings.NewService(st), audit.New(st, log), log, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -236,6 +236,9 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	if _, err := client.PostForm(srv.URL+"/forgot", url.Values{"email": {user.Email}}); err != nil {
 		t.Fatal(err)
 	}
+	// Token issuance and delivery are detached from the request so that a
+	// known address is not distinguishable from an unknown one by latency.
+	handler.waitBackground()
 	if sender.to != user.Email {
 		t.Fatalf("reset email not sent to user, got %q", sender.to)
 	}

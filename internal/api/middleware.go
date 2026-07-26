@@ -50,6 +50,16 @@ type statusRecorder struct {
 	status int
 }
 
+// Unwrap exposes the underlying ResponseWriter to http.ResponseController.
+//
+// Without it, wrapping the writer silently disables SetReadDeadline and
+// SetWriteDeadline for everything downstream: ResponseController only matches
+// a writer that implements the deadline methods directly or provides Unwrap.
+// The streaming JEX export relies on pushing its write deadline forward, so a
+// missing Unwrap here would let the server-wide WriteTimeout truncate a large
+// export mid-stream — and the error is not surfaced to the client.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)

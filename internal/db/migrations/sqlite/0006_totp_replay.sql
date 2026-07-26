@@ -1,0 +1,12 @@
+-- Record the last TOTP time-step a user successfully authenticated with, so a
+-- code cannot be replayed (SQLite).
+--
+-- Validation allows a +/-1 step skew, which means a single 6-digit code stays
+-- acceptable for roughly 90 seconds and, with no record of use, can be
+-- submitted any number of times inside that window. RFC 6238 section 5.2 calls
+-- for accepting each code once per user. Storing the highest step already used
+-- makes a captured code (phishing proxy, shoulder-surf, a malicious extension)
+-- worthless the moment the legitimate login completes.
+--
+-- 0 means "never authenticated with TOTP".
+ALTER TABLE users ADD COLUMN last_totp_step INTEGER NOT NULL DEFAULT 0;

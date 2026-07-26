@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/model"
 )
 
@@ -584,5 +585,124 @@ func TestShareInviteEmailSendFailureDoesNotFailInvite(t *testing.T) {
 	su, _ := e.st.Read().ShareUserByShareAndUser(context.Background(), share.ID, adminUser.ID)
 	if su == nil {
 		t.Fatalf("expected share user to be created")
+	}
+}
+
+func TestPublicUnlockIsRateLimited(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Secret", "top secret body text", token)
+
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{
+		"csrf": {token}, "password": {"letmein"}, "expiry": {"never"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+
+	// This route is anonymous and each guess costs a bcrypt comparison, so it
+	// must not be an unlimited online brute force (or a CPU-exhaustion
+	// primitive). The budget is security.login_max_attempts.
+	pub := e.publicClient()
+	limit := config.Default().Security.LoginMaxAttempts
+	throttled := false
+	for i := 0; i < limit+2; i++ {
+		presp, _ := e.publicPost(pub, "/shares/"+share.ID+"/unlock", url.Values{"password": {"wrong"}})
+		if presp.StatusCode == http.StatusTooManyRequests {
+			throttled = true
+			break
+		}
+		if presp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status %d, want 401 or 429", i, presp.StatusCode)
+		}
+	}
+	if !throttled {
+		t.Fatalf("unlock accepted more than %d guesses without throttling", limit)
+	}
+
+	// Even the correct password is refused while throttled: the limiter runs
+	// before any hashing, which is the point.
+	presp, body := e.publicPost(pub, "/shares/"+share.ID+"/unlock", url.Values{"password": {"letmein"}})
+	if presp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("throttled correct password: status %d, want 429", presp.StatusCode)
+	}
+	if strings.Contains(body, "top secret body") {
+		t.Fatalf("throttled response leaked the note body:\n%s", body)
+	}
+}
+
+func TestInlineImageMimeAllowlist(t *testing.T) {
+	// An uploader controls the resource's declared mime type. Only inert
+	// raster types may be echoed back as the Content-Type on an inline
+	// response; anything that a browser would treat as an active document
+	// must be forced to an octet-stream attachment.
+	for _, m := range []string{"image/png", "image/jpeg", "image/gif", "image/webp",
+		"IMAGE/PNG", "image/png; charset=utf-8", " image/jpeg "} {
+		if !isInlineImageMime(m) {
+			t.Errorf("isInlineImageMime(%q) = false, want true", m)
+		}
+	}
+	for _, m := range []string{
+		"image/svg+xml",    // scriptable: the whole point of the allowlist
+		"image/svg",        //
+		"text/html",        //
+		"image/png/../bad", //
+		"image/",           //
+		"",                 //
+		"application/pdf",  // renders inline in browsers, but is not an image
+		"image/pngx",       // must not match by prefix
+	} {
+		if isInlineImageMime(m) {
+			t.Errorf("isInlineImageMime(%q) = true, want false", m)
+		}
+	}
+}
+
+func TestPublishingKillSwitchDarkensExistingLinks(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Secret", "top secret body text", token)
+
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{
+		"csrf": {token}, "expiry": {"never"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	share, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+
+	pub := e.publicClient()
+	presp, body := e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusOK || !strings.Contains(body, "top secret body") {
+		t.Fatalf("precondition: published note should render, got %d", presp.StatusCode)
+	}
+
+	// An admin turning publishing off mid-incident must stop the exposure,
+	// not merely prevent new links.
+	if err := e.handler.settings.SetBool(context.Background(), "feature.publishing", false); err != nil {
+		t.Fatal(err)
+	}
+	presp, body = e.publicGet(pub, "/shares/"+share.ID)
+	if presp.StatusCode != http.StatusNotFound {
+		t.Fatalf("with publishing off, public page status = %d, want 404", presp.StatusCode)
+	}
+	if strings.Contains(body, "top secret body") {
+		t.Fatalf("kill switch did not hide the note body:\n%s", body)
+	}
+
+	// And new publishes are refused.
+	resp = e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish-while-disabled status %d", resp.StatusCode)
+	}
+	notes2 := e.createNote(folderID, "Another", "body", token)
+	e.postForm("/notes/"+notes2+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if sh, _ := e.st.Read().ShareByNote(context.Background(), e.userID, notes2); sh != nil {
+		t.Fatal("publishing while disabled created a share")
 	}
 }

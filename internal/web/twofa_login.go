@@ -2,6 +2,8 @@ package web
 
 import (
 	"net/http"
+
+	"curtisanalytical.com/noplin/internal/ratelimit"
 )
 
 // handleLogin2FAForm shows the second-factor code entry page. It requires a
@@ -29,8 +31,11 @@ func (h *Handler) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	// Rate-limit second-factor guesses per IP, same budget as password login.
-	if !h.limiter.allow(h.clientIP(r)) {
+	// Rate-limit second-factor guesses per IP and per account, same budget as
+	// password login. The account key is the user id here: the password was
+	// already proven, so unlike the login form there is no enumeration concern
+	// and no third party can burn this budget.
+	if !h.limiter.Allow(ratelimit.TwoFAIPKey(h.clientIP(r)), ratelimit.TwoFAUserKey(userID)) {
 		h.render(w, r, http.StatusTooManyRequests, "login_2fa.html", "Two-factor authentication",
 			nil, nil, "Too many attempts. Please wait a few minutes and try again.")
 		return

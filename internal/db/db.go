@@ -96,9 +96,14 @@ func OpenSQLite(path string) (*DB, error) {
 }
 
 // openPostgres opens a single pool (shared by Writer and Reader) against a
-// PostgreSQL server via pgx.
+// PostgreSQL server via pgx. A password configured via db.password /
+// db.password_file is injected into the DSN first (see resolvePostgresDSN).
 func openPostgres(cfg config.DBConfig) (*DB, error) {
-	pool, err := sql.Open("pgx", cfg.DSN)
+	dsn, err := resolvePostgresDSN(cfg)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -117,26 +122,19 @@ func openPostgres(cfg config.DBConfig) (*DB, error) {
 // all timestamps as int64 unix-ms, not time.Time) and a case-sensitive,
 // binary collation (collation=utf8mb4_bin), since a case-insensitive
 // collation would silently change equality semantics for ids and content
-// hashes stored as text.
+// hashes stored as text. DSN parsing/validation and password injection live
+// in mysqlConfig; the pool is opened from the parsed config via NewConnector
+// so the password is never re-serialized into a DSN string.
 func openMySQL(cfg config.DBConfig) (*DB, error) {
-	dc, err := mysql.ParseDSN(cfg.DSN)
-	if err != nil {
-		return nil, fmt.Errorf("db: parse mysql dsn: %w", err)
-	}
-	if dc.ParseTime {
-		return nil, fmt.Errorf("db: mysql dsn must not set parseTime=true (got parseTime=true); Noplin reads timestamps as int64 unix-ms")
-	}
-	if dc.Collation == "" {
-		dc.Collation = "utf8mb4_bin"
-	} else if dc.Collation != "utf8mb4_bin" {
-		return nil, fmt.Errorf("db: mysql dsn collation must be utf8mb4_bin, got %q", dc.Collation)
-	}
-	dsn := dc.FormatDSN()
-
-	pool, err := sql.Open("mysql", dsn)
+	dc, err := mysqlConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	connector, err := mysql.NewConnector(dc)
+	if err != nil {
+		return nil, fmt.Errorf("db: mysql connector: %w", err)
+	}
+	pool := sql.OpenDB(connector)
 	pool.SetMaxOpenConns(cfg.MaxConns)
 
 	d := &DB{Writer: pool, Reader: pool, Dialect: dialect.MySQL{}}

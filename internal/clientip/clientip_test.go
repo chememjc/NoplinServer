@@ -2,6 +2,8 @@ package clientip
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -68,5 +70,49 @@ func TestProxyCount(t *testing.T) {
 	tr2, _ := NewTrust(nil, 2)
 	if got := tr2.From(req("10.0.0.2:80", "198.51.100.5, 10.0.0.9", "")); got != "198.51.100.5" {
 		t.Fatalf("proxy_count=2 should pick the client, got %q", got)
+	}
+}
+
+func TestCIDRListStaysAuthoritativeWithProxyCount(t *testing.T) {
+	// A count says how many hops to skip; it must not disable peer checking
+	// when the operator has also named the proxies.
+	tr, err := NewTrust([]string{"10.0.0.0/8"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "203.0.113.9:1234"
+	r.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := tr.From(r); got != "203.0.113.9" {
+		t.Fatalf("untrusted peer with a CIDR list: got %q, want the peer address", got)
+	}
+
+	// The named proxy is still honored.
+	r.RemoteAddr = "10.1.2.3:1234"
+	if got := tr.From(r); got != "1.2.3.4" {
+		t.Fatalf("trusted peer: got %q, want the forwarded address", got)
+	}
+}
+
+func TestForwardedValueMustParseAsIP(t *testing.T) {
+	tr, err := NewTrust([]string{"127.0.0.0/8"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+
+	// A garbage header must not become a rate-limiter key or an audit-log
+	// entry; it falls back to the peer.
+	for _, bad := range []string{"not-an-ip", strings.Repeat("A", 4096), "1.2.3.4/24", ""} {
+		r.Header.Set("X-Forwarded-For", bad)
+		if got := tr.From(r); got != "127.0.0.1" {
+			t.Fatalf("XFF %q: got %q, want the peer address", bad, got)
+		}
+	}
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Set("X-Real-IP", "junk")
+	if got := tr.From(r); got != "127.0.0.1" {
+		t.Fatalf("bad X-Real-IP: got %q, want the peer address", got)
 	}
 }

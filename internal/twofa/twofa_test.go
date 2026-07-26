@@ -135,7 +135,7 @@ func TestGenerateProducesUsableEnrollment(t *testing.T) {
 	if !strings.HasPrefix(enr.URI, "otpauth://totp/") {
 		t.Fatalf("URI = %q, want otpauth://totp/ prefix", enr.URI)
 	}
-	if !strings.HasPrefix(enr.QRDataURI, "data:image/png;base64,") {
+	if !strings.HasPrefix(string(enr.QRDataURI), "data:image/png;base64,") {
 		t.Fatalf("QRDataURI = %q, want png data URI", enr.QRDataURI)
 	}
 	if enr.Secret == "" {

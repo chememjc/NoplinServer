@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -44,6 +45,14 @@ type DBConfig struct {
 	Driver   string `toml:"driver"`    // "sqlite" (default), "postgres" or "mysql"
 	DSN      string `toml:"dsn"`       // required for postgres/mysql
 	MaxConns int    `toml:"max_conns"` // pool size for postgres/mysql
+
+	// Password / PasswordFile supply the postgres/mysql password separately
+	// from the DSN, overriding any password embedded there. PasswordFile
+	// (a path, e.g. a docker/k8s secret at /run/secrets/db_password) is the
+	// recommended form for containers: the DSN can then stay password-free in
+	// env vars or compose files. Mutually exclusive; rejected for sqlite.
+	Password     string `toml:"password"`
+	PasswordFile string `toml:"password_file"`
 }
 
 // Features holds the config defaults for the toggleable feature flags Phase 11
@@ -91,6 +100,20 @@ type Security struct {
 	LoginMaxAttempts  int      `toml:"login_max_attempts"`
 	LoginWindow       string   `toml:"login_window"`
 	MaxWebRequestSize int64    `toml:"max_web_request_size"`
+
+	// Listener timeouts. ReadHeaderTimeout alone leaves a slow-body and an
+	// idle-keep-alive hole: Go derives IdleTimeout from ReadTimeout, so with
+	// both unset a connection that completes its headers is never reaped.
+	// Durations are Go duration strings; "0" disables an individual timeout.
+	ReadHeaderTimeout string `toml:"read_header_timeout"`
+	ReadTimeout       string `toml:"read_timeout"`
+	WriteTimeout      string `toml:"write_timeout"`
+	IdleTimeout       string `toml:"idle_timeout"`
+	MaxHeaderBytes    int    `toml:"max_header_bytes"`
+	// MaxConns caps simultaneously accepted connections per listener
+	// (0 = unlimited). It bounds fd/goroutine exhaustion when the app port is
+	// reachable without the reverse proxy in front of it.
+	MaxConns int `toml:"max_conns"`
 }
 
 // JEX configures the web JEX import path.
@@ -134,13 +157,18 @@ type Config struct {
 // Default returns the built-in defaults, suitable for development.
 func Default() Config {
 	return Config{
-		Listen:                "127.0.0.1:22300",
-		BaseURL:               "http://127.0.0.1:22300",
-		Env:                   "prod",
-		DataDir:               "./data",
-		LogLevel:              "info",
-		MaxItemSize:           0,
-		MaxRequestSize:        250 << 20,
+		Listen:   "127.0.0.1:22300",
+		BaseURL:  "http://127.0.0.1:22300",
+		Env:      "prod",
+		DataDir:  "./data",
+		LogLevel: "info",
+		// Non-zero by default: with both this and the storage quota unlimited,
+		// any single account could exhaust the host's memory (the upload is
+		// buffered) or its disk. 100 MiB comfortably covers video and PDF
+		// attachments; raise it per-user via `noplin user` if needed.
+		MaxItemSize: 100 << 20,
+		// Item size plus room for headers and the batch envelope.
+		MaxRequestSize:        110 << 20,
 		SessionTTLHours:       12,
 		LockTTLSeconds:        180,
 		DeltaLimit:            200,
@@ -161,12 +189,26 @@ func Default() Config {
 		},
 		Features: Features{Publishing: true, FolderSharing: true, WebJEXImport: true, WebJEXExport: true, DeltaWithItems: true},
 		Metrics:  Metrics{Enabled: false, Listen: "127.0.0.1:9101"},
-		Quota:    Quota{DefaultMaxTotalSize: 0},
-		Setup:    Setup{RequireWizard: false},
+		// 5 GiB per account by default. 0 means unlimited, which is a poor
+		// default on a public deployment: one account can then fill the
+		// volume and take the server down for everyone.
+		Quota: Quota{DefaultMaxTotalSize: 5 << 30},
+		Setup: Setup{RequireWizard: false},
 		Security: Security{
 			LoginMaxAttempts:  20,
 			LoginWindow:       "15m",
 			MaxWebRequestSize: 4 << 20,
+			ReadHeaderTimeout: "15s",
+			// Generous enough for a large item upload, short enough to bound
+			// a slow-body attacker. Behind the documented nginx these apply
+			// to the buffered proxy hop, not the client's link speed.
+			ReadTimeout: "5m",
+			// Long streaming responses (JEX export) push their own write
+			// deadline forward as they go; see web.Handler export routes.
+			WriteTimeout:   "5m",
+			IdleTimeout:    "90s",
+			MaxHeaderBytes: 64 << 10,
+			MaxConns:       512,
 		},
 		JEX: JEX{MaxImportBytes: 100 << 20},
 	}
@@ -226,6 +268,12 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("db.driver must be sqlite|postgres|mysql, got %q", c.DB.Driver)
 	}
+	if c.DB.Password != "" && c.DB.PasswordFile != "" {
+		return fmt.Errorf("db.password and db.password_file are mutually exclusive")
+	}
+	if c.DB.Driver == "sqlite" && (c.DB.Password != "" || c.DB.PasswordFile != "") {
+		return fmt.Errorf("db.password/db.password_file require db.driver postgres or mysql (sqlite has no password)")
+	}
 	if c.SMTP.Enabled {
 		switch c.SMTP.TLSMode {
 		case "", "starttls", "tls", "none":
@@ -252,6 +300,14 @@ func (c Config) Validate() error {
 	if c.Env == "prod" && c.Web.Enabled && !c.Web.SecureCookies {
 		return fmt.Errorf("web.secure_cookies must be true when env is \"prod\"")
 	}
+	// env="dev" downgrades real controls: the CSRF origin check falls open for
+	// requests carrying neither Origin nor Referer, and POST /api/debug is
+	// mounted. An https base URL means this is a real deployment, so treat the
+	// combination as a misconfiguration rather than letting a stray NOPLIN_ENV
+	// quietly weaken a public server.
+	if c.Env == "dev" && strings.HasPrefix(strings.ToLower(c.BaseURL), "https://") {
+		return fmt.Errorf("env must not be \"dev\" when base_url is https (dev relaxes the CSRF origin check and mounts /api/debug)")
+	}
 	if c.Security.LoginMaxAttempts <= 0 {
 		return fmt.Errorf("security.login_max_attempts must be positive")
 	}
@@ -264,12 +320,93 @@ func (c Config) Validate() error {
 	if c.JEX.MaxImportBytes <= 0 {
 		return fmt.Errorf("jex.max_import_bytes must be positive")
 	}
+	if _, err := c.ListenerTimeouts(); err != nil {
+		return err
+	}
 	for _, cidr := range c.Security.TrustedProxies {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			return fmt.Errorf("security.trusted_proxies: %q is not a valid CIDR", cidr)
 		}
 	}
+	// A bare proxy count trusts the X-Forwarded-For of whatever peer connects,
+	// so anyone who can reach the app port directly picks their own
+	// rate-limit bucket and their own audit-log identity. That is only
+	// defensible if the listener is genuinely unreachable except through the
+	// proxy, which is not something the process can verify — so require the
+	// operator to name the proxies in production.
+	if c.Env == "prod" && c.Security.TrustedProxyCount > 0 && len(c.Security.TrustedProxies) == 0 {
+		return fmt.Errorf("security.trusted_proxy_count requires security.trusted_proxies (the proxy CIDRs) when env is \"prod\"")
+	}
 	return nil
+}
+
+// ProxyTrustConfigured reports whether any trusted-proxy policy is set. When
+// false and the server sits behind a reverse proxy, every request resolves to
+// the proxy's own address: rate limiting degrades to one shared bucket and the
+// audit log records the proxy instead of the client. The serve path warns
+// about this at startup rather than failing, since a directly-exposed
+// deployment legitimately has no proxy.
+func (c Config) ProxyTrustConfigured() bool {
+	return len(c.Security.TrustedProxies) > 0 || c.Security.TrustedProxyCount > 0
+}
+
+// ListenerTimeouts is the parsed form of the security.*_timeout knobs.
+type ListenerTimeouts struct {
+	ReadHeader     time.Duration
+	Read           time.Duration
+	Write          time.Duration
+	Idle           time.Duration
+	MaxHeaderBytes int
+	MaxConns       int
+}
+
+// optionalDuration parses a Go duration string, treating "" as zero. A
+// negative value is rejected; zero means "no timeout" for the caller.
+func optionalDuration(field, s string) (time.Duration, error) {
+	if strings.TrimSpace(s) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q is not a valid duration (e.g. \"30s\")", field, s)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must not be negative", field)
+	}
+	return d, nil
+}
+
+// ListenerTimeouts parses and returns the HTTP listener hardening settings.
+func (c Config) ListenerTimeouts() (ListenerTimeouts, error) {
+	var t ListenerTimeouts
+	var err error
+	if t.ReadHeader, err = optionalDuration("security.read_header_timeout", c.Security.ReadHeaderTimeout); err != nil {
+		return t, err
+	}
+	if t.Read, err = optionalDuration("security.read_timeout", c.Security.ReadTimeout); err != nil {
+		return t, err
+	}
+	if t.Write, err = optionalDuration("security.write_timeout", c.Security.WriteTimeout); err != nil {
+		return t, err
+	}
+	if t.Idle, err = optionalDuration("security.idle_timeout", c.Security.IdleTimeout); err != nil {
+		return t, err
+	}
+	if c.Security.MaxHeaderBytes < 0 {
+		return t, fmt.Errorf("security.max_header_bytes must not be negative")
+	}
+	if c.Security.MaxConns < 0 {
+		return t, fmt.Errorf("security.max_conns must not be negative")
+	}
+	t.MaxHeaderBytes = c.Security.MaxHeaderBytes
+	t.MaxConns = c.Security.MaxConns
+	// Go derives IdleTimeout from ReadTimeout when it is zero, so leaving both
+	// unset would keep idle connections forever. Refuse that combination
+	// rather than silently shipping the hole this setting exists to close.
+	if t.Idle == 0 && t.Read == 0 {
+		return t, fmt.Errorf("security.idle_timeout and security.read_timeout must not both be 0 (idle connections would never be reaped)")
+	}
+	return t, nil
 }
 
 // LoginWindow parses the login rate-limit window duration.
@@ -319,6 +456,21 @@ func applyEnv(c *Config) {
 			}
 		}
 	}
+	// strList reads a comma-separated list. An explicitly empty value clears
+	// the list, so a container can opt out of a config-file default.
+	strList := func(key string, dst *[]string) {
+		v, ok := os.LookupEnv(key)
+		if !ok {
+			return
+		}
+		out := []string{}
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		*dst = out
+	}
 	boolean := func(key string, dst *bool) {
 		if v, ok := os.LookupEnv(key); ok {
 			if b, err := strconv.ParseBool(v); err == nil {
@@ -347,6 +499,8 @@ func applyEnv(c *Config) {
 	boolean("NOPLIN_BACKUP_GZIP", &c.Backup.Gzip)
 	str("NOPLIN_DB_DRIVER", &c.DB.Driver)
 	str("NOPLIN_DB_DSN", &c.DB.DSN)
+	str("NOPLIN_DB_PASSWORD", &c.DB.Password)
+	str("NOPLIN_DB_PASSWORD_FILE", &c.DB.PasswordFile)
 	num("NOPLIN_DB_MAX_CONNS", &c.DB.MaxConns)
 	str("NOPLIN_SECRET_KEY", &c.SecretKey)
 	boolean("NOPLIN_TWOFA_ENABLED", &c.TwoFA.Enabled)
@@ -368,10 +522,20 @@ func applyEnv(c *Config) {
 	str("NOPLIN_METRICS_TOKEN", &c.Metrics.Token)
 	i64("NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE", &c.Quota.DefaultMaxTotalSize)
 	boolean("NOPLIN_SETUP_REQUIRE_WIZARD", &c.Setup.RequireWizard)
+	// The CIDR list must be settable from the environment: without it a
+	// container deployment has only TRUSTED_PROXY_COUNT to reach for, which
+	// trusts the forwarding headers of whatever peer happens to connect.
+	strList("NOPLIN_SECURITY_TRUSTED_PROXIES", &c.Security.TrustedProxies)
 	num("NOPLIN_SECURITY_TRUSTED_PROXY_COUNT", &c.Security.TrustedProxyCount)
 	num("NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS", &c.Security.LoginMaxAttempts)
 	str("NOPLIN_SECURITY_LOGIN_WINDOW", &c.Security.LoginWindow)
 	i64("NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE", &c.Security.MaxWebRequestSize)
+	str("NOPLIN_SECURITY_READ_HEADER_TIMEOUT", &c.Security.ReadHeaderTimeout)
+	str("NOPLIN_SECURITY_READ_TIMEOUT", &c.Security.ReadTimeout)
+	str("NOPLIN_SECURITY_WRITE_TIMEOUT", &c.Security.WriteTimeout)
+	str("NOPLIN_SECURITY_IDLE_TIMEOUT", &c.Security.IdleTimeout)
+	num("NOPLIN_SECURITY_MAX_HEADER_BYTES", &c.Security.MaxHeaderBytes)
+	num("NOPLIN_SECURITY_MAX_CONNS", &c.Security.MaxConns)
 	i64("NOPLIN_JEX_MAX_IMPORT_BYTES", &c.JEX.MaxImportBytes)
 }
 

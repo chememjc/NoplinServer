@@ -10,6 +10,7 @@ import (
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
 )
@@ -60,6 +61,13 @@ var publishDurations = map[string]time.Duration{
 
 func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
+	// Unpublish is deliberately NOT gated: turning the feature off must let an
+	// admin and users tear existing links down, not freeze them in place.
+	if !h.featureEnabled("publishing") {
+		h.setFlash(w, "Note publishing is disabled on this server.")
+		http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+		return
+	}
 	password := r.PostFormValue("password")
 	var expires int64
 	if d, ok := publishDurations[r.PostFormValue("expiry")]; ok && d > 0 {
@@ -94,6 +102,11 @@ func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, us
 
 func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
+	if !h.featureEnabled("folder_sharing") {
+		h.setFlash(w, "Folder sharing is disabled on this server.")
+		http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+		return
+	}
 	masterKeyID := h.folderMasterKeyID(r.Context(), user.ID, jopID)
 	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID); err != nil {
 		h.shareError(w, r, err, "/notebooks?folder="+jopID)
@@ -136,6 +149,16 @@ func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, use
 
 func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	shareID := r.PathValue("shareID")
+	if !h.featureEnabled("folder_sharing") {
+		h.setFlash(w, "Folder sharing is disabled on this server.")
+		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		return
+	}
+	if !h.limiter.Allow(ratelimit.InviteActorKey(user.ID)) {
+		h.setFlash(w, "Too many invitations sent. Please wait a few minutes and try again.")
+		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		return
+	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	canWrite := r.PostFormValue("can_write") != ""
 	// masterKey is the E2EE folder key sealed to the recipient's public key by
@@ -163,14 +186,28 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
 	h.setFlash(w, "Invitation sent to "+email+".")
-	// Send invitation email asynchronously (best-effort, never fails the response).
+	// Send invitation email asynchronously (best-effort, never fails the
+	// response). Runs on the bounded background pool so a slow or hostile
+	// mail server cannot accumulate goroutines and sockets one invite at a
+	// time.
 	if h.featureEnabled("smtp") {
-		go h.sendShareInviteEmail(shareID, email, user.Email)
+		h.background(r, "share-invite", func(context.Context) error {
+			h.sendShareInviteEmail(shareID, email, user.Email)
+			return nil
+		})
 	}
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareUserAccept(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	// Accepting grants access to the owner's items, so it is a "new sharing
+	// happens" action and must be gated like create/invite. Reject and leave
+	// stay open: turning the switch off must never trap someone in a share.
+	if !h.featureEnabled("folder_sharing") {
+		h.setFlash(w, "Folder sharing is disabled on this server.")
+		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		return
+	}
 	if err := h.shares.Respond(r.Context(), user, r.PathValue("id"), true); err != nil {
 		h.shareError(w, r, err, "/notebooks")
 		return

@@ -240,3 +240,188 @@ func TestEnvOverridesPhase11(t *testing.T) {
 		t.Errorf("phase 11 env overrides not applied: %+v", cfg)
 	}
 }
+
+func TestDBPasswordEnvOverrides(t *testing.T) {
+	t.Setenv("NOPLIN_DB_DRIVER", "postgres")
+	t.Setenv("NOPLIN_DB_DSN", "postgres://noplin@db:5432/noplin?sslmode=disable")
+	t.Setenv("NOPLIN_DB_MAX_CONNS", "5")
+	t.Setenv("NOPLIN_DB_PASSWORD", "s3cret")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DB.Password != "s3cret" {
+		t.Errorf("db.password env override not applied: %+v", cfg.DB)
+	}
+
+	t.Setenv("NOPLIN_DB_PASSWORD", "")
+	t.Setenv("NOPLIN_DB_PASSWORD_FILE", "/run/secrets/db_password")
+	cfg2, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.DB.PasswordFile != "/run/secrets/db_password" {
+		t.Errorf("db.password_file env override not applied: %+v", cfg2.DB)
+	}
+	if cfg2.DB.Password != "" {
+		t.Errorf("db.password should be empty when only password_file is set: %+v", cfg2.DB)
+	}
+}
+
+func TestValidateDBPassword(t *testing.T) {
+	validPostgres := func() Config {
+		cfg := Default()
+		cfg.DB.Driver = "postgres"
+		cfg.DB.DSN = "postgres://noplin@db:5432/noplin?sslmode=disable"
+		cfg.DB.MaxConns = 5
+		return cfg
+	}
+
+	// (a) postgres + both password and password_file set is rejected.
+	both := validPostgres()
+	both.DB.Password = "pw"
+	both.DB.PasswordFile = "/run/secrets/db_password"
+	if err := both.Validate(); err == nil {
+		t.Error("db.password and db.password_file both set should fail validation")
+	}
+
+	// (b) sqlite + password is rejected (sqlite has no password).
+	sqlitePassword := Default()
+	sqlitePassword.DB.Driver = "sqlite"
+	sqlitePassword.DB.Password = "pw"
+	if err := sqlitePassword.Validate(); err == nil {
+		t.Error("sqlite with db.password should fail validation")
+	}
+
+	// (c) sqlite + password_file is rejected.
+	sqlitePasswordFile := Default()
+	sqlitePasswordFile.DB.Driver = "sqlite"
+	sqlitePasswordFile.DB.PasswordFile = "/run/secrets/db_password"
+	if err := sqlitePasswordFile.Validate(); err == nil {
+		t.Error("sqlite with db.password_file should fail validation")
+	}
+
+	// (d) postgres + password_file only passes validation.
+	postgresPasswordFile := validPostgres()
+	postgresPasswordFile.DB.PasswordFile = "/run/secrets/db_password"
+	if err := postgresPasswordFile.Validate(); err != nil {
+		t.Errorf("postgres with only db.password_file should validate: %v", err)
+	}
+}
+
+func TestLoadDBPasswordFileTOML(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	body := `
+base_url = "https://notes.example.com"
+[db]
+driver = "postgres"
+dsn = "postgres://noplin@db:5432/noplin?sslmode=disable"
+max_conns = 5
+password_file = "/run/secrets/x"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DB.PasswordFile != "/run/secrets/x" {
+		t.Errorf("db.password_file = %q, want /run/secrets/x", cfg.DB.PasswordFile)
+	}
+	if cfg.DB.Password != "" {
+		t.Errorf("db.password should be empty, got %q", cfg.DB.Password)
+	}
+}
+
+func TestListenerTimeoutDefaults(t *testing.T) {
+	c := Default()
+	tm, err := c.ListenerTimeouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every knob that bounds a connection must be non-zero by default: these
+	// are what stop slow-body and idle-keep-alive exhaustion when the app port
+	// is reachable without the reverse proxy in front of it.
+	if tm.ReadHeader <= 0 || tm.Read <= 0 || tm.Write <= 0 || tm.Idle <= 0 {
+		t.Fatalf("default timeouts must all be set: %+v", tm)
+	}
+	if tm.MaxHeaderBytes <= 0 {
+		t.Fatalf("max_header_bytes = %d, want positive", tm.MaxHeaderBytes)
+	}
+	if tm.MaxConns <= 0 {
+		t.Fatalf("max_conns = %d, want positive", tm.MaxConns)
+	}
+}
+
+func TestListenerTimeoutsRejectUnreapableIdleConns(t *testing.T) {
+	c := Default()
+	c.Security.IdleTimeout = "0"
+	c.Security.ReadTimeout = "0"
+	// net/http derives IdleTimeout from ReadTimeout, so zeroing both means
+	// idle keep-alives are never reaped. That must not be a silent config.
+	if _, err := c.ListenerTimeouts(); err == nil {
+		t.Fatal("idle_timeout=0 with read_timeout=0 should be rejected")
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("Validate should surface the same rejection")
+	}
+
+	// Either one alone is fine.
+	c.Security.ReadTimeout = "5m"
+	if _, err := c.ListenerTimeouts(); err != nil {
+		t.Fatalf("idle_timeout=0 with a read timeout should be allowed: %v", err)
+	}
+}
+
+func TestListenerTimeoutsRejectGarbage(t *testing.T) {
+	c := Default()
+	c.Security.ReadTimeout = "5 minutes"
+	if _, err := c.ListenerTimeouts(); err == nil {
+		t.Fatal("unparseable duration should be rejected")
+	}
+	c = Default()
+	c.Security.MaxConns = -1
+	if _, err := c.ListenerTimeouts(); err == nil {
+		t.Fatal("negative max_conns should be rejected")
+	}
+}
+
+func TestDevEnvRejectedWithHTTPSBaseURL(t *testing.T) {
+	// env=dev relaxes the CSRF origin check and mounts /api/debug, so it must
+	// not be combinable with what is obviously a real deployment.
+	c := Default()
+	c.Env = "dev"
+	c.BaseURL = "https://notes.example.com"
+	if err := c.Validate(); err == nil {
+		t.Fatal("env=dev with an https base_url should be rejected")
+	}
+	// The normal dev case still works.
+	c.BaseURL = "http://127.0.0.1:22300"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("env=dev on http should be allowed: %v", err)
+	}
+}
+
+func TestProdRequiresNamedProxiesWithProxyCount(t *testing.T) {
+	// A bare count trusts any peer's X-Forwarded-For, letting anyone who can
+	// reach the app port pick their own rate-limit bucket and audit identity.
+	c := Default()
+	c.Security.TrustedProxyCount = 1
+	if err := c.Validate(); err == nil {
+		t.Fatal("trusted_proxy_count without trusted_proxies should be rejected in prod")
+	}
+	c.Security.TrustedProxies = []string{"172.16.0.0/12"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("count plus a CIDR list should be accepted: %v", err)
+	}
+	// Neither set is fine (direct exposure); the serve path warns instead.
+	c = Default()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("no proxy config should be allowed: %v", err)
+	}
+	if c.ProxyTrustConfigured() {
+		t.Fatal("ProxyTrustConfigured should be false with no proxy settings")
+	}
+}

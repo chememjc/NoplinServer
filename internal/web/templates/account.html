@@ -8,7 +8,15 @@
   {{if not .Data.TwoFAAvailable}}
     <p class="muted">Two-factor authentication is not currently available on this server.</p>
   {{else if .Data.Enabled}}
-    <p><strong>Status:</strong> enabled.</p>
+    <p><strong>Status:</strong> enabled <span class="muted">— for this web interface.</span></p>
+    <p class="muted">
+      <strong>Note:</strong> two-factor authentication protects sign-in to this
+      web interface only. Joplin desktop, mobile and CLI clients sign in to the
+      sync API with your email and password alone — the sync protocol has no way
+      to prompt for a one-time code. Anyone who learns your password can still
+      read and modify all of your notes through a Joplin client, so keep using a
+      strong, unique password.
+    </p>
     {{if .Data.Required}}
       <p class="muted">An administrator requires two-factor authentication on your account, so it cannot be disabled.</p>
     {{else}}

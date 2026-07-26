@@ -5,6 +5,14 @@
 /noplin
 /dist/
 
+# Docker install path: image tarballs, per-deployment config, runtime data
+# (see DOCKER.md)
+/docker/dist/
+/docker/.env
+/docker/data/
+/docker/secrets/
+/docker/backups/
+
 # Local runtime data used during development
 /data/
 *.sqlite

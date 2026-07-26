@@ -44,17 +44,20 @@ data_dir = "./data"
 # stderr (captured by journald under systemd). Env: NOPLIN_LOG_LEVEL
 log_level = "info"
 
-# Maximum size in bytes of a single synced item, 0 = unlimited.
-# NOTE: the effective per-item limit is currently taken from each user's own
-# account record (model.User.MaxItemSize), not from this global field, so
-# setting this alone does not yet cap item size. It is kept here for
-# forward-compatibility. Env: NOPLIN_MAX_ITEM_SIZE
-max_item_size = 0
+# Maximum size in bytes of a single synced item. This is the global limit; a
+# user's own account record (max_item_size, set with `noplin user`) overrides it
+# when non-zero.
+#
+# 0 = unlimited, which is a poor choice on a public server: uploads are buffered
+# in memory, so one account can exhaust the host's RAM. Default 100 MiB.
+# Env: NOPLIN_MAX_ITEM_SIZE
+max_item_size = 104857600
 
 # Maximum size in bytes of a single HTTP request body. Must be positive.
-# Default is 250 MiB (262144000). Raise this if you sync very large resources,
-# and keep nginx's client_max_body_size at or above it. Env: NOPLIN_MAX_REQUEST_SIZE
-max_request_size = 262144000
+# Default is 110 MiB — max_item_size plus headroom for headers and the batch
+# envelope. Keep nginx's client_max_body_size at or above this.
+# Env: NOPLIN_MAX_REQUEST_SIZE
+max_request_size = 115343360
 
 # Login session lifetime in hours (applies to both API sync sessions and web UI
 # sessions). Must be positive. Env: NOPLIN_SESSION_TTL_HOURS
@@ -173,7 +176,23 @@ driver = "sqlite"
 # `listen` until you finish it) to collect and persist the connection string.
 # Set it here instead if you'd rather configure it up front / for
 # infrastructure-as-code deployments.
+#
+# The DSN does not have to carry the password — see password/password_file
+# below for supplying it separately (recommended: the DSN then stops being a
+# secret).
 dsn = ""
+
+# Postgres/MySQL password, supplied separately from the DSN. Overrides any
+# password embedded in the DSN; injected via the driver's own DSN machinery,
+# so no URL-encoding/escaping is needed regardless of password characters.
+# password and password_file are mutually exclusive, and both are rejected
+# when driver = "sqlite". password_file points at a file whose contents are
+# the password (trailing newlines trimmed — echo/editor-created files work);
+# it is re-read at every startup and is the recommended form for containers
+# and secret managers (e.g. /run/secrets/db_password, see DOCKER.md).
+# Env: NOPLIN_DB_PASSWORD / NOPLIN_DB_PASSWORD_FILE
+#password = ""
+#password_file = ""
 
 # Connection pool size for postgres/mysql (ignored for sqlite, which always
 # uses a 1-writer/8-reader pool pair). Must be positive when driver is not
@@ -183,7 +202,8 @@ max_conns = 20
 # --- PostgreSQL quick-start ---------------------------------------------
 #   sudo -u postgres createuser --pwprompt noplin
 #   sudo -u postgres createdb --owner=noplin noplin
-#   # dsn = "postgres://noplin:<password>@127.0.0.1:5432/noplin?sslmode=disable"
+#   # dsn = "postgres://noplin@127.0.0.1:5432/noplin?sslmode=disable"
+#   # password_file = "/etc/noplin/db_password"   # or embed it in the dsn
 #   # (use sslmode=require or a full TLS config for a remote Postgres server)
 #   noplin db init   --config /etc/noplin/config.toml   # apply migrations
 #   noplin db status --config /etc/noplin/config.toml   # verify connectivity
@@ -195,7 +215,8 @@ max_conns = 20
 #   GRANT ALL PRIVILEGES ON noplin.* TO 'noplin'@'%';
 #   FLUSH PRIVILEGES;
 #   SQL
-#   # dsn = "noplin:<password>@tcp(127.0.0.1:3306)/noplin?parseTime=false&collation=utf8mb4_bin"
+#   # dsn = "noplin@tcp(127.0.0.1:3306)/noplin?parseTime=false&collation=utf8mb4_bin"
+#   # password_file = "/etc/noplin/db_password"   # or embed it in the dsn
 #   noplin db init   --config /etc/noplin/config.toml
 #   noplin db status --config /etc/noplin/config.toml
 #
@@ -231,10 +252,15 @@ listen = "127.0.0.1:9101"
 token = ""
 
 [quota]
-# Global default per-user storage quota in bytes (owner-charged; 0 = unlimited).
-# A user's own max_total_size overrides this. Config default for the
+# Global default per-user storage quota in bytes (owner-charged). A user's own
+# max_total_size overrides this. Config default for the
 # quota.default_max_total_size setting. Env: NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE
-default_max_total_size = 0
+#
+# 0 = unlimited. On a public server that means any single account can fill the
+# volume and take the service down for everyone, so the default is 5 GiB.
+# The limit is enforced inside the UPDATE that charges usage, so it cannot be
+# raced by concurrent uploads.
+default_max_total_size = 5368709120
 
 [setup]
 # Force the first-run setup wizard even when a database is configured. Normally
@@ -244,17 +270,54 @@ require_wizard = false
 
 [security]
 # Trusted reverse-proxy policy. X-Real-IP / X-Forwarded-For are honored ONLY
-# when the direct peer is trusted; otherwise the peer address is used. Configure
-# EITHER a list of proxy CIDRs OR a count of proxies in front.
-trusted_proxies = []       # e.g. ["127.0.0.1/32", "10.0.0.0/8"]
+# when the direct peer is trusted; otherwise the peer address is used.
+#
+# SET THIS IF YOU RUN BEHIND A REVERSE PROXY. Otherwise every request is
+# attributed to the proxy's own address: all clients share one rate-limit
+# bucket, and the audit log records the proxy instead of the client. Noplin
+# logs a startup warning when neither setting is present.
+#
+#   nginx on the same host   trusted_proxies = ["127.0.0.1/32", "::1/128"]
+#   docker compose           trusted_proxies = ["172.16.0.0/12"]
+#                            (the container's peer is the bridge gateway)
+#
+# Env: NOPLIN_SECURITY_TRUSTED_PROXIES (comma-separated CIDRs).
+trusted_proxies = []
+# Number of proxies in front, when you need to skip hops in a chain. A CIDR
+# list, if set, still decides which peers are trusted. Setting a count with an
+# EMPTY trusted_proxies list trusts any peer's forwarding headers, which lets
+# anyone able to reach the app port pick their own rate-limit bucket and audit
+# identity — so that combination is refused when env = "prod".
 trusted_proxy_count = 0
-# Login rate limit (per client IP). Env: NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS,
-# NOPLIN_SECURITY_LOGIN_WINDOW
+# Login rate limit. Applied per client IP and, separately, per account: the
+# per-account bucket counts failures only and clears on success, so credential
+# spraying is throttled without letting a third party lock anyone out.
+# Env: NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS, NOPLIN_SECURITY_LOGIN_WINDOW
 login_max_attempts = 20
 login_window = "15m"
 # Max body size for web (non-import) requests, bytes. Env:
 # NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE
 max_web_request_size = 4194304
+
+# --- Listener hardening ------------------------------------------------------
+# Bounds on a single connection. ReadHeaderTimeout alone leaves a hole: Go
+# derives IdleTimeout from ReadTimeout, so with both unset a peer that finishes
+# its headers can hold a connection (and its goroutine and buffers) forever,
+# either by drip-feeding a body or by idling on keep-alive.
+#
+# Durations are Go duration strings; "0" disables an individual timeout, but
+# idle_timeout and read_timeout must not BOTH be 0.
+# Env: NOPLIN_SECURITY_READ_HEADER_TIMEOUT, _READ_TIMEOUT, _WRITE_TIMEOUT,
+# _IDLE_TIMEOUT, _MAX_HEADER_BYTES, _MAX_CONNS
+read_header_timeout = "15s"
+read_timeout  = "5m"    # generous enough for a large upload
+write_timeout = "5m"    # streaming responses push this forward as they progress
+idle_timeout  = "90s"   # reaps idle keep-alive connections
+max_header_bytes = 65536
+# Cap on simultaneously accepted connections per listener (0 = unlimited).
+# Bounds fd/goroutine exhaustion if the app port is ever reachable without the
+# reverse proxy in front of it.
+max_conns = 512
 
 [jex]
 # Max size of a web JEX import upload, bytes. Env: NOPLIN_JEX_MAX_IMPORT_BYTES

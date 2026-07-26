@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 )
 
 // userJSON is the {id,email} sub-object embedded in share responses.
@@ -53,8 +54,16 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, user 
 	)
 	switch {
 	case req.FolderID != "":
+		if !s.featureEnabled("folder_sharing") {
+			s.writeError(w, r, errForbidden("Folder sharing is disabled on this server"))
+			return
+		}
 		share, err = s.shares.CreateFolderShare(r.Context(), user, req.FolderID, req.MasterKeyID)
 	case req.NoteID != "":
+		if !s.featureEnabled("publishing") {
+			s.writeError(w, r, errForbidden("Note publishing is disabled on this server"))
+			return
+		}
 		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime)
 	default:
 		s.writeError(w, r, errBadRequest("folder_id or note_id is required"))
@@ -88,6 +97,13 @@ func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request, user *
 // handleShareGet: GET /api/shares/{id}. PUBLIC — no session. Only published
 // (type-1) note shares are returned; folder shares 404.
 func (s *Server) handleShareGet(w http.ResponseWriter, r *http.Request) {
+	// The kill switch must darken existing links, not merely stop new ones —
+	// an admin turning publishing off after an incident expects exposure to
+	// stop, and 404 is what an unpublished note already returns.
+	if !s.featureEnabled("publishing") {
+		s.writeError(w, r, errNotFound("Not found"))
+		return
+	}
 	share, err := s.shares.PublicNoteShare(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.writeError(w, r, err)
@@ -119,6 +135,18 @@ type shareUserAddRequest struct {
 
 // handleShareUserAdd: POST /api/shares/{id}/users. Invite a recipient.
 func (s *Server) handleShareUserAdd(w http.ResponseWriter, r *http.Request, user *model.User) {
+	if !s.featureEnabled("folder_sharing") {
+		s.writeError(w, r, errForbidden("Folder sharing is disabled on this server"))
+		return
+	}
+	// See web.inviteActorKey: the invite response necessarily reveals whether
+	// an address has an account, so throttle per inviter to keep that from
+	// being a bulk enumeration channel.
+	if !s.limiter.Allow(ratelimit.InviteActorKey(user.ID)) {
+		w.Header().Set("Retry-After", "300")
+		s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many invitations. Please try again later."})
+		return
+	}
 	var req shareUserAddRequest
 	if err := decodeJSON(r, &req); err != nil {
 		s.writeError(w, r, err)
@@ -198,6 +226,12 @@ func (s *Server) handleShareUserRespond(w http.ResponseWriter, r *http.Request, 
 	var accept bool
 	switch req.Status {
 	case model.ShareAccepted:
+		// Accepting grants access to the owner's items, so the kill switch
+		// applies here as it does to create/invite. Rejecting stays open.
+		if !s.featureEnabled("folder_sharing") {
+			s.writeError(w, r, errForbidden("Folder sharing is disabled on this server"))
+			return
+		}
 		accept = true
 	case model.ShareRejected:
 		accept = false

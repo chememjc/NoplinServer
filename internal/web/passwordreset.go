@@ -13,6 +13,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/store"
 )
 
@@ -58,18 +59,23 @@ func (h *Handler) handleForgot(w http.ResponseWriter, r *http.Request) {
 			forgotData{Unconfigured: true})
 		return
 	}
-	if !h.limiter.allow(h.clientIP(r)) {
+	emailAddr := strings.TrimSpace(r.PostFormValue("email"))
+	// Per-IP bounds the overall flood; per-address stops a distributed
+	// attacker from mail-bombing one user's inbox with reset links.
+	if !h.limiter.Allow(ratelimit.ForgotIPKey(h.clientIP(r)), ratelimit.ResetAccountKey(emailAddr)) {
 		h.render(w, r, http.StatusTooManyRequests, "forgot.html", "Forgot password", nil, nil,
 			forgotData{Sent: true}) // don't reveal rate-limit state distinctly
 		return
 	}
 
-	emailAddr := strings.TrimSpace(r.PostFormValue("email"))
-	// Always respond identically to avoid user enumeration.
+	// Always respond identically to avoid user enumeration — including in
+	// latency. Issuing the token performs a DELETE, an INSERT and a full SMTP
+	// conversation, so doing it inline makes a known address measurably slower
+	// to answer than an unknown one however uniform the rendered body is.
 	if emailAddr != "" {
-		if err := h.issueResetToken(r.Context(), emailAddr); err != nil {
-			h.log.Error("web: password reset issue failed", "err", err)
-		}
+		h.background(r, "password-reset", func(ctx context.Context) error {
+			return h.issueResetToken(ctx, emailAddr)
+		})
 	}
 	h.render(w, r, http.StatusOK, "forgot.html", "Forgot password", nil, nil, forgotData{Sent: true})
 }
@@ -164,7 +170,7 @@ func (h *Handler) handleReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	password := r.PostFormValue("password")
-	if len(password) < 8 {
+	if len(password) < MinPasswordLen {
 		h.render(w, r, http.StatusOK, "reset.html", "Reset password", nil, nil,
 			resetData{Token: raw, Error: "Choose a password of at least 8 characters."})
 		return

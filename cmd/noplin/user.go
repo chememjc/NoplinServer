@@ -9,17 +9,22 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
+	"curtisanalytical.com/noplin/internal/web"
 )
 
 const bcryptCost = 12
 
+// openStore is the shared CLI database entry point (user, jex import/export).
+// It goes through resolveDBConfig, not config.Load: when the first-run wizard
+// configured an external database, the driver/DSN live in the encrypted
+// bootstrap file, and a plain Load would silently fall back to the default
+// sqlite path — creating and operating on an empty database instead.
 func openStore(cfgPath string) (store.Store, error) {
-	cfg, err := config.Load(cfgPath)
+	cfg, err := resolveDBConfig(cfgPath)
 	if err != nil {
 		return nil, err
 	}
@@ -36,13 +41,20 @@ func openStore(cfgPath string) (store.Store, error) {
 
 // readPassword returns --password, else $NOPLIN_PASSWORD, else errors.
 func readPassword(flagVal string) (string, error) {
-	if flagVal != "" {
-		return flagVal, nil
+	pw := flagVal
+	if pw == "" {
+		pw = os.Getenv("NOPLIN_PASSWORD")
 	}
-	if v := os.Getenv("NOPLIN_PASSWORD"); v != "" {
-		return v, nil
+	if pw == "" {
+		return "", fmt.Errorf("provide a password via --password or the NOPLIN_PASSWORD environment variable")
 	}
-	return "", fmt.Errorf("provide a password via --password or the NOPLIN_PASSWORD environment variable")
+	// Same floor the web paths enforce. The CLI can create admin accounts, and
+	// that password is a single factor for the sync API by design, so it must
+	// not be exempt from the minimum.
+	if len(pw) < web.MinPasswordLen {
+		return "", fmt.Errorf("password must be at least %d characters", web.MinPasswordLen)
+	}
+	return pw, nil
 }
 
 func cmdUser(args []string) error {
@@ -174,7 +186,12 @@ func cmdUser(args []string) error {
 			if err := q.UpdateUser(ctx, u); err != nil {
 				return err
 			}
-			fmt.Printf("password reset for %s\n", u.Email)
+			// This is the documented break-glass path, so it must also cut
+			// off any session an attacker already holds.
+			if err := q.DeleteSessionsByUser(ctx, u.ID); err != nil {
+				return err
+			}
+			fmt.Printf("password reset for %s (all sessions revoked)\n", u.Email)
 			return nil
 		})
 

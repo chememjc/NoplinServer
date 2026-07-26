@@ -334,3 +334,90 @@ func TestPublicKeyForEmail(t *testing.T) {
 		t.Fatalf("unknown email err = %v, want ErrNotFound", err)
 	}
 }
+
+// A share recipient can READ the owner's items, and ItemByJopID resolves them
+// through the user_items access join. Sharing and publishing must nonetheless
+// be owner-only: the three tests below pin that boundary.
+
+func TestRecipientCannotPublishOwnersNote(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	// Read-only membership: the weakest role there is.
+	acceptedFolderShare(t, st, owner, recipient, false, "n1")
+
+	if _, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("recipient publishing the owner's note: err = %v, want ErrForbidden", err)
+	}
+	// No share row was created, so nothing is exposed publicly.
+	if sh, _ := st.Read().ShareByNote(ctx, recipient.ID, "notejopn1"); sh != nil {
+		t.Fatal("a publish share was created for a non-owner")
+	}
+	// The owner is still able to publish their own note.
+	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0); err != nil {
+		t.Fatalf("owner publishing their own note: %v", err)
+	}
+}
+
+func TestRecipientCannotShareOwnersFolder(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	// can_write is deliberately true here: even a full collaborator may not
+	// create a rival share over the owner's folder (which would survive the
+	// owner's unshare, since revocation matches on the owner's share id).
+	acceptedFolderShare(t, st, owner, recipient, true, "n1")
+
+	if _, err := shares.CreateFolderShare(ctx, recipient, "folderjop", ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("recipient sharing the owner's folder: err = %v, want ErrForbidden", err)
+	}
+	if sh, _ := st.Read().ShareByFolder(ctx, recipient.ID, "folderjop"); sh != nil {
+		t.Fatal("a folder share was created for a non-owner")
+	}
+}
+
+func TestRecipientCannotReparentOwnersItemIntoOwnShare(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	items := NewItems(st, 0)
+
+	// Recipient holds write access to the owner's note "n1".
+	_, shared := acceptedFolderShare(t, st, owner, recipient, true, "n1")
+	note := shared[1]
+
+	// Recipient owns a separate root folder and shares it — legitimately.
+	makeItem(t, st, recipient, "bobfolder", "bobfolderjop", "", model.JopFolder, "")
+	bobShare, err := shares.CreateFolderShare(ctx, recipient, "bobfolderjop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Moving the OWNER's item into the recipient's own share would let the
+	// recipient fan it out to third parties of their choosing.
+	_, err = items.Save(ctx, recipient, note.Name, []byte("body2"), bobShare.ID)
+	if !errors.Is(err, ErrReadOnlyItem) {
+		t.Fatalf("re-parenting the owner's item: err = %v, want ErrReadOnlyItem", err)
+	}
+	got, err := st.Read().ItemByName(ctx, owner.ID, note.Name)
+	if err != nil || got == nil {
+		t.Fatalf("re-read owner item: %v", err)
+	}
+	if got.JopShareID == bobShare.ID {
+		t.Fatal("item was re-parented into the recipient's share")
+	}
+
+	// The recipient may still edit the item in place, and the owner may still
+	// move their own item between their own shares.
+	if _, err := items.Save(ctx, recipient, note.Name, []byte("body3"), got.JopShareID); err != nil {
+		t.Fatalf("in-place edit by a write-capable recipient: %v", err)
+	}
+}

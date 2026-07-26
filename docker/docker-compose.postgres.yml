@@ -1,0 +1,56 @@
+# Noplin Server — PostgreSQL override.
+#
+# Activate by setting, in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml
+# then just `docker compose up -d` — no -f flags needed, Compose picks this
+# file up automatically via COMPOSE_FILE.
+#
+# The DB password lives ONLY in ./secrets/db_password (host file, owner
+# 65532, mode 0400). Compose file-secrets are read-only bind mounts that
+# preserve the host file's owner/mode, so the container sees the same
+# owner/permissions inside /run/secrets.
+#
+# sslmode=disable below is fine here: db is only reachable over the private
+# compose network, not the public internet.
+
+services:
+  db:
+    image: postgres:16
+    container_name: noplin-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: noplin
+      POSTGRES_DB: noplin
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - noplin-pgdata:/var/lib/postgresql/data
+    # No ports published — reachable only on the compose network.
+    healthcheck:
+      # The postgres image ships no healthcheck of its own.
+      test: ["CMD-SHELL", "pg_isready -U noplin -d noplin"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  noplin:
+    environment:
+      NOPLIN_DB_DRIVER: postgres
+      # DSN deliberately has NO password — noplin injects it from the secret
+      # (NOPLIN_DB_PASSWORD_FILE) at open time.
+      NOPLIN_DB_DSN: postgres://noplin@db:5432/noplin?sslmode=disable
+      NOPLIN_DB_PASSWORD_FILE: /run/secrets/db_password
+      # The built-in backup scheduler is SQLite-only — use pg_dump instead,
+      # see ../DOCKER.md.
+      NOPLIN_BACKUP_ENABLED: "false"
+    secrets: [db_password]
+    depends_on:
+      db:
+        condition: service_healthy
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+
+volumes:
+  noplin-pgdata:

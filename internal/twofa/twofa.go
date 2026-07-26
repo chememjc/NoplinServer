@@ -22,7 +22,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html/template"
 	"image/png"
+	"time"
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
@@ -32,10 +34,16 @@ import (
 // the shared secret.
 var base32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
 
+// totpPeriod is the code lifetime in seconds — the interoperable default, and
+// also the width of one "step" for replay tracking.
+const totpPeriod = 30
+
 // Manager derives enrollment material and verifies codes. It holds the 32-byte
 // AES key used to encrypt secrets at rest and is safe for concurrent use.
 type Manager struct {
 	key []byte
+	// now is the clock, overridable in tests to pin a TOTP step.
+	now func() time.Time
 }
 
 // NewManager returns a Manager using key (which must be 32 bytes for AES-256).
@@ -43,14 +51,22 @@ func NewManager(key []byte) (*Manager, error) {
 	if len(key) != 32 {
 		return nil, fmt.Errorf("twofa: key must be 32 bytes, got %d", len(key))
 	}
-	return &Manager{key: key}, nil
+	return &Manager{key: key, now: time.Now}, nil
 }
 
 // Enrollment is the material shown to a user while setting up 2FA.
 type Enrollment struct {
-	Secret    string // base32 shared secret (manual-entry fallback)
-	URI       string // otpauth://totp/... provisioning URI
-	QRDataURI string // data:image/png;base64,... QR of URI
+	Secret string // base32 shared secret (manual-entry fallback)
+	URI    string // otpauth://totp/... provisioning URI
+	// QRDataURI is a data:image/png;base64,... rendering of URI.
+	//
+	// It is typed template.URL rather than string because html/template's URL
+	// filter only permits http, https, mailto and relative references — a
+	// plain string here is rewritten to "#ZgotmplZ" and the QR silently never
+	// renders, pushing every enrolling user onto the type-the-base32-secret
+	// fallback. The value is server-generated PNG base64 with no user input in
+	// it, so marking it safe is sound.
+	QRDataURI template.URL
 }
 
 // Generate creates a fresh secret for account under issuer, returning the
@@ -59,7 +75,7 @@ func (m *Manager) Generate(issuer, account string) (encSecret string, enr *Enrol
 	key, err := totp.Generate(totp.GenerateOpts{
 		Issuer:      issuer,
 		AccountName: account,
-		Period:      30,
+		Period:      totpPeriod,
 		SecretSize:  20,
 		Digits:      otp.DigitsSix,
 		Algorithm:   otp.AlgorithmSHA1,
@@ -93,7 +109,7 @@ func (m *Manager) EnrollmentFromEnc(issuer, account, encSecret string) (*Enrollm
 	key, err := totp.Generate(totp.GenerateOpts{
 		Issuer:      issuer,
 		AccountName: account,
-		Period:      30,
+		Period:      totpPeriod,
 		Secret:      raw,
 		Digits:      otp.DigitsSix,
 		Algorithm:   otp.AlgorithmSHA1,
@@ -116,19 +132,54 @@ func enrollmentFromKey(key *otp.Key) (*Enrollment, error) {
 	return &Enrollment{
 		Secret:    key.Secret(),
 		URI:       key.URL(),
-		QRDataURI: "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()),
+		QRDataURI: template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())),
 	}, nil
 }
 
 // Verify reports whether code is a valid current TOTP for the encrypted
 // secret, allowing a ±1 step (30s) clock skew.
 func (m *Manager) Verify(encSecret, code string) (bool, error) {
+	ok, _, err := m.VerifyWithStep(encSecret, code)
+	return ok, err
+}
+
+// VerifyWithStep is Verify, additionally reporting which time step the code
+// belongs to.
+//
+// The caller needs the step to enforce one-time use. Validation accepts a ±1
+// step skew, so a single 6-digit code is valid for about 90 seconds and — with
+// nothing recording that it was used — can be replayed any number of times
+// within that window by anyone who observes it. RFC 6238 §5.2 requires
+// accepting a given code only once per user; persisting the step is what makes
+// that possible (see store.SetLastTOTPStep).
+//
+// Steps are probed newest-first so a code that is somehow valid for two steps
+// is attributed to the later one, which is the conservative choice: it burns
+// the wider window rather than leaving a replayable remainder.
+func (m *Manager) VerifyWithStep(encSecret, code string) (bool, int64, error) {
 	secret, err := m.Decrypt(encSecret)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	// totp.Validate uses Period 30, Skew 1, 6 digits, SHA1 — exactly our params.
-	return totp.Validate(code, secret), nil
+	opts := totp.ValidateOpts{
+		Period:    totpPeriod,
+		Skew:      0, // each candidate step is tested explicitly
+		Digits:    otp.DigitsSix,
+		Algorithm: otp.AlgorithmSHA1,
+	}
+	now := m.now()
+	for _, offset := range []int64{totpPeriod, 0, -totpPeriod} {
+		t := now.Add(time.Duration(offset) * time.Second)
+		ok, err := totp.ValidateCustom(code, secret, t, opts)
+		if err != nil {
+			// A malformed code is a failed attempt, not a server error.
+			continue
+		}
+		if ok {
+			return true, t.Unix() / totpPeriod, nil
+		}
+	}
+	return false, 0, nil
 }
 
 // --- encryption at rest ----------------------------------------------------

@@ -8,6 +8,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
 )
 
@@ -20,7 +21,7 @@ type sessionRequest struct {
 // {id, user_id} out. The id becomes the client's X-API-AUTH value.
 func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	ip := s.trust.From(r)
-	if !s.limiter.allow(ip) {
+	if !s.limiter.Allow(ratelimit.LoginIPKey(ip)) {
 		w.Header().Set("Retry-After", "300")
 		s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many login attempts. Please try again later."})
 		return
@@ -43,9 +44,22 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		req.Password = r.PostFormValue("password")
 	}
 
+	// Per-account throttling on the FAILURE path only — see the long comment
+	// in web/auth.go. Gating before verification would let anyone who knows an
+	// email address lock its owner out; this way a correct password always
+	// works and only failed guesses are rate-limited. The limiter instance is
+	// shared with the web UI (wired in cmd/noplin/serve.go), so the two
+	// surfaces draw on one budget per account rather than two.
+	acctKey := ratelimit.LoginAccountKey(req.Email)
 	sess, user, err := s.auth.Login(r.Context(), req.Email, req.Password, model.SessionAPI)
 	if errors.Is(err, service.ErrBadCredentials) {
+		s.limiter.Record(acctKey)
 		s.audit.Record(r.Context(), nil, req.Email, audit.LoginFailure, "api", "bad credentials", ip)
+		if !s.limiter.Allowed(acctKey) {
+			w.Header().Set("Retry-After", "300")
+			s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many failed attempts for this account. Please try again later."})
+			return
+		}
 		s.writeError(w, r, errForbidden("Invalid email or password"))
 		return
 	}
@@ -53,6 +67,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.limiter.Reset(acctKey)
 	s.audit.Record(r.Context(), user, user.Email, audit.LoginSuccess, "api", "", ip)
 	writeJSON(w, http.StatusOK, map[string]string{"id": sess.ID, "user_id": user.ID})
 }

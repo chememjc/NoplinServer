@@ -128,6 +128,11 @@ Noplin Server itself is released under the **MIT License** (see
 The steps below install Noplin as a hardened systemd service behind nginx.
 Adjust paths and the domain to taste.
 
+> **Docker instead?** The same binary also ships as a hardened container image
+> (distroless or alpine, SQLite/PostgreSQL/MySQL via docker compose, secret-file
+> credential handling, same nginx front end) — see [DOCKER.md](DOCKER.md) for
+> that install path.
+
 ### 1. Build the binary
 
 ```sh
@@ -266,7 +271,9 @@ Everything else is fixed at process start.
 | `[backup] retain` | `NOPLIN_BACKUP_RETAIN` | `14` | Snapshots to keep; must be positive. |
 | `[backup] gzip` | `NOPLIN_BACKUP_GZIP` | `true` | Gzip-compress snapshots. |
 | `[db] driver` | `NOPLIN_DB_DRIVER` | `sqlite` | `sqlite` \| `postgres` \| `mysql`. See [Multi-database support](#multi-database-support). |
-| `[db] dsn` | *(none — TOML/wizard only)* | *(empty)* | Connection string, required for `postgres`/`mysql` (ignored for `sqlite`). An empty DSN with a non-sqlite driver triggers the first-run [setup wizard](#the-first-run-setup-wizard) instead of failing at boot. No env override exists for this field (by design — put credentials in the TOML file or the wizard, not a var an operator might echo/log). |
+| `[db] dsn` | `NOPLIN_DB_DSN` | *(empty)* | Connection string, required for `postgres`/`mysql` (ignored for `sqlite`). An empty DSN with a non-sqlite driver triggers the first-run [setup wizard](#the-first-run-setup-wizard) instead of failing at boot. Keep the password **out** of an env-passed DSN — supply it via `password_file` (below) and use a password-less DSN instead. |
+| `[db] password` | `NOPLIN_DB_PASSWORD` | *(empty)* | Postgres/MySQL password, supplied separately from the DSN (overrides any password embedded there; no escaping/URL-encoding needed). Mutually exclusive with `password_file`; rejected for `sqlite`. |
+| `[db] password_file` | `NOPLIN_DB_PASSWORD_FILE` | *(empty)* | Path to a file holding the password (trailing newlines trimmed) — the recommended form for containers/secrets (e.g. `/run/secrets/db_password`, see [DOCKER.md](DOCKER.md)). Read at every startup, so rotating the file takes effect on restart. Mutually exclusive with `password`; rejected for `sqlite`. |
 | `[db] max_conns` | `NOPLIN_DB_MAX_CONNS` | `20` | Connection pool size for `postgres`/`mysql` (ignored for `sqlite`, which always uses a fixed 1-writer/8-reader pool pair). Must be positive when a non-sqlite driver has a non-empty DSN. |
 | `[twofa] enabled` | `NOPLIN_TWOFA_ENABLED` | `true` | Admin-level "allow 2FA" switch (enrollment is still opt-in per user unless an admin sets `totp_required` on the account). See [Two-factor authentication](#two-factor-authentication-2fa). |
 | `[twofa] issuer` | `NOPLIN_TWOFA_ISSUER` | *(empty)* | Issuer label shown in authenticator apps. Empty = the `base_url` host (e.g. `notes.example.com`), falling back to `"Noplin"` if `base_url` doesn't parse. |
@@ -356,6 +363,26 @@ be utf8mb4_bin, got …`):
 If the DSN's collation is unset, Noplin defaults it to `utf8mb4_bin` for you;
 if it's set to anything else, startup fails with a clear error rather than
 silently running with the wrong semantics.
+
+### Passing the password separately
+
+The DSN doesn't have to carry the password. `db.password_file` (or
+`db.password`) supplies it out-of-band and Noplin injects it at open time using
+the driver's own DSN machinery — no URL-encoding or escaping to get wrong, and
+the DSN itself stops being a secret:
+
+```toml
+[db]
+driver        = "postgres"
+dsn           = "postgres://noplin@127.0.0.1:5432/noplin?sslmode=disable"
+password_file = "/run/secrets/db_password"   # trailing newline is trimmed
+```
+
+The same works for `mysql` DSNs (`noplin@tcp(...)/noplin?...`). A password
+configured this way overrides any password embedded in the DSN, and also
+applies to DSNs entered through the [setup wizard](#the-first-run-setup-wizard)
+and to CLI commands (`noplin db status`, `user add`, ...). This is how the
+Docker compose variants ship credentials — see [DOCKER.md](DOCKER.md).
 
 ### `noplin db init` / `noplin db status`
 
@@ -757,6 +784,28 @@ TOTP (RFC 6238) two-factor authentication, self-enrolled per user, with
 recovery codes and optional admin oversight. Gated by the live-toggleable
 `twofa.enabled` setting.
 
+> **Scope: 2FA protects the web UI, not the sync API.**
+>
+> `POST /api/sessions` — how Joplin desktop, mobile and CLI clients log in —
+> accepts an email and password with no second factor, matching stock Joplin
+> Server. The sync protocol has no mechanism for an interactive challenge, so
+> requiring one would break every client.
+>
+> The practical consequence is worth being explicit about: **enabling 2FA does
+> not make your password sufficient-but-not-enough for your data.** An attacker
+> who learns your password can point a Joplin client at the server and read,
+> modify and delete everything in your account, and can publish your notes to
+> public links — all without ever touching the web UI. 2FA raises the bar for
+> the browser session (and therefore for admin actions), nothing more.
+>
+> So: use a strong, unique password even with 2FA enabled, and treat a password
+> compromise as a full account compromise. If a password does leak, an admin
+> reset (`noplin user reset-password`, or **Admin → Users → Reset password**)
+> now revokes every existing session, including live sync sessions.
+>
+> Codes are accepted once each — a code observed in transit cannot be replayed
+> within its ±30-second validity window.
+
 ### Enrolling
 
 1. From **Account**, click **Set up 2FA**. Noplin generates a secret and
@@ -1009,6 +1058,10 @@ Unlike the web UI, the CLI `noplin export` can target *any* account and always
 streams the whole account to a file or stdout.
 
 ## Backups
+
+> Running the Docker install? Its compose file mounts the snapshot directory
+> to `./backups` on the host — see the backup & restore runbook in
+> [DOCKER.md](DOCKER.md).
 
 **SQLite only.** Noplin's built-in backups are single-file SQLite snapshots
 taken with `VACUUM INTO` (safe to run while the server is live). Because all

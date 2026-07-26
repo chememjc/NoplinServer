@@ -34,6 +34,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("Settings", func(t *testing.T) { testSettings(t, newStore(t)) })
 	t.Run("AuditLog", func(t *testing.T) { testAuditLog(t, newStore(t)) })
 	t.Run("QuotaColumns", func(t *testing.T) { testQuotaColumns(t, newStore(t)) })
+	t.Run("ConsumeTOTPStep", func(t *testing.T) { testConsumeTOTPStep(t, newStore(t)) })
 }
 
 // testSettings round-trips the settings table (get/all/set/delete).
@@ -130,6 +131,98 @@ func testQuotaColumns(t *testing.T, s store.Store) {
 	got, _ = s.Read().UserByID(ctx, u.ID)
 	if got.TotalSize != 0 {
 		t.Fatalf("total_size should return to 0, got %d", got.TotalSize)
+	}
+
+	// ChargeUserTotalSize enforces the ceiling in SQL. The predicate and the
+	// RowsAffected semantics are dialect-sensitive, so this runs against
+	// sqlite, postgres and mysql alike.
+	var applied bool
+	mustWrite(t, s, func(q store.Q) (err error) {
+		applied, err = q.ChargeUserTotalSize(ctx, u.ID, 600, 1000)
+		return err
+	})
+	if !applied {
+		t.Fatal("charge within the limit should apply")
+	}
+	mustWrite(t, s, func(q store.Q) (err error) {
+		applied, err = q.ChargeUserTotalSize(ctx, u.ID, 600, 1000)
+		return err
+	})
+	if applied {
+		t.Fatal("charge crossing the limit should be refused")
+	}
+	got, _ = s.Read().UserByID(ctx, u.ID)
+	if got.TotalSize != 600 {
+		t.Fatalf("refused charge must not change total_size: got %d, want 600", got.TotalSize)
+	}
+	// Exactly reaching the limit is allowed (<=, not <).
+	mustWrite(t, s, func(q store.Q) (err error) {
+		applied, err = q.ChargeUserTotalSize(ctx, u.ID, 400, 1000)
+		return err
+	})
+	if !applied {
+		t.Fatal("charge landing exactly on the limit should apply")
+	}
+	// limit == 0 means unlimited.
+	mustWrite(t, s, func(q store.Q) (err error) {
+		applied, err = q.ChargeUserTotalSize(ctx, u.ID, 1<<20, 0)
+		return err
+	})
+	if !applied {
+		t.Fatal("limit 0 means unlimited and must always apply")
+	}
+	// A charge against a nonexistent user affects no rows.
+	mustWrite(t, s, func(q store.Q) (err error) {
+		applied, err = q.ChargeUserTotalSize(ctx, "no-such-user", 1, 0)
+		return err
+	})
+	if applied {
+		t.Fatal("charge against a missing user should report not-applied")
+	}
+}
+
+// testConsumeTOTPStep pins the TOTP replay guard's compare-and-set semantics
+// across dialects (RowsAffected on a no-op UPDATE differs between engines).
+func testConsumeTOTPStep(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	u := testUser(t, s)
+
+	var ok bool
+	consume := func(step int64) bool {
+		mustWrite(t, s, func(q store.Q) (err error) {
+			ok, err = q.ConsumeTOTPStep(ctx, u.ID, step)
+			return err
+		})
+		return ok
+	}
+	// Realistic step magnitudes (unix seconds / 30).
+	const now = int64(59_500_000)
+	if !consume(now) {
+		t.Fatal("first consumption of a step should apply")
+	}
+	if consume(now) {
+		t.Fatal("replaying the same step must be refused")
+	}
+	if consume(now - 1) {
+		t.Fatal("an older step (clock-skew replay) must be refused")
+	}
+	if !consume(now + 1) {
+		t.Fatal("a newer step should apply")
+	}
+
+	// Clock-jump self-heal: a stored step far in the FUTURE (left behind by a
+	// server whose clock was ahead) must not lock the user out permanently
+	// once the clock is corrected.
+	mustWrite(t, s, func(q store.Q) (err error) {
+		_, err = q.ConsumeTOTPStep(ctx, u.ID, now+100_000)
+		return err
+	})
+	if !consume(now + 2) {
+		t.Fatal("a stored step implausibly far ahead should be treated as clock-jump garbage, not a replay")
+	}
+	// ...but the slack must not open a replay window for adjacent steps.
+	if consume(now + 1) {
+		t.Fatal("the self-heal slack must not permit replaying a recent step")
 	}
 }
 

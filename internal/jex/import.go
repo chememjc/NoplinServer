@@ -23,6 +23,22 @@ var (
 	bodyRefRe = regexp.MustCompile(`:/([0-9a-fA-F]{32})`)
 )
 
+// Per-archive limits. The uploaded archive is already size-capped by the
+// caller (jex.max_import_bytes), but that bounds bytes on the wire, not
+// resident memory: .md entries are parsed and every *serial.Doc is retained
+// until pass 2, so an archive made entirely of item files turns its whole size
+// into live heap. These caps bound that independently.
+const (
+	// maxMDEntryBytes bounds a single item file. Typical notes are a few KB,
+	// but notes with pasted tables, long logs or inline base64 data URIs
+	// legitimately run to several MB — and silently skipping one is data loss
+	// on a restore. 16 MiB is comfortably above real content while still
+	// bounding heap (maxEntries is the other half of that bound).
+	maxMDEntryBytes = 16 << 20
+	// maxEntries bounds how many item files one archive may contain.
+	maxEntries = 200_000
+)
+
 // Stats summarizes one Import run.
 type Stats struct {
 	Notes     int
@@ -90,9 +106,18 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 
 		switch {
 		case mdNameRe.MatchString(name):
-			content, err := io.ReadAll(tr)
+			if len(entries) >= maxEntries {
+				return nil, fmt.Errorf("jex: archive contains more than %d item files", maxEntries)
+			}
+			// LimitReader with one spare byte so an oversized entry is
+			// detected rather than silently truncated into a parse error.
+			content, err := io.ReadAll(io.LimitReader(tr, maxMDEntryBytes+1))
 			if err != nil {
 				return nil, fmt.Errorf("jex: read %s: %w", name, err)
+			}
+			if len(content) > maxMDEntryBytes {
+				stats.Skipped = append(stats.Skipped, fmt.Sprintf("%s: item file exceeds %d bytes", name, maxMDEntryBytes))
+				continue
 			}
 			doc, err := serial.ParseDoc(content)
 			if err != nil {

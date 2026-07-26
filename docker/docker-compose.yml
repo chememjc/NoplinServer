@@ -1,0 +1,76 @@
+# Noplin Server — docker-compose deployment (SQLite, single container).
+#
+# Quick start:
+#   cp .env.example .env
+#   $EDITOR .env            # set NOPLIN_BASE_URL at minimum
+#   docker compose up -d
+#
+# See ../DOCKER.md for the full walkthrough (Postgres variant, metrics, backups,
+# reverse-proxy setup).
+
+services:
+  noplin:
+    image: ${NOPLIN_IMAGE:-noplin:latest}
+    container_name: noplin
+    restart: unless-stopped
+
+    # Must own the data directory (see NOPLIN_RUN_AS in .env.example).
+    user: "${NOPLIN_RUN_AS:-65532:65532}"
+
+    ports:
+      # Keep this on loopback; nginx terminates TLS (see ../deploy/nginx-noplin.conf).
+      - "${NOPLIN_BIND:-127.0.0.1:22300}:22300"
+      # Uncomment to expose metrics (also uncomment the NOPLIN_METRICS_* env
+      # vars below) — see ../DOCKER.md "Metrics".
+      # - "127.0.0.1:9101:9101"
+
+    volumes:
+      - "${NOPLIN_DATA:-./data}:/data"
+      # Dedicated backup mount so snapshots can be synced/rotated
+      # independently of the live DB; to revert to the old layout (backups
+      # inside the data dir) delete this mount AND the NOPLIN_BACKUP_DIR line
+      # below.
+      - "${NOPLIN_BACKUPS:-./backups}:/backups"
+      # Named-volume alternative — uncomment both here and at the bottom of
+      # this file (top-level `volumes:` block) to use a Docker-managed volume
+      # instead of a host bind mount. A matching noplin-backups volume can be
+      # set up the same way for the /backups mount above.
+      # - noplin-data:/data
+
+    environment:
+      NOPLIN_BASE_URL: ${NOPLIN_BASE_URL:?set NOPLIN_BASE_URL in .env (see .env.example)}
+      NOPLIN_BACKUP_DIR: /backups   # pairs with the /backups mount above
+      TZ: ${TZ:-Etc/UTC}
+      # Which peers' X-Forwarded-For to believe. Inside the container the peer
+      # is the Docker bridge gateway, so without this every request is
+      # attributed to that single address — one shared rate-limit bucket for
+      # the whole server, and an audit log that names the gateway instead of
+      # the client. See .env.example.
+      NOPLIN_SECURITY_TRUSTED_PROXIES: ${NOPLIN_SECURITY_TRUSTED_PROXIES:-172.16.0.0/12}
+      # Metrics: a second, separate listener (default off, port 9101). Also
+      # uncomment the "127.0.0.1:9101:9101" line in ports: above — see
+      # ../DOCKER.md "Metrics".
+      # NOPLIN_METRICS_ENABLED: "true"
+      # NOPLIN_METRICS_LISTEN: 0.0.0.0:9101
+      # NOPLIN_METRICS_TOKEN: change-me
+
+    # --- Hardening ------------------------------------------------------
+    # Equivalent to the systemd sandboxing in deploy/noplin.service.
+    read_only: true          # like ProtectSystem=strict — only /data and /tmp are writable
+    tmpfs:
+      # JEX import upload spool. Peak use is roughly 2x the archive per
+      # in-flight import (the upload spool plus the per-resource blob spool),
+      # and the server caps concurrent imports at 2 — so 1g comfortably covers
+      # the default 100 MiB import limit. Raise both together if you raise
+      # NOPLIN_JEX_MAX_IMPORT_BYTES.
+      - /tmp:size=1g,mode=1777
+    cap_drop:
+      - ALL                  # like CapabilityBoundingSet=
+    security_opt:
+      - no-new-privileges:true  # like NoNewPrivileges=true
+    init: true                # proper signal/zombie handling, PID 1
+
+# Named-volume alternative — uncomment both here and above (in volumes:) to
+# use a Docker-managed volume instead of a host bind mount.
+# volumes:
+#   noplin-data:

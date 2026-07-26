@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"curtisanalytical.com/noplin/internal/db"
@@ -234,5 +235,50 @@ func TestRunTwiceSameSecondGetsUniqueNames(t *testing.T) {
 		if openAndCountUsers(t, p) != 1 {
 			t.Fatalf("snapshot %s does not contain expected user row", p)
 		}
+	}
+}
+
+// TestSnapshotPermissions pins that a snapshot is never readable by other
+// local accounts. A backup is a complete copy of the database: password
+// hashes, wrapped TOTP secrets, live session ids and every note body.
+func TestSnapshotPermissions(t *testing.T) {
+	// A permissive umask is exactly the condition that made this a bug:
+	// SQLite creates the VACUUM INTO target itself at 0666 &^ umask.
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+
+	for _, gzip := range []bool{false, true} {
+		name := "raw"
+		if gzip {
+			name = "gzip"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			// A pre-existing, loosely-permissioned backup dir (what the
+			// documented Docker setup produces) must be tightened too.
+			backupDir := filepath.Join(dir, "backups")
+			if err := os.MkdirAll(backupDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			src, _ := newSourceDB(t)
+			path, err := Run(context.Background(), src.Reader, Options{Dir: backupDir, Gzip: gzip})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 {
+				t.Errorf("snapshot %s mode = %04o, want 0600", filepath.Base(path), perm)
+			}
+			di, err := os.Stat(backupDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := di.Mode().Perm(); perm != 0o700 {
+				t.Errorf("backup dir mode = %04o, want 0700", perm)
+			}
+		})
 	}
 }

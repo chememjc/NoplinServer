@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"curtisanalytical.com/noplin/internal/backup"
-	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 )
 
@@ -20,7 +19,12 @@ func cmdBackup(args []string) error {
 	noGzip := fs.Bool("no-gzip", false, "write an uncompressed .sqlite snapshot even if config enables gzip")
 	fs.Parse(args)
 
-	cfg, err := config.Load(*cfgPath)
+	// resolveDBConfig, not config.Load: with a wizard-configured external
+	// database a plain Load resolves to the default sqlite driver, and this
+	// command would then create, migrate and snapshot an *empty* database —
+	// producing a full retention window of useless backups that only reveal
+	// themselves at restore time.
+	cfg, err := resolveDBConfig(*cfgPath)
 	if err != nil {
 		return err
 	}

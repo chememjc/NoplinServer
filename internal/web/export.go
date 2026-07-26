@@ -179,7 +179,7 @@ func (h *Handler) handleExport(w http.ResponseWriter, r *http.Request, user *mod
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	stats, err := jex.ExportItems(r.Context(), h.st.Read(), user.ID, metas, w, true)
+	stats, err := jex.ExportItems(r.Context(), h.st.Read(), user.ID, metas, h.streamWriter(w), true)
 	if err != nil {
 		// The response is already committed; we can only log and stop.
 		h.log.Error("web: jex export stream failed", "user", user.ID, "scope", scope, "err", err)

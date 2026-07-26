@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -71,6 +72,14 @@ func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, 
 	password := r.PostFormValue("password")
 	if email == "" || password == "" {
 		h.setFlash(w, "Email and password are required.")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	// The self-service reset path enforces a floor; admin-created accounts
+	// must not be able to sit below it, especially since an admin can create
+	// other admins and the sync API accepts that password as a single factor.
+	if len(password) < MinPasswordLen {
+		h.setFlash(w, fmt.Sprintf("Password must be at least %d characters.", MinPasswordLen))
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
@@ -153,8 +162,8 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	id := r.PathValue("id")
 	password := r.PostFormValue("password")
-	if password == "" {
-		h.setFlash(w, "New password is required.")
+	if len(password) < MinPasswordLen {
+		h.setFlash(w, fmt.Sprintf("New password must be at least %d characters.", MinPasswordLen))
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
@@ -175,11 +184,27 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 		email = target.Email
 		target.PasswordHash = string(hash)
 		target.UpdatedTime = h.now()
-		return q.UpdateUser(r.Context(), target)
+		if err := q.UpdateUser(r.Context(), target); err != nil {
+			return err
+		}
+		// An admin-initiated reset is the break-glass response to a
+		// compromised account. Without this the attacker's existing session
+		// keeps working for the remainder of its TTL (12h by default) and
+		// keeps syncing the victim's entire notebook. The self-service reset
+		// path already does this (see passwordreset.go).
+		return q.DeleteSessionsByUser(r.Context(), target.ID)
 	})
 	if err != nil {
 		h.serverError(w, r, err)
 		return
+	}
+	// If the admin just reset their OWN password, the revocation above killed
+	// the session serving this request; re-issue it rather than bouncing them.
+	if id == user.ID {
+		if err := h.reissueSession(w, r, user); err != nil {
+			h.serverError(w, r, err)
+			return
+		}
 	}
 	h.audit.Record(r.Context(), user, "", audit.UserPassword, email, "", h.clientIP(r))
 	h.setFlash(w, "Password reset.")

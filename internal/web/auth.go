@@ -6,6 +6,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
 )
 
@@ -29,23 +30,43 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		h.forbidden(w, r, "Request origin rejected.")
 		return
 	}
-	if !h.limiter.allow(h.clientIP(r)) {
+	// Per-IP first: it is the bucket that protects the CPU, so it is checked
+	// before any bcrypt work happens.
+	if !h.limiter.Allow(ratelimit.LoginIPKey(h.clientIP(r))) {
 		h.renderLoginError(w, r, "Too many attempts. Please wait a few minutes and try again.")
 		return
 	}
 
 	email := r.PostFormValue("email")
 	password := r.PostFormValue("password")
+
+	// Per-account throttling applies to the FAILURE path only.
+	//
+	// Keying on the IP alone leaves password spraying from a botnet
+	// unthrottled. But gating the whole handler on a per-account counter hands
+	// anyone who knows an email address a lockout button: 20 wrong guesses and
+	// the real owner is refused for the rest of the window even with the
+	// correct password. So the password is verified first, and the account
+	// bucket only decides how a *failed* attempt is answered. A user who knows
+	// their own password is therefore never locked out, while a spraying
+	// attacker still pays a bcrypt and an IP-bucket slot per guess.
+	acctKey := ratelimit.LoginAccountKey(email)
 	user, err := h.auth.VerifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, service.ErrBadCredentials) {
+			h.limiter.Record(acctKey)
 			h.audit.Record(r.Context(), nil, email, audit.LoginFailure, "web", "bad credentials", h.clientIP(r))
+			if !h.limiter.Allowed(acctKey) {
+				h.renderLoginError(w, r, "Too many failed attempts for this account. Please wait a few minutes and try again.")
+				return
+			}
 			h.renderLoginError(w, r, "Invalid email or password.")
 			return
 		}
 		h.serverError(w, r, err)
 		return
 	}
+	h.limiter.Reset(acctKey)
 
 	// 2FA gate: if the user has TOTP enabled, defer the session and run a
 	// second-factor challenge. The password check is remembered only via the
@@ -81,6 +102,26 @@ func (h *Handler) completeWebLogin(w http.ResponseWriter, r *http.Request, user 
 	})
 	h.audit.Record(r.Context(), user, user.Email, audit.LoginSuccess, "web", "", h.clientIP(r))
 	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+// reissueSession mints a new session for user and replaces the cookie. Used
+// after an action that deliberately revokes all of the account's sessions
+// (2FA disable, self password reset) so the acting user stays signed in on a
+// fresh session id instead of being bounced to /login with no explanation.
+func (h *Handler) reissueSession(w http.ResponseWriter, r *http.Request, user *model.User) error {
+	sess, err := h.auth.CreateSession(r.Context(), user, model.SessionWeb)
+	if err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    sess.ID,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   h.cfg.Web.SecureCookies,
+	})
+	return nil
 }
 
 func (h *Handler) renderLoginError(w http.ResponseWriter, r *http.Request, msg string) {

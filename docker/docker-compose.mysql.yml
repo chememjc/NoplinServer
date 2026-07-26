@@ -1,0 +1,56 @@
+# Noplin Server — MySQL/MariaDB override.
+#
+# Activate by setting, in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.mysql.yml
+# then just `docker compose up -d` — no -f flags needed, Compose picks this
+# file up automatically via COMPOSE_FILE.
+#
+# The DB password lives ONLY in ./secrets/db_password (host file, owner
+# 65532, mode 0400). Compose file-secrets are read-only bind mounts that
+# preserve the host file's owner/mode, so the container sees the same
+# owner/permissions inside /run/secrets.
+
+services:
+  db:
+    image: mariadb:11
+    container_name: noplin-db
+    restart: unless-stopped
+    environment:
+      MARIADB_USER: noplin
+      MARIADB_DATABASE: noplin
+      MARIADB_PASSWORD_FILE: /run/secrets/db_password
+      # Same secret for root — the backup runbook in ../DOCKER.md uses root
+      # for mariadb-dump.
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - noplin-mysqldata:/var/lib/mysql
+    # No ports published — reachable only on the compose network.
+    healthcheck:
+      # mariadb init is slower than postgres — longer retry budget.
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  noplin:
+    environment:
+      NOPLIN_DB_DRIVER: mysql
+      # parseTime=false and collation=utf8mb4_bin are REQUIRED — noplin
+      # refuses other values at startup; see README "Multi-database support".
+      NOPLIN_DB_DSN: noplin@tcp(db:3306)/noplin?parseTime=false&collation=utf8mb4_bin
+      NOPLIN_DB_PASSWORD_FILE: /run/secrets/db_password
+      # The built-in backup scheduler is SQLite-only — use mariadb-dump
+      # instead, see ../DOCKER.md.
+      NOPLIN_BACKUP_ENABLED: "false"
+    secrets: [db_password]
+    depends_on:
+      db:
+        condition: service_healthy
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+
+volumes:
+  noplin-mysqldata:

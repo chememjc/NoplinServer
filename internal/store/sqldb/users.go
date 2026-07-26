@@ -8,6 +8,12 @@ import (
 	"curtisanalytical.com/noplin/internal/model"
 )
 
+// totpStepSkewSlack is how many TOTP steps ahead of a presented code a stored
+// last_totp_step may be before it is treated as clock-jump garbage rather than
+// a replay. Verification only accepts codes within ±1 step of now, so anything
+// beyond a couple of steps could not have been produced legitimately.
+const totpStepSkewSlack = 4
+
 const userCols = `id, email, password_hash, full_name, is_admin, enabled, max_item_size, ` +
 	`max_total_size, total_size, totp_secret, totp_enabled, totp_required, created_time, updated_time`
 
@@ -59,6 +65,53 @@ func (q *queries) UpdateUser(ctx context.Context, u *model.User) error {
 func (q *queries) AddUserTotalSize(ctx context.Context, userID string, delta int64) error {
 	_, err := q.exec(ctx, `UPDATE users SET total_size = total_size + ? WHERE id = ?`, delta, userID)
 	return err
+}
+
+// ChargeUserTotalSize applies a positive delta subject to limit, atomically.
+// The predicate lives in the UPDATE so the database, not the application,
+// decides — concurrent transactions for the same owner therefore serialize on
+// the row rather than all reading the same stale total and all succeeding.
+func (q *queries) ChargeUserTotalSize(ctx context.Context, userID string, delta, limit int64) (bool, error) {
+	res, err := q.exec(ctx,
+		`UPDATE users SET total_size = total_size + ?
+		 WHERE id = ? AND (? = 0 OR total_size + ? <= ?)`,
+		delta, userID, limit, delta, limit)
+	if err != nil {
+		return false, q.mapErr(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// ConsumeTOTPStep advances users.last_totp_step to step, but only if it is
+// strictly newer than what is stored. The strict inequality is the replay
+// check: a code from an already-consumed step (or an older one, which a
+// clock-skew replay would present) affects no rows and is refused.
+//
+// The second disjunct self-heals a clock jump. If the server's clock was ever
+// far ahead (a VM that booted before NTP settled), a successful login persists
+// a step far in the future; once the clock is corrected every subsequent code
+// would be `< last_totp_step` and the user would be permanently locked out of
+// 2FA with no self-service recovery. A stored step more than totpStepSkewSlack
+// ahead of the one being presented cannot have come from a real code, so it is
+// treated as bogus and overwritten. The slack is small enough that it grants
+// no replay window: a genuine replay is at most one step away.
+func (q *queries) ConsumeTOTPStep(ctx context.Context, userID string, step int64) (bool, error) {
+	res, err := q.exec(ctx,
+		`UPDATE users SET last_totp_step = ?
+		 WHERE id = ? AND (last_totp_step < ? OR last_totp_step > ?)`,
+		step, userID, step, step+totpStepSkewSlack)
+	if err != nil {
+		return false, q.mapErr(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func (q *queries) ListUsers(ctx context.Context) ([]model.User, error) {

@@ -122,6 +122,15 @@ func (h *Handler) handleAccount2FADisable(w http.ResponseWriter, r *http.Request
 		h.serverError(w, r, err)
 		return
 	}
+	// Disable revokes every session for the account, which is right — dropping
+	// a factor must not leave an attacker's session alive — but it also kills
+	// the one this request is using. Issue a fresh session so the user who just
+	// performed a deliberate action is not silently bounced to the login page.
+	// The rotation is a bonus: the old session id is no longer valid anywhere.
+	if err := h.reissueSession(w, r, user); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
 	h.audit.Record(r.Context(), user, user.Email, audit.TwoFADisable, "", "", h.clientIP(r))
 	h.setFlash(w, "Two-factor authentication disabled.")
 	http.Redirect(w, r, "/account", http.StatusSeeOther)

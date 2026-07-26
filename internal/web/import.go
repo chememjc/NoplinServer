@@ -36,6 +36,17 @@ func (h *Handler) handleImport(w http.ResponseWriter, r *http.Request, user *mod
 		h.notFound(w, r, "JEX import is disabled.")
 		return
 	}
+	// Bound concurrency before touching the disk: the body cap limits one
+	// upload's size, not how many run at once.
+	select {
+	case h.importSem <- struct{}{}:
+		defer func() { <-h.importSem }()
+	default:
+		h.render(w, r, http.StatusServiceUnavailable, "import.html", "Import", user, sess,
+			importResult{Error: "Another import is already running. Please try again in a few minutes."})
+		return
+	}
+
 	// The request body is already capped by ServeHTTP (jex.max_import_bytes).
 	file, hdr, err := r.FormFile("file")
 	if err != nil {

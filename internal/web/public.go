@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
 )
 
@@ -68,6 +69,12 @@ func (h *Handler) isUnlocked(r *http.Request, share *model.Share) bool {
 // share row is the sole authorization; folder shares and unknown ids are 404.
 func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// The admin kill switch has to darken links that already exist, otherwise
+	// turning publishing off during an incident stops nothing that matters.
+	if !h.featureEnabled("publishing") {
+		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
+		return
+	}
 	share, err := h.shares.PublicNoteShare(r.Context(), id)
 	if err != nil {
 		h.publicServerError(w, err)
@@ -118,8 +125,24 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 // short-lived unlock cookie. This route is public but same-origin-checked.
 func (h *Handler) handlePublicUnlock(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !h.featureEnabled("publishing") {
+		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
+		return
+	}
 	if err := r.ParseForm(); err != nil || !h.sameOrigin(r) {
 		h.renderPublic(w, http.StatusForbidden, publicShareData{NotFound: true})
+		return
+	}
+	// This route is anonymous and each attempt costs a bcrypt cost-12
+	// comparison (~250ms of CPU), which makes it both an unlimited online
+	// brute force against a user-chosen publish password and a cheap
+	// CPU-exhaustion primitive. Throttle before doing any hashing: per IP,
+	// and per share so one link cannot be ground down from many addresses.
+	// sameOrigin above is not a control here — a non-browser client sets
+	// Origin freely.
+	if !h.limiter.Allow(ratelimit.UnlockIPKey(h.clientIP(r)), ratelimit.UnlockShareKey(id)) {
+		w.Header().Set("Retry-After", "300")
+		h.renderPublic(w, http.StatusTooManyRequests, publicShareData{Locked: true, BadPass: true, ShareID: id})
 		return
 	}
 	share, err := h.shares.PublicNoteShare(r.Context(), id)
@@ -140,6 +163,9 @@ func (h *Handler) handlePublicUnlock(w http.ResponseWriter, r *http.Request) {
 		h.renderPublic(w, http.StatusUnauthorized, publicShareData{Locked: true, BadPass: true, ShareID: share.ID})
 		return
 	}
+	// Correct password: clear the per-share budget so a popular link shared
+	// with many people does not throttle itself.
+	h.limiter.Reset(ratelimit.UnlockShareKey(share.ID))
 	http.SetCookie(w, &http.Cookie{
 		Name:     h.unlockCookieName(share.ID),
 		Value:    h.unlockToken(share),
@@ -157,6 +183,10 @@ func (h *Handler) handlePublicUnlock(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	resID := r.PathValue("resourceID")
+	if !h.featureEnabled("publishing") {
+		http.NotFound(w, r)
+		return
+	}
 	if !resourceIDRe.MatchString(resID) || len(resID) != 32 {
 		http.NotFound(w, r)
 		return
@@ -214,7 +244,11 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", publicCSP)
-	if isImageMime(mime) {
+	// A password-protected link's content must not be retained by a shared
+	// proxy or a CDN placed in front of the reverse proxy and then handed to
+	// clients that never presented the unlock cookie.
+	h.setPublicCacheHeaders(w, share)
+	if isInlineImageMime(mime) {
 		w.Header().Set("Content-Type", mime)
 		w.Header().Set("Content-Disposition", "inline")
 	} else {
@@ -225,8 +259,54 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	w.Write(blob)
 }
 
-func isImageMime(m string) bool {
-	return len(m) >= 6 && m[:6] == "image/"
+// isInlineImageMime reports whether a resource may be served with its declared
+// Content-Type and Content-Disposition: inline.
+//
+// The mime string comes from the uploader's own resource metadata item, so it
+// is fully attacker-controlled. A prefix test on "image/" therefore admits
+// image/svg+xml — and an SVG served inline from this origin is an active
+// document, not a picture: it can carry <script>, and a victim who follows the
+// resource URL executes it with their session cookie attached. The markdown
+// renderer already excludes SVG from data: image URLs for exactly this reason
+// (see dataImageSubtypes); this is the same allowlist, applied to the same
+// threat, so the two paths cannot disagree.
+//
+// Today the public page's CSP has no script-src at all and would block the
+// script anyway. That is one header away from being the only thing standing
+// between a user upload and stored XSS, which is not where a control belongs.
+func isInlineImageMime(m string) bool {
+	// Strip any parameters ("image/png; charset=..."), then compare exactly.
+	if i := strings.IndexByte(m, ';'); i >= 0 {
+		m = m[:i]
+	}
+	m = strings.ToLower(strings.TrimSpace(m))
+	sub, ok := strings.CutPrefix(m, "image/")
+	if !ok {
+		return false
+	}
+	for _, allowed := range inlineImageSubtypes {
+		if sub == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// inlineImageSubtypes are the image subtypes served with their real
+// Content-Type and Content-Disposition: inline.
+//
+// This is deliberately a separate list from markdown.go's dataImageSubtypes,
+// which governs a different threat (what may appear in a data: URI inside note
+// markup) and is intentionally minimal. Here the concern is only "can a
+// browser treat this as an active document", so every inert raster format
+// belongs — restricting it to the data:-URI four would break BMP/TIFF/AVIF/
+// HEIC attachments and the non-canonical but common "image/jpg".
+//
+// The exclusions are what matter: svg+xml (scriptable), and anything
+// non-raster, which fall through to octet-stream + attachment.
+var inlineImageSubtypes = []string{
+	"png", "jpeg", "jpg", "gif", "webp",
+	"bmp", "tiff", "avif", "heic", "heif", "x-icon", "vnd.microsoft.icon",
 }
 
 // noteReferencesResource reports whether the published note links to resID via
@@ -257,8 +337,29 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 	}
 	w.Header().Set("Content-Security-Policy", publicCSP)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// What this page renders depends on the unlock cookie, and for a
+	// password-protected link the body is the secret itself. renderPublic does
+	// not know which share it is serving, so it takes the conservative branch
+	// unconditionally; the pages are small and uncached delivery costs little.
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Vary", "Cookie")
 	w.WriteHeader(status)
 	buf.WriteTo(w)
+}
+
+// setPublicCacheHeaders keeps password-protected content out of shared caches.
+// Without this a proxy or CDN in front of the reverse proxy may heuristically
+// cache a 200 that carries no freshness information and later hand it to a
+// client that never presented the unlock cookie.
+func (h *Handler) setPublicCacheHeaders(w http.ResponseWriter, share *model.Share) {
+	w.Header().Set("Vary", "Cookie")
+	if share != nil && share.PasswordHash == "" {
+		// Deliberately public: a short shared-cache lifetime is fine and helps
+		// a widely circulated link.
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 }
 
 func (h *Handler) publicServerError(w http.ResponseWriter, err error) {

@@ -21,6 +21,7 @@ import (
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/metrics"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/setup"
@@ -81,12 +82,25 @@ func resolveBoot(ctx context.Context, cfg config.Config, key []byte, logger *slo
 		return cfg, fmt.Errorf("setup token: %w", err)
 	}
 	baseURL := strings.TrimRight(cfg.BaseURL, "/")
-	logger.Warn(fmt.Sprintf("Setup token: %s — open %s/setup?token=%s", token, baseURL, token),
+	// Log where the token is, never what it is. That token authorizes the
+	// wizard, which opens a database connection to an operator-supplied host —
+	// so it is security-critical, and the log is the wrong place for it:
+	// journald, `docker logs` and any log shipper would all retain a copy.
+	// The file itself is 0600 and removed once setup completes.
+	_ = token
+	logger.Warn(fmt.Sprintf("First-run setup is armed. Read the one-time token from the file below, then open %s/setup", baseURL),
 		"token_file", cfg.SetupTokenPath())
-	srv := &http.Server{Addr: cfg.Listen, Handler: wz.Handler(), ReadHeaderTimeout: 15 * time.Second}
+	srv, timeouts, err := newHTTPServer(cfg, cfg.Listen, wz.Handler())
+	if err != nil {
+		return cfg, err
+	}
+	ln, err := listen(srv, timeouts.MaxConns)
+	if err != nil {
+		return cfg, err
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -215,6 +229,16 @@ func cmdServe(args []string) error {
 	apiSrv := api.NewServer(cfg, st, logger, version, shareSync.Nudge())
 	apiSrv.SetMetrics(met)
 	apiSrv.SetSettings(set)
+	// One login limiter across both surfaces. The web UI and the sync API
+	// authenticate the same accounts, so a per-account failure budget only
+	// works if they share it — otherwise an attacker alternates surfaces for
+	// double the guesses, and a throttle on one does not apply to the other.
+	loginWindow, err := cfg.LoginWindow()
+	if err != nil {
+		return err
+	}
+	loginLimiter := ratelimit.New(cfg.Security.LoginMaxAttempts, loginWindow)
+	apiSrv.SetLoginLimiter(loginLimiter)
 	// The API and web share one quota provider (global default from settings).
 	quotaProvider := func() int64 {
 		return set.Int(settings.QuotaDefaultMaxTotalSize, cfg.Quota.DefaultMaxTotalSize)
@@ -253,6 +277,7 @@ func cmdServe(args []string) error {
 		}
 
 		webH := web.NewHandler(cfg, st, auth, items, shares, twoFA, mailer, set, auditLog, logger, backupNow)
+		webH.SetLoginLimiter(loginLimiter)
 		webH.SetDBHandle(d)
 		webH.SetMetrics(met)
 		root.Handle("/", webH)
@@ -263,16 +288,36 @@ func cmdServe(args []string) error {
 		})
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           root,
-		ReadHeaderTimeout: 15 * time.Second,
+	// Rate limiting and audit attribution are only as good as the client IP.
+	// Behind a reverse proxy with no trust policy configured, every request
+	// resolves to the proxy's own address: all clients share one rate-limit
+	// bucket and the audit log records the proxy for every event.
+	if !cfg.ProxyTrustConfigured() {
+		logger.Warn("security.trusted_proxies is not configured: if this server sits behind a reverse proxy, " +
+			"every request will be attributed to the proxy's address (shared rate-limit buckets, useless audit IPs). " +
+			"Set security.trusted_proxies (or NOPLIN_SECURITY_TRUSTED_PROXIES) to the proxy's CIDR.")
+	}
+	if w := db.InsecureTransportWarning(cfg.DB); w != "" {
+		logger.Warn("insecure database transport: " + w)
+	}
+	if cfg.Env == "dev" {
+		logger.Warn("env is \"dev\": the CSRF origin check falls open when a request carries neither " +
+			"Origin nor Referer, and POST /api/debug is mounted. Never run a public deployment this way.")
+	}
+
+	srv, timeouts, err := newHTTPServer(cfg, cfg.Listen, root)
+	if err != nil {
+		return err
+	}
+	ln, err := listen(srv, timeouts.MaxConns)
+	if err != nil {
+		return err
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("noplin server listening", "addr", cfg.Listen, "version", version, "db", dbDescription(cfg))
-		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -293,7 +338,16 @@ func cmdServe(args []string) error {
 func serveMetrics(ctx context.Context, cfg config.Config, met *metrics.Metrics, logger *slog.Logger) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", met.Handler(cfg.Metrics.Token))
-	srv := &http.Server{Addr: cfg.Metrics.Listen, Handler: mux, ReadHeaderTimeout: 15 * time.Second}
+	srv, timeouts, err := newHTTPServer(cfg, cfg.Metrics.Listen, mux)
+	if err != nil {
+		logger.Error("metrics listener config invalid", "err", err)
+		return
+	}
+	ln, err := listen(srv, timeouts.MaxConns)
+	if err != nil {
+		logger.Error("metrics listener failed", "err", err)
+		return
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -301,7 +355,7 @@ func serveMetrics(ctx context.Context, cfg config.Config, met *metrics.Metrics, 
 		srv.Shutdown(shutdownCtx)
 	}()
 	logger.Info("metrics endpoint enabled", "addr", cfg.Metrics.Listen, "guarded", cfg.Metrics.Token != "")
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("metrics listener failed", "err", err)
 	}
 }
@@ -311,7 +365,9 @@ func cmdMigrate(args []string) error {
 	cfgPath := fs.String("config", "", "path to config.toml")
 	fs.Parse(args)
 
-	cfg, err := config.Load(*cfgPath)
+	// See openStore: the wizard's bootstrap file must be honored here too, or
+	// `noplin migrate` migrates the wrong (default sqlite) database.
+	cfg, err := resolveDBConfig(*cfgPath)
 	if err != nil {
 		return err
 	}

@@ -11,6 +11,7 @@ import (
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
@@ -33,10 +34,13 @@ type Server struct {
 	delta   *service.Delta
 	locks   *service.Locks
 	shares  *service.Shares
-	limiter *loginLimiter
+	limiter *ratelimit.Limiter
 	trust   clientip.Trust
 	audit   *audit.Logger
 	metrics *metrics.Metrics
+	// settings is the DB-backed runtime toggle layer. Nil until SetSettings
+	// runs, in which case featureEnabled falls back to the static config.
+	settings *settings.Service
 }
 
 // New builds the root HTTP handler. The web UI mounts alongside /api in a
@@ -72,7 +76,7 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 		delta:   delta,
 		locks:   service.NewLocks(st, cfg.LockTTL()),
 		shares:  service.NewShares(st),
-		limiter: newLoginLimiter(cfg.Security.LoginMaxAttempts, window),
+		limiter: ratelimit.New(cfg.Security.LoginMaxAttempts, window),
 		trust:   trust,
 		audit:   audit.New(st, log),
 	}
@@ -90,9 +94,43 @@ func (s *Server) SetSettings(set *settings.Service) {
 	if set == nil {
 		return
 	}
+	s.settings = set
 	s.delta.SetWithItems(func() bool {
 		return set.Bool(settings.FeatureDeltaWithItems, s.cfg.Features.DeltaWithItems)
 	})
+}
+
+// featureEnabled mirrors the web handler's gate so an admin kill switch means
+// the same thing on both surfaces. Turning "publishing" off in /admin/settings
+// must stop the sync API from minting public links too, not just the web form.
+func (s *Server) featureEnabled(name string) bool {
+	static := map[string]bool{
+		"publishing":     s.cfg.Features.Publishing,
+		"folder_sharing": s.cfg.Features.FolderSharing,
+	}[name]
+	if s.settings == nil {
+		return static
+	}
+	switch name {
+	case "publishing":
+		return s.settings.Bool(settings.FeaturePublishing, static)
+	case "folder_sharing":
+		return s.settings.Bool(settings.FeatureFolderSharing, static)
+	}
+	return static
+}
+
+// SetLoginLimiter replaces the server's own limiter with a shared instance.
+//
+// The web UI and the sync API authenticate the same accounts, so they must
+// draw on ONE per-account failure budget: with two independent limiters an
+// attacker simply alternates surfaces for double the guesses, and a throttle
+// triggered on one surface does not apply to the other. cmd/noplin/serve.go
+// builds the shared limiter and injects it into both. nil is ignored.
+func (s *Server) SetLoginLimiter(l *ratelimit.Limiter) {
+	if l != nil {
+		s.limiter = l
+	}
 }
 
 // SetMetrics attaches a metrics recorder; nil disables instrumentation.

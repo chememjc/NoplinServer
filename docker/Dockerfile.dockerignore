@@ -1,0 +1,28 @@
+# Sidecar .dockerignore for docker/Dockerfile (BuildKit picks this up when
+# building with -f docker/Dockerfile). Keeps the huge local toolchain and
+# node_modules trees out of the build context.
+.git
+.toolchain
+integration
+dist
+noplin
+testdata
+docker/dist
+*.md
+
+# Runtime state and secrets. COPY . . pulls the whole context into the build
+# stage and the BuildKit layer cache, so a live db_password or a dev database
+# would be cached on the build host even though the final stages copy only
+# /out. Mirrors the entries in .gitignore.
+.env
+docker/.env
+docker/secrets
+docker/data
+docker/backups
+data
+backups
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.gz
+config.toml

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"html/template"
 	"net/http"
 	"sort"
@@ -357,7 +358,29 @@ func normalizeBody(s string) string {
 }
 
 // saveError maps a service.Items write failure to a user-facing page.
+//
+// Only recognized domain errors have their text shown. Anything else is a
+// driver- or infrastructure-level failure whose message can carry SQL text,
+// table and column names, or the on-disk database path — none of which should
+// reach a client — so it falls through to the generic 500 path, which logs the
+// detail server-side instead.
 func (h *Handler) saveError(w http.ResponseWriter, r *http.Request, err error) {
-	h.log.Error("web: save failed", "path", r.URL.Path, "err", err)
-	h.renderError(w, r, http.StatusBadRequest, "Could not save: "+err.Error())
+	switch {
+	case errors.Is(err, service.ErrMalformed):
+		h.renderError(w, r, http.StatusBadRequest, "That note could not be saved: its content is not valid.")
+	case errors.Is(err, service.ErrTooLarge):
+		h.renderError(w, r, http.StatusRequestEntityTooLarge, "That note is too large to save.")
+	case errors.Is(err, service.ErrQuotaExceeded):
+		h.renderError(w, r, http.StatusRequestEntityTooLarge, "Saving this would exceed your storage quota.")
+	case errors.Is(err, service.ErrReadOnlyItem):
+		h.renderError(w, r, http.StatusForbidden, "You have read-only access to this item.")
+	case errors.Is(err, service.ErrConflict):
+		h.renderError(w, r, http.StatusConflict, "This note changed while you were editing it. Reload and try again.")
+	case errors.Is(err, service.ErrNotFound):
+		h.renderError(w, r, http.StatusNotFound, "That item could not be found.")
+	case errors.Is(err, service.ErrForbidden):
+		h.renderError(w, r, http.StatusForbidden, "You are not permitted to do that.")
+	default:
+		h.serverError(w, r, err)
+	}
 }

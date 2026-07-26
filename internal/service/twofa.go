@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
 
@@ -135,7 +136,14 @@ func (t *TwoFA) Disable(ctx context.Context, userID string) error {
 		if err := q.UpdateUser(ctx, u); err != nil {
 			return err
 		}
-		return q.DeleteRecoveryCodesByUser(ctx, userID)
+		if err := q.DeleteRecoveryCodesByUser(ctx, userID); err != nil {
+			return err
+		}
+		// Dropping a factor is a security-relevant change to the account, so
+		// existing sessions must not survive it: if 2FA is being turned off
+		// because the account is suspected compromised, leaving the
+		// attacker's session valid defeats the point.
+		return q.DeleteSessionsByUser(ctx, userID)
 	})
 }
 
@@ -155,7 +163,13 @@ func (t *TwoFA) AdminReset(ctx context.Context, userID string) error {
 		if err := q.UpdateUser(ctx, u); err != nil {
 			return err
 		}
-		return q.DeleteRecoveryCodesByUser(ctx, userID)
+		if err := q.DeleteRecoveryCodesByUser(ctx, userID); err != nil {
+			return err
+		}
+		// An admin reset is a break-glass action, typically taken because the
+		// user is locked out or the account is suspect. Revoke every session
+		// so it cannot leave an attacker's session running.
+		return q.DeleteSessionsByUser(ctx, userID)
 	})
 }
 
@@ -180,13 +194,37 @@ func (t *TwoFA) VerifyLogin(ctx context.Context, user *model.User, code string) 
 	if user.TOTPSecret == "" || !user.TOTPEnabled {
 		return false, nil
 	}
-	if ok, err := t.mgr.Verify(user.TOTPSecret, code); err != nil {
+	ok, step, err := t.mgr.VerifyWithStep(user.TOTPSecret, code)
+	if err != nil {
 		return false, err
-	} else if ok {
-		return true, nil
 	}
+	if ok {
+		// One-time use. Validation accepts a ±1 step skew, so without this a
+		// code observed by a phishing proxy, a shoulder-surfer or a malicious
+		// browser extension stays replayable for ~90 seconds. Consuming the
+		// step is a compare-and-set, so a race between the real login and a
+		// replay resolves to exactly one winner.
+		var fresh bool
+		if err := t.st.WriteTx(ctx, func(q store.Q) error {
+			var err error
+			fresh, err = q.ConsumeTOTPStep(ctx, user.ID, step)
+			return err
+		}); err != nil {
+			return false, err
+		}
+		return fresh, nil
+	}
+
 	// Recovery codes: case-insensitive, dashes optional in what the user types.
+	// Shape-check before hashing. Recovery codes are the only thing bcrypt is
+	// consulted for here, and there are DefaultRecoveryCodes (10) of them at
+	// cost 10 — so without this a wrong 6-digit TOTP would cost ~600ms of CPU
+	// per attempt, which is a cheap amplification primitive for anyone holding
+	// a valid password.
 	entered := normalizeRecovery(code)
+	if !recoveryCodeRe.MatchString(entered) {
+		return false, nil
+	}
 	codes, err := t.st.Read().RecoveryCodesByUser(ctx, user.ID)
 	if err != nil {
 		return false, err
@@ -206,6 +244,10 @@ func (t *TwoFA) VerifyLogin(ctx context.Context, user *model.User, code string) 
 	}
 	return false, nil
 }
+
+// recoveryCodeRe matches the normalized recovery-code form produced by
+// twofa.GenerateRecoveryCodes ("xxxxx-xxxxx", lowercase hex).
+var recoveryCodeRe = regexp.MustCompile(`^[0-9a-f]{5}-[0-9a-f]{5}$`)
 
 // normalizeRecovery lowercases and reinserts the "xxxxx-xxxxx" dash so codes
 // hash-match regardless of how the user typed them.

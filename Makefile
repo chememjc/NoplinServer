@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa test-jopitem test-export-js
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa test-jopitem test-export-js docker-release docker-pin
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -76,6 +76,27 @@ test-export-js:
 
 release:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w" -o dist/noplin ./cmd/noplin
+
+# Build docker images (distroless + alpine, amd64 + arm64) and save
+# docker-load tarballs to docker/dist/. See DOCKER.md.
+docker-release:
+	./docker/build.sh
+
+# Refresh the digest pins for the container base images in docker/Dockerfile.
+# Base images are pinned by digest so a retagged upstream cannot silently
+# change a release; this is the deliberate way to move those pins.
+.PHONY: docker-pin
+docker-pin:
+	@set -e; \
+	for pair in "GOLANG_IMAGE golang:1.26-alpine" \
+	            "DISTROLESS_IMAGE gcr.io/distroless/static-debian12:nonroot" \
+	            "ALPINE_IMAGE alpine:3.22"; do \
+		arg=$${pair%% *}; ref=$${pair#* }; \
+		digest=$$(docker buildx imagetools inspect "$$ref" --format '{{.Manifest.Digest}}'); \
+		echo "$$arg -> $$ref@$$digest"; \
+		sed -i "s|^ARG $$arg=.*|ARG $$arg=$$ref@$$digest|" docker/Dockerfile; \
+	done; \
+	grep '^ARG .*_IMAGE=' docker/Dockerfile
 
 clean:
 	rm -f noplin

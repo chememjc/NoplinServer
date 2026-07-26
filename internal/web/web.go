@@ -48,6 +48,7 @@ import (
 	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
@@ -92,7 +93,7 @@ type Handler struct {
 	mux       *http.ServeMux
 	templates map[string]*template.Template
 	md        goldmark.Markdown
-	limiter   *loginLimiter
+	limiter   *ratelimit.Limiter
 	baseHost  string
 	backupNow func(ctx context.Context) (string, error)
 	now       func() int64
@@ -112,6 +113,22 @@ type Handler struct {
 	// spawning many concurrent full-archive streams.
 	exportMu  sync.Mutex
 	exporting map[string]bool
+	// bgSem bounds detached background work (SMTP sends); see background().
+	// bgWG tracks in-flight jobs so tests can wait for them.
+	bgSem chan struct{}
+	bgWG  sync.WaitGroup
+	// importSem caps concurrent JEX imports process-wide. Each in-flight
+	// import spools the upload to a temp file AND re-spools every resource
+	// blob into a second temp dir, so peak disk is roughly twice the archive
+	// per import. Against the container's 1 GiB /tmp tmpfs, a handful of
+	// concurrent 100 MiB uploads is enough to hit ENOSPC — and with a
+	// read-only rootfs there is nowhere to fall back to.
+	importSem chan struct{}
+	// writeTimeout mirrors security.write_timeout. Long streaming responses
+	// (JEX export, resource downloads) push their write deadline forward by
+	// this much per chunk so the server-wide timeout bounds a stalled client
+	// without truncating a legitimately slow, still-progressing transfer.
+	writeTimeout time.Duration
 }
 
 // New builds the web UI handler. backupNow may be nil (hides the backup page);
@@ -161,16 +178,21 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 			goldmark.WithParserOptions(parser.WithASTTransformers(
 				util.Prioritized(urlSanitizer{}, 100))),
 		),
-		limiter:   newLoginLimiter(loginMax, loginWindow),
+		limiter:   ratelimit.New(loginMax, loginWindow),
 		backupNow: backupNow,
 		now:       func() int64 { return time.Now().UnixMilli() },
 		trust:     trust,
 		settings:  set,
 		audit:     auditLog,
 		exporting: make(map[string]bool),
+		bgSem:     make(chan struct{}, maxBackgroundJobs),
+		importSem: make(chan struct{}, maxConcurrentImports),
 	}
 	if u, err := url.Parse(cfg.BaseURL); err == nil {
 		h.baseHost = u.Host
+	}
+	if t, err := cfg.ListenerTimeouts(); err == nil {
+		h.writeTimeout = t.Write
 	}
 	h.unlockKey = make([]byte, 32)
 	if _, err := rand.Read(h.unlockKey); err != nil {
@@ -182,6 +204,15 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 	}
 	h.routes()
 	return h
+}
+
+// SetLoginLimiter replaces the handler's own limiter with a shared instance.
+// See api.Server.SetLoginLimiter: the two surfaces must share one per-account
+// failure budget. nil is ignored.
+func (h *Handler) SetLoginLimiter(l *ratelimit.Limiter) {
+	if l != nil {
+		h.limiter = l
+	}
 }
 
 // SetMetrics attaches a metrics recorder; nil disables instrumentation.
@@ -318,6 +349,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	// The password-reset token rides in the URL path (/reset/<token>), so any
+	// outbound navigation from that page would otherwise put a live
+	// account-takeover credential in a third party's Referer log.
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	// M3: bound the request body for every mutating request so a single POST
 	// can't force the server to buffer an oversized form/upload. The JEX import
 	// route gets the larger, dedicated jex.max_import_bytes cap instead.
@@ -343,6 +378,16 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status int
 }
+
+// Unwrap exposes the underlying ResponseWriter to http.ResponseController.
+//
+// Without it, wrapping the writer silently disables SetReadDeadline and
+// SetWriteDeadline for everything downstream: ResponseController only matches
+// a writer that implements the deadline methods directly or provides Unwrap.
+// The streaming JEX export relies on pushing its write deadline forward, so a
+// missing Unwrap here would let the server-wide WriteTimeout truncate a large
+// export mid-stream — and the error is not surfaced to the client.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
@@ -698,3 +743,10 @@ func (h *Handler) clearPending2FA(w http.ResponseWriter) {
 		HttpOnly: true, Secure: h.cfg.Web.SecureCookies,
 	})
 }
+
+// MinPasswordLen is the minimum accepted password length across every path
+// that sets one: self-service reset, admin create, admin reset and the CLI.
+// The floor previously existed only on the self-service path, so an admin or
+// the CLI could create a one-character password — including for an admin
+// account, whose password is a single factor for the sync API by design.
+const MinPasswordLen = 8

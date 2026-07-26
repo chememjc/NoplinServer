@@ -55,16 +55,38 @@ func (s *Items) quotaFor(owner *model.User) int64 {
 // their quota. A non-positive delta (unchanged or shrinking content) always
 // applies — freeing or holding space is never blocked.
 func (s *Items) chargeQuota(ctx context.Context, q store.Q, ownerID string, delta int64) error {
-	if delta > 0 {
-		owner, err := q.UserByID(ctx, ownerID)
-		if err != nil {
-			return err
-		}
-		if limit := s.quotaFor(owner); limit > 0 && owner != nil && owner.TotalSize+delta > limit {
-			return fmt.Errorf("%w: %d bytes would exceed the %d byte quota", ErrQuotaExceeded, owner.TotalSize+delta, limit)
-		}
+	if delta <= 0 {
+		return q.AddUserTotalSize(ctx, ownerID, delta)
 	}
-	return q.AddUserTotalSize(ctx, ownerID, delta)
+	// The per-user override and the global default are the *limit*, which is
+	// safe to read separately: it does not change under concurrent uploads.
+	// The running total does, so the comparison against it must happen inside
+	// the UPDATE — otherwise N parallel writes for one owner each read the
+	// same pre-increment value and each conclude they fit.
+	owner, err := q.UserByID(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	if owner == nil {
+		// No row to charge. Preserve the previous no-op rather than reporting
+		// a quota failure for what is really a dangling owner reference.
+		return q.AddUserTotalSize(ctx, ownerID, delta)
+	}
+	limit := s.quotaFor(owner)
+	if limit < 0 {
+		// The SQL predicate treats 0 as unlimited; a negative ceiling would
+		// make `total_size + delta <= limit` unsatisfiable and refuse every
+		// write. Only the admin UI validates the setting, so normalize here.
+		limit = 0
+	}
+	ok, err := q.ChargeUserTotalSize(ctx, ownerID, delta, limit)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: %d more bytes would exceed the %d byte quota", ErrQuotaExceeded, delta, limit)
+	}
+	return nil
 }
 
 // SetShareSyncNudge wires a non-blocking channel the reconciler drains; Save
@@ -211,6 +233,28 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 			}
 			if !okShare {
 				return ErrReadOnlyItem
+			}
+			// canCreateInShare says yes to anyone placing items into a share
+			// they own, which is right on the create path (the uploader owns
+			// what they upload) but not here: a write-capable recipient could
+			// otherwise move the OWNER's item into their own share and fan it
+			// out to third parties of their choosing. Re-parenting someone
+			// else's item is only ever legitimate into a share the item's
+			// owner controls.
+			if existing.UserID != user.ID {
+				target, err := q.ShareByID(ctx, it.JopShareID)
+				if err != nil {
+					return err
+				}
+				// Fail closed on an unknown share id too. canCreateInShare
+				// tolerates a missing share on the CREATE path (imported or
+				// stale references to the uploader's own content), but that
+				// rationale does not carry over here: stamping SOMEONE ELSE's
+				// item with a share id that resolves to nothing just yanks it
+				// out of the owner's real share for every other member.
+				if target == nil || target.OwnerID != existing.UserID {
+					return ErrReadOnlyItem
+				}
 			}
 		}
 		prevShare := existing.JopShareID

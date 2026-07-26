@@ -119,11 +119,22 @@ func (s *SMTPSender) dial(addr string) (*smtp.Client, error) {
 			conn.Close()
 			return nil, err
 		}
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: s.cfg.Host}); err != nil {
-				client.Close()
-				return nil, fmt.Errorf("email: starttls: %w", err)
-			}
+		// Fail closed when the peer does not offer STARTTLS.
+		//
+		// Continuing in cleartext here would be a silent downgrade an on-path
+		// attacker can force simply by stripping "250-STARTTLS" from the EHLO
+		// response. What then goes over the wire in the clear is, among other
+		// things, the password-reset link — a single-use but complete
+		// account-takeover credential. An operator who genuinely needs a
+		// plaintext hop has to say so with tls_mode = "none".
+		if ok, _ := client.Extension("STARTTLS"); !ok {
+			client.Close()
+			return nil, fmt.Errorf("email: server %s does not offer STARTTLS; "+
+				"set smtp.tls_mode to \"tls\" for implicit TLS, or to \"none\" to accept an unencrypted connection", s.cfg.Host)
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: s.cfg.Host}); err != nil {
+			client.Close()
+			return nil, fmt.Errorf("email: starttls: %w", err)
 		}
 		return client, nil
 	}

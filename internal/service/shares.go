@@ -69,6 +69,15 @@ func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folde
 		if item == nil {
 			return fmt.Errorf("%w: folder %q", ErrNotFound, folderJopID)
 		}
+		// ItemByJopID is ACCESS-scoped (the user_items join), so it also
+		// resolves folders this caller merely receives via someone else's
+		// share. Only the owner may share an item: without this a recipient
+		// could create a rival share over the owner's folder, invite third
+		// parties, and keep access after the owner revokes theirs (revocation
+		// matches on the owner's jop_share_id, not this one).
+		if item.UserID != owner.ID {
+			return fmt.Errorf("%w: only the owner may share this folder", ErrForbidden)
+		}
 		if item.JopType != model.JopFolder {
 			return fmt.Errorf("%w: item is not a folder", ErrShareNotAllowed)
 		}
@@ -128,6 +137,15 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		}
 		if item == nil {
 			return fmt.Errorf("%w: note %q", ErrNotFound, noteJopID)
+		}
+		// ItemByJopID is ACCESS-scoped, so it also resolves notes this caller
+		// only receives through a folder share. Publishing makes a note
+		// world-readable at an anonymous URL; only the owner may do that.
+		// Without this check a read-only recipient could expose the owner's
+		// note publicly, and the owner would see neither a badge nor an
+		// unpublish control (ShareByNote is scoped to the owner's id).
+		if item.UserID != owner.ID {
+			return fmt.Errorf("%w: only the owner may publish this note", ErrForbidden)
 		}
 		if item.JopType != model.JopNote {
 			return fmt.Errorf("%w: item is not a note", ErrShareNotAllowed)

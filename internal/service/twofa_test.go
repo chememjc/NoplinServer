@@ -46,6 +46,37 @@ func currentCode(t *testing.T, secret string) string {
 	return code
 }
 
+// enrolledUser creates a user with 2FA fully enabled, returning the service,
+// the reloaded user and the plaintext TOTP secret.
+func enrolledUser(t *testing.T, st store.Store, email string) (*TwoFA, *model.User, string) {
+	t.Helper()
+	ctx := context.Background()
+	tf := newTestTwoFA(t, st)
+	u := makeUser(t, st, email)
+	enr, err := tf.Setup(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Setup persists the pending secret but does not mutate the caller's
+	// struct; Enable reads user.TOTPSecret, so reload before enabling.
+	u, err = st.Read().UserByID(ctx, u.ID)
+	if err != nil || u == nil {
+		t.Fatalf("reload after setup: %v", err)
+	}
+	codes, err := tf.Enable(ctx, u, currentCode(t, enr.Secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codes == nil {
+		t.Fatal("enrollment did not enable 2FA")
+	}
+	u, err = st.Read().UserByID(ctx, u.ID)
+	if err != nil || u == nil {
+		t.Fatalf("reload after enable: %v", err)
+	}
+	return tf, u, enr.Secret
+}
+
 func TestTwoFAEnrollEnableVerify(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -157,5 +188,55 @@ func TestTwoFAAdminResetAndRequire(t *testing.T) {
 	u, _ = st.Read().UserByID(ctx, u.ID)
 	if !u.TOTPRequired {
 		t.Fatal("SetRequired(true) should set totp_required")
+	}
+}
+
+// TestTOTPCodeCannotBeReplayed pins RFC 6238 §5.2 one-time use. Validation
+// allows a ±1 step skew, so without a consumed-step record an observed code
+// stays usable for ~90 seconds.
+func TestTOTPCodeCannotBeReplayed(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	svc, user, secret := enrolledUser(t, st, "replay@test.local")
+
+	code := currentCode(t, secret)
+	ok, err := svc.VerifyLogin(ctx, user, code)
+	if err != nil || !ok {
+		t.Fatalf("first use of a valid code: ok=%v err=%v", ok, err)
+	}
+	// Same code, still inside its validity window.
+	ok, err = svc.VerifyLogin(ctx, user, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("a TOTP code was accepted twice: replay is possible")
+	}
+}
+
+// TestWrongTOTPSkipsRecoveryCodeHashing pins the bcrypt short-circuit: a
+// 6-digit code that is not a recovery code must not trigger 10 bcrypt
+// comparisons, which would be a cheap CPU-amplification primitive.
+func TestWrongTOTPSkipsRecoveryCodeHashing(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	svc, user, _ := enrolledUser(t, st, "amplify@test.local")
+
+	start := time.Now()
+	for range 20 {
+		if ok, _ := svc.VerifyLogin(ctx, user, "000000"); ok {
+			t.Fatal("000000 should not verify")
+		}
+	}
+	// 20 attempts x 10 recovery codes at bcrypt cost 10 would be ~12s. The
+	// shape check makes each attempt effectively free; the bound is loose
+	// enough to be robust on slow CI but far below the unguarded cost.
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("20 wrong-TOTP attempts took %v: recovery-code hashing is not being skipped", elapsed)
+	}
+
+	// A correctly-shaped but wrong recovery code still gets checked properly.
+	if ok, err := svc.VerifyLogin(ctx, user, "abcde-12345"); err != nil || ok {
+		t.Fatalf("bogus recovery code: ok=%v err=%v", ok, err)
 	}
 }
