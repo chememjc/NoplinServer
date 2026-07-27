@@ -38,7 +38,9 @@ import (
 	"sync"
 	"time"
 
+	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
 	"github.com/yuin/goldmark"
+	highlighting "github.com/yuin/goldmark-highlighting/v2"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/util"
@@ -48,6 +50,7 @@ import (
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/email"
+	"curtisanalytical.com/noplin/internal/mathext"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
@@ -175,7 +178,20 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 		mux:       http.NewServeMux(),
 		templates: parseTemplates(),
 		md: goldmark.New(
-			goldmark.WithExtensions(extension.GFM),
+			goldmark.WithExtensions(
+				extension.GFM,
+				// LaTeX -> MathML on the server. Both the authenticated view and
+				// the public publish page render math with no script and no CSP
+				// change; see internal/mathext for the sanitizing wrapper.
+				mathext.New(),
+				// Syntax highlighting as class names only (WithClasses), never
+				// inline styles: the public page's CSP has no script-src and its
+				// stylesheet is inlined, so highlighting has to be pure markup.
+				highlighting.NewHighlighting(
+					highlighting.WithStyle(chromaStyleName),
+					highlighting.WithFormatOptions(chromahtml.WithClasses(true)),
+				),
+			),
 			// M9: sanitize link/image URLs (raw HTML stays escaped; WithUnsafe OFF).
 			goldmark.WithParserOptions(parser.WithASTTransformers(
 				util.Prioritized(urlSanitizer{}, 100))),
@@ -254,6 +270,9 @@ func (h *Handler) featureEnabled(name string) bool {
 func (h *Handler) routes() {
 	static, _ := fs.Sub(staticFS, "static")
 	h.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(static))))
+
+	// Generated (not embedded) stylesheet: syntax-highlighting classes.
+	h.mux.HandleFunc("GET /css/chroma.css", h.handleChromaCSS)
 
 	h.mux.HandleFunc("GET /login", h.handleLoginForm)
 	h.mux.HandleFunc("POST /login", h.handleLogin)
@@ -417,7 +436,7 @@ func webRouteClass(path string) string {
 	switch {
 	case path == "/login" || path == "/login/2fa" || path == "/logout":
 		return "auth"
-	case strings.HasPrefix(path, "/static/"):
+	case strings.HasPrefix(path, "/static/"), strings.HasPrefix(path, "/css/"):
 		return "static"
 	case strings.HasPrefix(path, "/admin/"):
 		return "admin"

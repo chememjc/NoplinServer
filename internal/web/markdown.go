@@ -28,6 +28,11 @@ var resourceResolverKey = parser.NewContextKey()
 // resourceIDRe matches the leading 32-hex Joplin resource id in a `:/…` link.
 var resourceIDRe = regexp.MustCompile(`^[0-9a-f]{32}`)
 
+// Math nodes (internal/mathext) are deliberately not visited: they carry TeX,
+// not URLs, and their MathML is sanitized where it is generated — by a
+// re-serializer that emits no href-bearing element at all. There is nothing here
+// for this transformer to clean, and reaching into them would only create a
+// second, weaker copy of that rule.
 type urlSanitizer struct{}
 
 func (urlSanitizer) Transform(doc *ast.Document, _ text.Reader, pc parser.Context) {

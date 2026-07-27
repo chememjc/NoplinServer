@@ -29,8 +29,14 @@ const unlockMaxAge = 3600
 // publicShareData drives templates/public_share.html. Exactly one of the
 // state flags (NotFound/Expired/Locked/Encrypted) or a Body is meaningful.
 type publicShareData struct {
-	Title     string
-	Body      template.HTML
+	Title string
+	Body  template.HTML
+	// ChromaCSS is the generated syntax-highlighting stylesheet, inlined because
+	// this page's CSP permits no external stylesheet (style-src 'unsafe-inline'
+	// only). It is a template.CSS so html/template emits it into <style>
+	// verbatim; the content is generated from a fixed chroma style, never from
+	// user input.
+	ChromaCSS template.CSS
 	ShareID   string
 	Locked    bool // password required, not yet unlocked
 	BadPass   bool // last unlock attempt was wrong
@@ -329,6 +335,7 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+	data.ChromaCSS = chromaCSS
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)

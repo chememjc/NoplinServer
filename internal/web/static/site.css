@@ -141,6 +141,31 @@ button:hover, .btn:hover { text-decoration: none; opacity: 0.92; }
 .rendered table { border-collapse: collapse; }
 .rendered th, .rendered td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; }
 
+/* Server-rendered math (MathML) and syntax highlighting. Both are plain markup
+   plus CSS — no script — so the public publish page styles them identically;
+   keep internal/web/templates/public_share.html in step with this block. */
+.rendered math { font-size: 1.06em; }
+.rendered .mathblock {
+  margin: 1rem 0;
+  text-align: center;
+  overflow-x: auto;
+}
+/* A formula we could not render safely falls back to its own source. */
+.rendered .math-fallback {
+  background: #fdf1f1;
+  color: var(--danger);
+  border: 1px solid #f0d4d4;
+}
+/* chroma emits <pre class="chroma">; harmonize with .rendered pre above. The
+   two-class selector also outranks the generated /css/chroma.css background. */
+.rendered .chroma {
+  background: #f0f2f5;
+  padding: 0.75rem;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+.rendered .chroma code { background: none; padding: 0; }
+
 /* admin table */
 table.grid { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; }
 table.grid th, table.grid td {

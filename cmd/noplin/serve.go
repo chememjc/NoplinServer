@@ -131,6 +131,19 @@ func cmdServe(args []string) error {
 	}
 	logger := newLogger(cfg.LogLevel)
 
+	// The server logs exclusively to stderr; nothing in the serve path writes
+	// to stdout on purpose. Third-party code is not so disciplined: treeblood
+	// (the LaTeX->MathML renderer) prints recovered parse panics AND the
+	// offending TeX source to stdout, which on docker/systemd deployments is
+	// collected into the same log stream — letting a note author write
+	// attacker-chosen lines into the server log (log injection). Parking
+	// stdout on /dev/null before any request handling starts closes that off
+	// wholesale; done once here, so there is no concurrent mutation of the
+	// package-level os.Stdout var later.
+	if devnull, derr := os.OpenFile(os.DevNull, os.O_WRONLY, 0); derr == nil {
+		os.Stdout = devnull
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

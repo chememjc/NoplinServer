@@ -22,6 +22,13 @@
     .rendered blockquote { margin: 0.5rem 0; padding-left: 1rem; border-left: 3px solid #dde1e6; color: #6b7684; }
     .rendered table { border-collapse: collapse; }
     .rendered th, .rendered td { border: 1px solid #dde1e6; padding: 0.3rem 0.6rem; }
+    /* Math + highlighting: markup and CSS only, no script — keep in step with
+       the matching block in static/site.css. */
+    .rendered math { font-size: 1.06em; }
+    .rendered .mathblock { margin: 1rem 0; text-align: center; overflow-x: auto; }
+    .rendered .math-fallback { background: #fdf1f1; color: #c23b3b; border: 1px solid #f0d4d4; }
+    .rendered .chroma { background: #f0f2f5; padding: 0.75rem; border-radius: 6px; overflow-x: auto; }
+    .rendered .chroma code { background: none; padding: 0; }
     .notice { color: #6b7684; }
     .err { color: #c23b3b; }
     form.unlock { display: flex; flex-direction: column; gap: 0.75rem; max-width: 320px; }
@@ -29,6 +36,7 @@
     button { padding: 0.5rem 1rem; border: 0; border-radius: 6px; background: #2f6fed; color: #fff; cursor: pointer; }
     footer { max-width: 760px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
   </style>
+  <style>{{.ChromaCSS}}</style>
 </head>
 <body>
   <main>
