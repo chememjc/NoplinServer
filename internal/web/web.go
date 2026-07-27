@@ -350,9 +350,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	// The password-reset token rides in the URL path (/reset/<token>), so any
-	// outbound navigation from that page would otherwise put a live
-	// account-takeover credential in a third party's Referer log.
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	// navigation or subresource load from that page would otherwise put a live
+	// account-takeover credential in a Referer log — a third party's, or our
+	// own (the page's stylesheet and script requests carry it too).
+	//
+	// "strict-origin" sends only the origin, never the path, so the token can
+	// never appear in a Referer — and it drops the header entirely on an
+	// https->http downgrade.
+	//
+	// It must NOT be "no-referrer". Per the Fetch spec's "Append a request
+	// `Origin` header" step, a non-CORS request with a method other than
+	// GET/HEAD whose referrer policy is "no-referrer" has its Origin
+	// serialized as the string "null" — and its Referer stripped. That makes
+	// every browser form POST arrive with no usable origin at all, so
+	// sameOrigin (which is what stands between us and CSRF) rejects the login,
+	// password-reset and 2FA forms for every real browser while curl, which
+	// sets its own headers, still passes. "same-origin" is also unsafe here:
+	// it preserves Origin, but leaks the full /reset/<token> path in the
+	// same-origin Referer that the reset page's own /static requests send.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	// M3: bound the request body for every mutating request so a single POST
 	// can't force the server to buffer an oversized form/upload. The JEX import
 	// route gets the larger, dedicated jex.max_import_bytes cap instead.

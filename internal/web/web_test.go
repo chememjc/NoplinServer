@@ -540,3 +540,79 @@ func TestFailedLoginsDoNotLockOutTheRealUser(t *testing.T) {
 		t.Fatalf("login redirect = %q, want /notebooks", resp.Header.Get("Location"))
 	}
 }
+
+// TestReferrerPolicyLeavesOriginUsable pins the Referrer-Policy value.
+//
+// Regression guard: "no-referrer" looks like the strictest choice, but per the
+// Fetch spec ("Append a request `Origin` header") a non-CORS request whose
+// method is not GET/HEAD and whose referrer policy is "no-referrer" has its
+// Origin serialized as the string "null", with no Referer to fall back on. It
+// therefore breaks sameOrigin for every real browser form POST — login,
+// password reset, 2FA — while curl and the Go test client, which set their own
+// headers, sail through. That shipped once; it must not ship again.
+func TestReferrerPolicyLeavesOriginUsable(t *testing.T) {
+	e := newTestEnv(t)
+	resp, _ := e.get("/login")
+	got := resp.Header.Get("Referrer-Policy")
+	if got == "no-referrer" {
+		t.Fatal("Referrer-Policy=no-referrer makes browsers send Origin: null on form POSTs, breaking sameOrigin")
+	}
+	// "same-origin" would keep Origin intact but leaks the /reset/<token> path
+	// in the same-origin Referer of that page's own subresource requests.
+	if got != "strict-origin" {
+		t.Fatalf("Referrer-Policy = %q, want strict-origin", got)
+	}
+}
+
+// TestLoginSameOriginEnforcement covers what sameOrigin accepts on the login
+// POST in prod, where the fail-closed rule is active.
+func TestLoginSameOriginEnforcement(t *testing.T) {
+	const base = "https://notes.test.local"
+	e := newTestEnvWith(t, func(c *config.Config) {
+		c.Env = "prod"
+		c.BaseURL = base
+	})
+
+	cases := []struct {
+		name          string
+		origin, refer string
+		wantForbidden bool
+	}{
+		{name: "matching origin", origin: base, refer: base + "/login"},
+		{name: "matching referer only", refer: base + "/login"},
+		{name: "opaque origin", origin: "null", wantForbidden: true},
+		{name: "foreign origin", origin: "https://evil.example", wantForbidden: true},
+		// A browser always sends at least one of the two on a cross-document
+		// POST, so failing closed here costs nothing in prod.
+		{name: "neither header", wantForbidden: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			form := url.Values{"email": {userEmail}, "password": {"wrong-on-purpose"}}
+			req, err := http.NewRequest(http.MethodPost, e.srv.URL+"/login", strings.NewReader(form.Encode()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.refer != "" {
+				req.Header.Set("Referer", tc.refer)
+			}
+			resp, err := e.freshClient().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			forbidden := resp.StatusCode == http.StatusForbidden
+			if forbidden != tc.wantForbidden {
+				t.Fatalf("status %d (forbidden=%v), want forbidden=%v", resp.StatusCode, forbidden, tc.wantForbidden)
+			}
+			// Accepted requests must reach credential checking, not stop early.
+			if !tc.wantForbidden && resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("accepted origin should reach password check (401), got %d", resp.StatusCode)
+			}
+		})
+	}
+}
