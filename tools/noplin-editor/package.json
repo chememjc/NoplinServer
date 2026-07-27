@@ -1,0 +1,22 @@
+{
+  "name": "noplin-editor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Noplin live-preview markdown editor: CodeMirror 6 bundled into a single self-hosted IIFE (window.NoplinEditor). Built offline and vendored; the server never needs node.",
+  "license": "MIT",
+  "scripts": {
+    "build": "esbuild src/index.js --bundle --minify --format=iife --global-name=NoplinEditor --outfile=../../internal/web/static/vendor/noplin-editor/noplin-editor.min.js"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.8.1",
+    "@codemirror/lang-markdown": "^6.3.2",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/state": "^6.5.2",
+    "@codemirror/view": "^6.38.0",
+    "@lezer/highlight": "^1.2.1",
+    "@lezer/markdown": "^1.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.5"
+  }
+}

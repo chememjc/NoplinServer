@@ -1,0 +1,88 @@
+/* Chrome for the Noplin live-preview editor (window.NoplinEditor).
+   The CM6 bundle injects its own structural styles at runtime; this file
+   carries the parts that are plain page styling. */
+
+.np-editor {
+  border: 1px solid var(--line, #dde1e6);
+  border-radius: 8px;
+  background: var(--panel, #fff);
+  overflow: hidden;
+}
+
+/* the original textarea stays in the form as the value carrier */
+textarea.np-editor-src { display: none; }
+
+/* --- toolbar --- */
+.np-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line, #dde1e6);
+  background: var(--bg, #f6f7f9);
+}
+.np-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink, #1d2733);
+  cursor: pointer;
+}
+.np-toolbar-btn:hover { background: var(--line, #dde1e6); }
+.np-toolbar-btn:active { background: var(--accent, #2f6fed); color: var(--accent-ink, #fff); }
+.np-toolbar-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--line, #dde1e6);
+}
+
+/* --- heading + quote line styling (applied by the live-preview plugin) --- */
+.np-line-quote {
+  border-left: 3px solid var(--line, #dde1e6);
+  padding-left: 0.6rem !important;
+  color: #5a6472;
+}
+
+/* --- rendered widgets --- */
+.np-widget { cursor: pointer; }
+
+.np-codeblock {
+  margin: 0.15rem 0;
+  padding: 0.75rem;
+  background: #f0f2f5;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 0.92em;
+}
+.np-codeblock code { background: transparent; padding: 0; }
+
+.np-math-display {
+  margin: 0.3rem 0;
+  text-align: center;
+  overflow-x: auto;
+}
+.np-math-inline math { font-size: 1.06em; }
+.np-math-error { color: var(--danger, #c23b3b); font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+.np-table table { border-collapse: collapse; margin: 0.25rem 0; }
+.np-table th, .np-table td { border: 1px solid var(--line, #dde1e6); padding: 0.3rem 0.6rem; }
+.np-table th { background: var(--bg, #f6f7f9); }
+
+.np-image img { max-width: 100%; border-radius: 4px; vertical-align: middle; }
+.np-image-blocked { color: var(--danger, #c23b3b); font-style: italic; }
+
+.np-task { vertical-align: middle; margin-right: 0.15rem; cursor: pointer; }
+
+.np-hr {
+  border: none;
+  border-top: 2px solid var(--line, #dde1e6);
+  margin: 0.4rem 0;
+}

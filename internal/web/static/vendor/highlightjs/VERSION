@@ -1,0 +1,5 @@
+highlight.js 11.11.1 (common-languages build)
+Source: https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/
+Upstream: https://github.com/highlightjs/highlight.js
+License: BSD-3-Clause (see LICENSE)
+Files: highlight.min.js, github.min.css
