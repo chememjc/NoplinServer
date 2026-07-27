@@ -65,7 +65,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 	// admin and users tear existing links down, not freeze them in place.
 	if !h.featureEnabled("publishing") {
 		h.setFlash(w, "Note publishing is disabled on this server.")
-		http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+		http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
 		return
 	}
 	password := r.PostFormValue("password")
@@ -74,47 +74,47 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 		expires = h.now() + d.Milliseconds()
 	}
 	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires); err != nil {
-		h.shareError(w, r, err, "/notes/"+jopID)
+		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.Publish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note published.")
-	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
 	info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID)
 	if err != nil {
-		h.shareError(w, r, err, "/notes/"+jopID)
+		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 		return
 	}
 	if info.NoteShare != nil {
 		if err := h.shares.DeleteShare(r.Context(), user, info.NoteShare.ID); err != nil {
-			h.shareError(w, r, err, "/notes/"+jopID)
+			h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 			return
 		}
 	}
 	h.audit.Record(r.Context(), user, "", audit.Unpublish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note unpublished.")
-	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
 	if !h.featureEnabled("folder_sharing") {
 		h.setFlash(w, "Folder sharing is disabled on this server.")
-		http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?folder="+jopID+"&sharing=1", http.StatusSeeOther)
 		return
 	}
 	masterKeyID := h.folderMasterKeyID(r.Context(), user.ID, jopID)
 	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID); err != nil {
-		h.shareError(w, r, err, "/notebooks?folder="+jopID)
+		h.shareError(w, r, err, "/notebooks?folder="+jopID+"&sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareCreate, jopID, "folder", h.clientIP(r))
 	h.setFlash(w, "Notebook shared.")
-	http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?folder="+jopID+"&sharing=1", http.StatusSeeOther)
 }
 
 // folderMasterKeyID best-effort reads a root folder item's master_key_id prop
@@ -139,24 +139,24 @@ func (h *Handler) folderMasterKeyID(ctx context.Context, userID, jopID string) s
 func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	shareID := r.PathValue("shareID")
 	if err := h.shares.DeleteShare(r.Context(), user, shareID); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareUnshare, shareID, "", h.clientIP(r))
 	h.setFlash(w, "Notebook unshared.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	shareID := r.PathValue("shareID")
 	if !h.featureEnabled("folder_sharing") {
 		h.setFlash(w, "Folder sharing is disabled on this server.")
-		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 		return
 	}
 	if !h.limiter.Allow(ratelimit.InviteActorKey(user.ID)) {
 		h.setFlash(w, "Too many invitations sent. Please wait a few minutes and try again.")
-		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 		return
 	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
@@ -170,18 +170,18 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	if share, err := h.st.Read().ShareByID(r.Context(), shareID); err == nil &&
 		share != nil && share.MasterKeyID != "" && masterKey == "" {
 		h.setFlash(w, "This notebook is encrypted: inviting requires the browser to seal its key (JavaScript enabled, and the recipient must have E2EE keys).")
-		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 		return
 	}
 	if masterKey != "" {
 		if _, ok := validSealedOrReencryptedEntry(masterKey); !ok {
 			h.setFlash(w, "The sealed notebook key was malformed; invitation not sent.")
-			http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+			http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 			return
 		}
 	}
 	if _, err := h.shares.AddRecipient(r.Context(), user, shareID, email, canWrite, masterKey); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
@@ -196,7 +196,7 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 			return nil
 		})
 	}
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareUserAccept(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -205,35 +205,35 @@ func (h *Handler) handleShareUserAccept(w http.ResponseWriter, r *http.Request, 
 	// stay open: turning the switch off must never trap someone in a share.
 	if !h.featureEnabled("folder_sharing") {
 		h.setFlash(w, "Folder sharing is disabled on this server.")
-		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 		return
 	}
 	if err := h.shares.Respond(r.Context(), user, r.PathValue("id"), true); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareAccept, r.PathValue("id"), "", h.clientIP(r))
 	h.setFlash(w, "Invitation accepted.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	if err := h.shares.Respond(r.Context(), user, r.PathValue("id"), false); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareReject, r.PathValue("id"), "", h.clientIP(r))
 	h.setFlash(w, "Invitation rejected.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	if err := h.shares.Leave(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.setFlash(w, "You left the shared notebook.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 // handleShareUserSetMasterKey (POST /share_users/{id}/master_key) lets a share
@@ -245,25 +245,25 @@ func (h *Handler) handleShareUserSetMasterKey(w http.ResponseWriter, r *http.Req
 	masterKey := r.PostFormValue("master_key")
 	if _, ok := validSealedOrReencryptedEntry(masterKey); !ok {
 		h.setFlash(w, "The sealed notebook key was malformed; nothing was sent.")
-		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+		http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 		return
 	}
 	if err := h.shares.SetRecipientMasterKey(r.Context(), user, id, masterKey); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareReseal, id, "", h.clientIP(r))
 	h.setFlash(w, "Encryption key sent to the recipient.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	if err := h.shares.RemoveShareUser(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks")
+		h.shareError(w, r, err, "/notebooks?sharing=1")
 		return
 	}
 	h.setFlash(w, "Recipient removed.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 // shareError maps a Shares service error to a user-facing status. Known

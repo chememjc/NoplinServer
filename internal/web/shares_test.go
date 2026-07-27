@@ -706,3 +706,80 @@ func TestPublishingKillSwitchDarkensExistingLinks(t *testing.T) {
 		t.Fatal("publishing while disabled created a share")
 	}
 }
+
+// TestSharePanelCollapsedByDefault: the note-view sharing panel is a <details>
+// that stays closed until the visitor asks for it (or a share action just
+// happened, see TestSharePanelReopensAfterPublish below).
+func TestSharePanelCollapsedByDefault(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Plain note", "body", token)
+
+	_, body := e.get("/notes/" + noteID)
+	if !strings.Contains(body, `<details class="sharepanel">`) {
+		t.Fatalf("note page missing closed sharepanel <details>:\n%s", body)
+	}
+	if strings.Contains(body, `<details class="sharepanel" open>`) {
+		t.Fatalf("sharepanel should be closed by default:\n%s", body)
+	}
+}
+
+// TestSharePanelReopensAfterPublish: publishing redirects with ?sharing=1 so
+// the panel the user just acted in reopens, instead of swallowing the result
+// of their own action behind a closed <details>.
+func TestSharePanelReopensAfterPublish(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+	noteID := e.createNote(folderID, "Public note", "body", token)
+
+	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish status %d", resp.StatusCode)
+	}
+	loc := resp.Header.Get("Location")
+	if !strings.Contains(loc, "sharing=1") {
+		t.Fatalf("publish redirect Location %q missing sharing=1", loc)
+	}
+	_, body := e.get(loc)
+	if !strings.Contains(body, `<details class="sharepanel" open>`) {
+		t.Fatalf("sharepanel should be open right after publishing:\n%s", body)
+	}
+}
+
+// TestInvitationsPanelOpensForPendingInvite: a pending incoming invitation
+// must never hide behind a closed panel, even without ?sharing=1.
+func TestInvitationsPanelOpensForPendingInvite(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {adminEmail},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d", resp.StatusCode)
+	}
+
+	// The invitee (admin) loads /notebooks fresh (no ?sharing=1): the
+	// invitations panel must still be open because the invite is pending.
+	e2 := &testEnv{t: t, srv: e.srv, st: e.st, items: e.items, shares: e.shares,
+		client: e.freshClient(), userID: "", handler: e.handler}
+	e2.login(adminEmail, adminPass)
+	_, body := e2.get("/notebooks")
+	if !strings.Contains(body, `<details class="invitations" open>`) {
+		t.Fatalf("invitations panel should be open for a pending invite:\n%s", body)
+	}
+}

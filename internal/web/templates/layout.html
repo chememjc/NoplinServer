@@ -29,8 +29,8 @@
 
   {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
 
-  <main>
-    {{template "body" .}}
+  <main{{if .Sidebar}} class="withside"{{end}}>
+    {{if .Sidebar}}<div class="split"><aside class="sidebar">{{template "sidebar" .}}</aside><section class="content">{{template "body" .}}</section></div>{{else}}{{template "body" .}}{{end}}
   </main>
   <script src="/static/app.js" defer></script>
 </body>

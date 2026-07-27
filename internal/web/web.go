@@ -596,7 +596,10 @@ type pageData struct {
 	// the import form. A user who only learns the ceiling exists by uploading
 	// past it has already spent the upload.
 	ImportMax string
-	Data      any
+	// Sidebar, when non-nil, makes layout.html render the persistent
+	// notebooks sidebar alongside the page body (note-centric pages only).
+	Sidebar *sidebarData
+	Data    any
 }
 
 // humanSize renders a byte count as a compact MiB/GiB label for the UI.
@@ -655,7 +658,7 @@ func parseTemplates() map[string]*template.Template {
 	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
 		out[p] = template.Must(template.New("layout.html").Funcs(funcs).
-			ParseFS(templatesFS, "templates/layout.html", "templates/"+p))
+			ParseFS(templatesFS, "templates/layout.html", "templates/foldertree.html", "templates/"+p))
 	}
 	// The public publish page is deliberately standalone: it does NOT extend
 	// the authenticated layout (no nav, no session, its own minimal chrome).
@@ -665,6 +668,17 @@ func parseTemplates() map[string]*template.Template {
 }
 
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, data any) {
+	h.renderPage(w, r, status, page, title, user, sess, nil, data)
+}
+
+// renderWithSidebar is render plus the persistent notebooks sidebar (see
+// sidebarData/sidebarFor in notes.go), for note-centric pages: /notebooks,
+// note view and note edit.
+func (h *Handler) renderWithSidebar(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, sidebar *sidebarData, data any) {
+	h.renderPage(w, r, status, page, title, user, sess, sidebar, data)
+}
+
+func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, sidebar *sidebarData, data any) {
 	t, ok := h.templates[page]
 	if !ok {
 		h.serverError(w, r, nil)
@@ -673,7 +687,7 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
 		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp"),
 		WebImport: h.featureEnabled("web_jex_import"), WebExport: h.featureEnabled("web_jex_export"),
-		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes)}
+		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes), Sidebar: sidebar}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

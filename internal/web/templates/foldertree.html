@@ -1,0 +1,24 @@
+{{define "foldertree"}}
+<ul class="tree">
+  {{range .Nodes}}
+    <li>
+      <a href="/notebooks?folder={{.JopID}}" {{if eq .JopID $.Selected}}class="active"{{end}}>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a>
+      {{if .Children}}{{template "foldertree" (dict "Nodes" .Children "Selected" $.Selected)}}{{end}}
+    </li>
+  {{end}}
+</ul>
+{{end}}
+
+{{define "sidebar"}}
+<h2>Notebooks</h2>
+{{if .Sidebar.Tree}}
+  {{template "foldertree" (dict "Nodes" .Sidebar.Tree "Selected" .Sidebar.SelectedID)}}
+{{else}}
+  <p class="muted">No notebooks yet.</p>
+{{end}}
+<form class="stack" method="post" action="/notebooks">
+  <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+  <input type="text" name="title" placeholder="New notebook name" required>
+  <button type="submit">Add notebook</button>
+</form>
+{{end}}

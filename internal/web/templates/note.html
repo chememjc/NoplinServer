@@ -60,8 +60,8 @@
     <div class="rendered">{{.Data.Body}}</div>
   {{end}}
 
-  <section class="sharepanel">
-    <h2>Sharing</h2>
+  <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
+    <summary>Sharing{{if .Data.Share}} <span class="badge badge-pub">🌐 published</span>{{end}}</summary>
     {{if .Data.Share}}
       <p>This note is <strong>published</strong>. Anyone with the link can view it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
       <p class="publiclink">
@@ -99,6 +99,6 @@
         <button type="submit">Publish note</button>
       </form>
     {{end}}
-  </section>
+  </details>
 </article>
 {{end}}
