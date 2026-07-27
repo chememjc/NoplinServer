@@ -26,6 +26,8 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"html/template"
 	"io/fs"
 	"log/slog"
@@ -479,6 +481,20 @@ func (h *Handler) authed(next webHandler) http.HandlerFunc {
 				perr = r.ParseForm()
 			}
 			if perr != nil {
+				// An upload that trips the MaxBytesReader installed in
+				// ServeHTTP surfaces here as a parse failure, so reporting
+				// every parse failure as "malformed" sends the user hunting
+				// for a corrupt file when the real problem is the size cap
+				// (jex.max_import_bytes on /import,
+				// security.max_web_request_size everywhere else). Name the
+				// limit that was hit — it is the value the operator has to
+				// raise.
+				var tooBig *http.MaxBytesError
+				if errors.As(perr, &tooBig) {
+					h.renderError(w, r, http.StatusRequestEntityTooLarge,
+						fmt.Sprintf("Upload exceeds the server's size limit of %d bytes.", tooBig.Limit))
+					return
+				}
 				h.forbidden(w, r, "Malformed form submission.")
 				return
 			}
@@ -557,7 +573,26 @@ type pageData struct {
 	SMTP      bool // email features available
 	WebImport bool // web JEX import available
 	WebExport bool // web JEX export available
+	// ImportMax is jex.max_import_bytes as a human-readable label, shown on
+	// the import form. A user who only learns the ceiling exists by uploading
+	// past it has already spent the upload.
+	ImportMax string
 	Data      any
+}
+
+// humanSize renders a byte count as a compact MiB/GiB label for the UI.
+func humanSize(n int64) string {
+	const mib = 1 << 20
+	switch {
+	case n <= 0:
+		return ""
+	case n >= 1<<30 && n%(1<<30) == 0:
+		return fmt.Sprintf("%d GiB", n/(1<<30))
+	case n%mib == 0:
+		return fmt.Sprintf("%d MiB", n/mib)
+	default:
+		return fmt.Sprintf("%.1f MiB", float64(n)/mib)
+	}
 }
 
 func parseTemplates() map[string]*template.Template {
@@ -618,7 +653,8 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	}
 	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
 		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp"),
-		WebImport: h.featureEnabled("web_jex_import"), WebExport: h.featureEnabled("web_jex_export")}
+		WebImport: h.featureEnabled("web_jex_import"), WebExport: h.featureEnabled("web_jex_export"),
+		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes)}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

@@ -47,6 +47,20 @@ services:
       # the whole server, and an audit log that names the gateway instead of
       # the client. See .env.example.
       NOPLIN_SECURITY_TRUSTED_PROXIES: ${NOPLIN_SECURITY_TRUSTED_PROXIES:-172.16.0.0/12}
+      # Limits. These MUST be listed here to have any effect: a value in .env
+      # is only visible to compose's own interpolation, so a variable that is
+      # never referenced in this file is silently dropped instead of reaching
+      # the server — the setting appears to be ignored, with no error anywhere.
+      #
+      # The empty defaults are deliberate. When the variable is unset in .env,
+      # compose passes an empty string, which the server cannot parse as a
+      # number and therefore skips, leaving its own default in place. (That
+      # trick is safe for numbers only — do not copy this pattern for string
+      # settings, where an empty value would override the default with "".)
+      NOPLIN_MAX_ITEM_SIZE: ${NOPLIN_MAX_ITEM_SIZE:-}
+      NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE: ${NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE:-}
+      # Raise the /tmp tmpfs below to match when you raise this.
+      NOPLIN_JEX_MAX_IMPORT_BYTES: ${NOPLIN_JEX_MAX_IMPORT_BYTES:-}
       # Metrics: a second, separate listener (default off, port 9101). Also
       # uncomment the "127.0.0.1:9101:9101" line in ports: above — see
       # ../DOCKER.md "Metrics".

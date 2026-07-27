@@ -317,6 +317,16 @@ func cmdServe(args []string) error {
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("noplin server listening", "addr", cfg.Listen, "version", version, "db", dbDescription(cfg))
+		// Log the size ceilings that are actually in force. A container
+		// deployment can silently drop a limit (a value set in .env that
+		// docker-compose.yml never lists under environment: never reaches the
+		// process), and the only symptom is an upload that keeps failing at
+		// the old limit. This line makes the effective value greppable in
+		// `docker logs` instead of guessable.
+		logger.Info("effective limits",
+			"max_item_size", cfg.MaxItemSize,
+			"max_web_request_size", cfg.Security.MaxWebRequestSize,
+			"jex_max_import_bytes", cfg.JEX.MaxImportBytes)
 		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

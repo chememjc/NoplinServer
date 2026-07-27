@@ -20,6 +20,7 @@
   <form method="post" action="/import" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
     <label>JEX file <input type="file" name="file" accept=".jex"></label>
+    {{if .ImportMax}}<p class="muted">Maximum upload size: {{.ImportMax}}. Larger archives have to be imported from the command line.</p>{{end}}
     <button type="submit">Import</button>
   </form>
 </div>

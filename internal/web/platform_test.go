@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -194,4 +195,55 @@ func (e *testEnv) countNotes() int {
 		e.t.Fatal(err)
 	}
 	return len(metas)
+}
+
+// TestWebJEXImportFormShowsLimit checks the upload form states the ceiling.
+// Discovering it by uploading past it costs the user the whole upload first.
+func TestWebJEXImportFormShowsLimit(t *testing.T) {
+	e := newTestEnvWith(t, func(c *config.Config) { c.JEX.MaxImportBytes = 256 << 20 })
+	e.login(userEmail, userPass)
+	_, page := e.get("/import")
+	if !strings.Contains(page, "256 MiB") {
+		t.Fatalf("import form should state the 256 MiB limit:\n%s", page)
+	}
+}
+
+// TestWebJEXImportOverSizeLimit pins the failure a too-large upload produces.
+//
+// The body cap lives in ServeHTTP (jex.max_import_bytes for /import), but it
+// trips inside ParseMultipartForm in authed() — which is generic parse-failure
+// territory. Without the MaxBytesError branch there, an oversized but perfectly
+// valid .jex is reported as "Malformed form submission", which reads as a
+// corrupt archive and hides the one number the operator has to change.
+func TestWebJEXImportOverSizeLimit(t *testing.T) {
+	const limit = 64 << 10
+	e := newTestEnvWith(t, func(c *config.Config) { c.JEX.MaxImportBytes = limit })
+	e.login(userEmail, userPass)
+	token := e.csrf()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("csrf", token)
+	fw, _ := mw.CreateFormFile("file", "backup.jex")
+	fw.Write(bytes.Repeat([]byte("x"), limit*2))
+	mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, e.srv.URL+"/import", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized import status = %d, want 413:\n%s", resp.StatusCode, page)
+	}
+	if strings.Contains(string(page), "Malformed form submission") {
+		t.Fatal("oversized upload must not be reported as a malformed form")
+	}
+	if !strings.Contains(string(page), strconv.Itoa(limit)) {
+		t.Fatalf("error page should name the %d-byte limit:\n%s", limit, page)
+	}
 }
