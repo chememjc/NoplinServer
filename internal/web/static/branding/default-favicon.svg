@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Script letter N">
+  <!-- calligraphic script capital N: entry loop, up-stroke, descending bow,
+       diagonal, final up-flick — drawn as a monoline with round caps -->
+  <path d="M6 50
+           C4 42 10 38 13 42
+           C16 46 12 54 9 52
+           C14 46 18 30 20 18
+           C21 12 25 12 26 17
+           C29 30 33 44 36 50
+           C40 40 44 26 46 16
+           C47 11 51 11 52 15
+           C53 24 55 34 58 38
+           C60 41 62 39 61 35"
+        fill="none" stroke="#2f6fed" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

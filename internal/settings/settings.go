@@ -28,6 +28,14 @@ const (
 	FeatureDeltaWithItems    = "feature.delta_with_items"
 	FeatureMetrics           = "feature.metrics"
 	QuotaDefaultMaxTotalSize = "quota.default_max_total_size"
+
+	// BrandingAppName overrides the product name shown in the web UI.
+	BrandingAppName = "branding.app_name"
+	// BrandingLogoVersion and BrandingFaviconVersion are cache-busters bumped
+	// on each asset upload, so a page render can key an <img>/<link> URL off
+	// the version string alone without querying the setting_blobs table.
+	BrandingLogoVersion    = "branding.logo_version"
+	BrandingFaviconVersion = "branding.favicon_version"
 )
 
 // cacheTTL bounds how long a cached settings snapshot is served before a

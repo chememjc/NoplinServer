@@ -224,6 +224,18 @@ type AuditEntry struct {
 	CreatedTime int64
 }
 
+// SettingBlob is a binary settings value (an admin-uploaded branding asset
+// such as a logo or favicon) stored outside the text-only settings table.
+// Key is the settings-style dotted name (e.g. "branding.logo"); Mime is the
+// asset's Content-Type, stored alongside the bytes so it can be served
+// without re-sniffing.
+type SettingBlob struct {
+	Key         string
+	Mime        string
+	Content     []byte
+	UpdatedTime int64
+}
+
 type Lock struct {
 	ID          string
 	UserID      string
