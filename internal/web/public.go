@@ -15,6 +15,7 @@ import (
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
+	"curtisanalytical.com/noplin/internal/settings"
 )
 
 // publicCSP is a deliberately tight policy for the public publish page: no
@@ -37,12 +38,18 @@ type publicShareData struct {
 	// verbatim; the content is generated from a fixed chroma style, never from
 	// user input.
 	ChromaCSS template.CSS
-	ShareID   string
-	Locked    bool // password required, not yet unlocked
-	BadPass   bool // last unlock attempt was wrong
-	Expired   bool
-	Encrypted bool
-	NotFound  bool
+	// AppName and FaviconVersion drive the footer credit and the favicon
+	// link; populated centrally in renderPublic like ChromaCSS is. The
+	// public page's CSP (img-src 'self' data:) already permits the favicon
+	// fetch, so no CSP change is needed here.
+	AppName        string
+	FaviconVersion string
+	ShareID        string
+	Locked         bool // password required, not yet unlocked
+	BadPass        bool // last unlock attempt was wrong
+	Expired        bool
+	Encrypted      bool
+	NotFound       bool
 }
 
 // unlockToken is the HMAC binding a share id to its current password hash. It
@@ -336,6 +343,8 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 		return
 	}
 	data.ChromaCSS = chromaCSS
+	data.AppName = h.appName()
+	data.FaviconVersion = h.settings.String(settings.BrandingFaviconVersion, "0")
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)

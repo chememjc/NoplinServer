@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if .Title}}{{.Title}}{{else}}Shared note{{end}}</title>
+  <link rel="icon" href="/branding/favicon?v={{.FaviconVersion}}">
   <style>
     :root { color-scheme: light dark; }
     * { box-sizing: border-box; }
@@ -63,7 +64,7 @@
       <div class="rendered">{{.Body}}</div>
     {{end}}
   </main>
-  <footer>Published with Noplin</footer>
+  <footer>Published with {{.AppName}}</footer>
 </body>
 </html>
 {{end}}

@@ -30,6 +30,7 @@ a:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 700; font-size: 1.1rem; color: var(--ink); }
+.brandlogo { height: 1.5rem; width: auto; vertical-align: -0.35rem; margin-right: 0.4rem; }
 .topbar nav { margin-left: auto; display: flex; align-items: center; gap: 1rem; }
 .topbar nav .who { color: var(--muted); font-size: 0.9rem; }
 
@@ -166,6 +167,10 @@ details > summary .badge { margin-left: 0.4rem; vertical-align: middle; }
   overflow-x: auto;
 }
 /* A formula we could not render safely falls back to its own source. */
+/* client-rendered math (E2EE notes, editor widgets): same look as server math */
+.noplin-math[data-display="1"] { margin: 1rem 0; text-align: center; overflow-x: auto; }
+.noplin-math-error { color: var(--danger); font-family: ui-monospace, Menlo, Consolas, monospace; }
+
 .rendered .math-fallback {
   background: #fdf1f1;
   color: var(--danger);

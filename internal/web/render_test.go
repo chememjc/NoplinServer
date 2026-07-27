@@ -94,7 +94,10 @@ func TestPublicShareRendersMathAndHighlighting(t *testing.T) {
 	if !strings.Contains(pbody, ".chroma .kd {") {
 		t.Errorf("public page missing inlined chroma CSS:\n%s", pbody)
 	}
-	if strings.Contains(pbody, "<link") || strings.Contains(pbody, "/static/") {
+	// The page may carry its own <link rel="icon"> (branding favicon, served
+	// from /branding/, not /static/), but must not pull in an external
+	// stylesheet or reach into the authenticated app's /static/ assets.
+	if strings.Contains(pbody, `rel="stylesheet"`) || strings.Contains(pbody, "/static/") {
 		t.Errorf("public page must stay standalone:\n%s", pbody)
 	}
 	// The tight policy is the point of this page and must not have moved.

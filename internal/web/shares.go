@@ -329,7 +329,7 @@ func (h *Handler) sendShareInviteEmail(shareID, recipientEmail, inviterEmail str
 	acceptURL := strings.TrimRight(h.cfg.BaseURL, "/") + "/notebooks"
 
 	// Send the email.
-	if err := email.SendShareInvite(h.mailer, recipientEmail, inviterEmail, folderTitle, acceptURL); err != nil {
+	if err := email.SendShareInvite(h.mailer, recipientEmail, inviterEmail, folderTitle, acceptURL, h.appName()); err != nil {
 		h.log.Warn("sendShareInviteEmail: failed to send email", "to", recipientEmail, "err", err)
 	}
 }

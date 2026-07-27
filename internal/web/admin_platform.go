@@ -45,6 +45,13 @@ type adminSettingsData struct {
 	Features []featureItem
 	Quota    int64
 	QuotaSrc string
+	// Branding: current app-name override (and its source) plus the two
+	// asset cache-buster versions, used to build the logo/favicon preview
+	// URLs on the settings page.
+	AppName        string
+	AppNameSrc     string
+	LogoVersion    string
+	FaviconVersion string
 }
 
 func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -66,10 +73,19 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 	if quotaFromDB {
 		quotaSrc = "db"
 	}
+	_, appNameFromDB := h.settings.Lookup(settings.BrandingAppName)
+	appNameSrc := "default"
+	if appNameFromDB {
+		appNameSrc = "db"
+	}
 	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
-		Features: feats,
-		Quota:    h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize),
-		QuotaSrc: quotaSrc,
+		Features:       feats,
+		Quota:          h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize),
+		QuotaSrc:       quotaSrc,
+		AppName:        h.appName(),
+		AppNameSrc:     appNameSrc,
+		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
+		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
 	})
 }
 
@@ -78,7 +94,8 @@ func knownSettingKey(key string) bool {
 	switch key {
 	case settings.FeatureSMTP, settings.FeatureTwoFA, settings.FeaturePublishing,
 		settings.FeatureFolderSharing, settings.FeatureWebJEXImport, settings.FeatureWebJEXExport,
-		settings.FeatureDeltaWithItems, settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize:
+		settings.FeatureDeltaWithItems, settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize,
+		settings.BrandingAppName:
 		return true
 	}
 	return false
@@ -106,6 +123,20 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 		}
 		err = h.settings.SetInt(r.Context(), key, n)
 		detail = key + " = " + strconv.FormatInt(n, 10)
+	case key == settings.BrandingAppName:
+		v, verr := validateAppName(r.PostFormValue("value"))
+		if verr != nil {
+			h.setFlash(w, "App name "+verr.Error()+".")
+			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+			return
+		}
+		if v == "" {
+			err = h.settings.Delete(r.Context(), key)
+			detail = key + " = (config default)"
+		} else {
+			err = h.settings.SetString(r.Context(), key, v)
+			detail = key + " = " + v
+		}
 	default:
 		v := r.PostFormValue("value") == "true"
 		err = h.settings.SetBool(r.Context(), key, v)
@@ -116,8 +147,11 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	act := audit.SettingsChange
-	if key == settings.QuotaDefaultMaxTotalSize {
+	switch key {
+	case settings.QuotaDefaultMaxTotalSize:
 		act = audit.QuotaChange
+	case settings.BrandingAppName:
+		act = audit.BrandingChange
 	}
 	h.audit.Record(r.Context(), user, "", act, key, detail, h.clientIP(r))
 	h.setFlash(w, "Setting updated: "+detail)
