@@ -25,6 +25,20 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
 - **Web UI.** Browse, create, edit, and delete notes and notebooks
   in the browser; manage users; take backups on demand. Edits made in the web
   UI sync to your other Joplin clients like any other client's changes.
+- **Live-preview Markdown editor.** A first-party, CodeMirror-based editor
+  (no EasyMDE, no CDN) renders headings, links, tables, code and LaTeX math
+  inline as you type, Obsidian-style — a block reveals its raw Markdown only
+  while your cursor is on it. Works with JavaScript off too, via a plain
+  textarea. See [Web UI](#web-ui).
+- **Server-rendered LaTeX math and syntax highlighting.** Notes display math
+  (`$...$`, `$$...$$`, `\begin{env}`) as sanitized MathML and code blocks with
+  highlight.js-equivalent classes — rendered entirely server-side, so both the
+  authenticated note view and the public share page need no script-src
+  relaxation at all. See [Math and syntax highlighting](#math-and-syntax-highlighting).
+- **Custom branding.** Replace "Noplin" with your own product name and upload
+  a logo/favicon from the admin Settings page — both flow through to the UI,
+  the public share page footer, and outbound email. See
+  [Branding](#branding).
 - **Sharing & publishing.** Share a notebook with another user (read-write or
   server-enforced read-only), or publish a single note to a public link with
   an optional password and expiry. See [Sharing &
@@ -122,6 +136,12 @@ Noplin Server itself is released under the **MIT License** (see
   / `make test-mysql` to spin up a throwaway `postgres:16` / `mariadb:11`
   container. Both targets no-op if `docker` isn't installed, so `make test`
   doesn't require it.
+- **Rebuilding the editor bundle only:** `node`/`npm`, used by `make editor`
+  to rebuild `internal/web/static/vendor/noplin-editor/noplin-editor.min.js`
+  (a CodeMirror 6 bundle, esbuild) from `tools/noplin-editor`. The committed
+  bundle is authoritative and already embedded via `go:embed`, so `make build`
+  and the running server never need node for this — only touch `make editor`
+  if you're changing the editor's source.
 
 ## Build & install
 
@@ -611,8 +631,12 @@ their next sync.
 
 The UI lets you:
 
-- Browse notebooks and notes, and read rendered Markdown.
-- Create, edit (with a Markdown editor), and delete notes.
+- Browse notebooks and notes — a persistent sidebar with the full folder tree
+  stays visible across the notebook list, note view, and note edit pages — and
+  read rendered Markdown, including LaTeX math and syntax-highlighted code.
+  See [Math and syntax highlighting](#math-and-syntax-highlighting).
+- Create, edit (with a live-preview Markdown editor), and delete notes. See
+  [Editor](#editor).
 - Create notebooks.
 - View and edit **E2EE-encrypted** notes, decrypted entirely in your browser
   — see [Browser E2EE](#browser-e2ee).
@@ -630,6 +654,65 @@ The UI lets you:
 
 Sessions use secure, HttpOnly cookies with CSRF protection and a
 Content-Security-Policy; login is rate-limited.
+
+## Math and syntax highlighting
+
+Notes support LaTeX math and highlighted code blocks, rendered without any
+client-side script:
+
+- **Math:** `$x^2$` (inline), `$$...$$` (display), and
+  `\begin{env}...\end{env}` environments render as MathML, generated
+  server-side by a goldmark extension (`internal/mathext`) on top of the
+  `treeblood` LaTeX-to-MathML library. TreeBlood's raw output isn't safe to
+  embed as-is, so Noplin re-serializes it through an element/attribute
+  allowlist before it reaches a response, and falls back to the escaped TeX
+  source (in a `.math-fallback` code span) for anything malformed or
+  oversized — see [ARCHITECTURE.md](ARCHITECTURE.md) for the sanitizer and a
+  stdout log-injection quirk in the TeX library that this closes off.
+- **Syntax highlighting:** fenced code blocks are highlighted with
+  [chroma](https://github.com/alecthomas/chroma) using CSS classes only, never
+  inline styles, so it works under a strict Content-Security-Policy. The
+  stylesheet is served at `GET /css/chroma.css` for the authenticated UI and
+  inlined into the public share page, which has no `/static` dependency of
+  its own.
+
+Because both are pure server-rendered markup — no script, no external font,
+no CSP relaxation needed — they render identically on the public,
+unauthenticated share page, whose `default-src 'none'` policy is unchanged.
+
+Notes rendered entirely client-side (E2EE notes after in-browser decryption,
+and the live-preview [editor](#editor)) use a separate pipeline,
+`internal/web/static/render.js` (`window.NoplinRender`): `marked` converts
+Markdown to HTML with inert math placeholders, the result is sanitized, and
+then [Temml](https://temml.org/) (vendored, MIT) and
+[highlight.js](https://highlightjs.org/) (vendored, BSD-3-Clause) enhance the
+math placeholders and code blocks in the live DOM. Both pipelines follow the
+same delimiter rules, so a note looks the same whether the server or the
+browser rendered it.
+
+## Editor
+
+The note editor is a first-party, [CodeMirror 6](https://codemirror.net/)
+live-preview editor (`window.NoplinEditor`, built from `tools/noplin-editor`
+— see [Dependencies](#dependencies)), replacing the third-party EasyMDE editor
+used previously. Obsidian-style live preview: constructs — headings,
+emphasis, links, images, tables, fenced code (highlighted), LaTeX math, and
+task-list checkboxes — render fully while your cursor is elsewhere, and reveal
+their raw Markdown source the moment the selection touches them. A
+Joplin-style icon toolbar (hand-drawn SVG icons, no icon font — CSP-safe) and
+Markdown list continuation round out the editing experience.
+
+- **Progressive enhancement.** With JavaScript disabled, the note body is a
+  plain `<textarea>` that still submits normally — the editor is a pure
+  enhancement layer on top of it.
+- **Unsaved-changes guard.** Leaving the page (or closing the tab) with
+  unsaved edits prompts for confirmation; saving — including through the
+  E2EE save path — disarms it.
+- **E2EE notes** use the same editor client-side, after in-browser decryption.
+
+The bundle is committed and embedded like any other static asset; rebuilding
+it from source (`make editor`) is optional and never required to build or run
+the server.
 
 ## Sharing & publishing
 
@@ -708,8 +791,11 @@ Any note can be published to a public, unauthenticated link:
 3. **Unpublish** at any time to take the link down immediately.
 
 The public page renders the note's Markdown (sanitized, no scripts, a
-deliberately tighter Content-Security-Policy than the authenticated UI) and
-serves its image/attachment resources from `/shares/{id}/resource/{id}`. A
+deliberately tighter Content-Security-Policy than the authenticated UI) —
+including LaTeX math and syntax-highlighted code, exactly as on the
+authenticated note view (see [Math and syntax
+highlighting](#math-and-syntax-highlighting)) — and serves its
+image/attachment resources from `/shares/{id}/resource/{id}`. A
 password-protected link shows a password form first; a correct password sets
 a short-lived, signed unlock cookie scoped to that one share (so a
 password change immediately invalidates old unlock cookies). An expired link
@@ -896,6 +982,9 @@ the notebook title and a link to their `/notebooks` page. This is
 a misconfigured or unreachable mailer only means the recipient doesn't get an
 email — the in-app invitation still appears under "Shared with you".
 
+Both messages use the configured [branding](#branding) app name in place of
+"Noplin" in their subject and body.
+
 ## Admin dashboard
 
 Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
@@ -914,6 +1003,9 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
   "reset to default" to remove the override. Changes take effect for all
   requests within a few seconds (no restart) — the settings service caches
   reads for up to 5 seconds and refreshes immediately after its own writes.
+  The same page also has a **Branding** card (app name, logo, favicon) — see
+  [Branding](#branding); those aren't `config.toml`-backed feature toggles, so
+  they don't appear in the effective-value/source table above.
 - **Database** (`/admin/database`) — the same health data as `noplin db
   status` (driver, reachability, schema version, table row counts), plus a
   button to run pending migrations from the browser.
@@ -923,9 +1015,9 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
   (by actor / action) log of security-relevant events: logins
   (success/failure), logouts, 2FA enroll/disable/admin-reset/admin-require,
   share create/invite/accept/reject/unshare/re-seal, publish/unpublish, user
-  create/disable/enable/password-reset, settings/quota changes, migrations
-  run, and JEX imports/exports. Every row records actor, action, target, a short
-  detail string, client IP, and timestamp.
+  create/disable/enable/password-reset, settings/quota changes, branding
+  changes, migrations run, and JEX imports/exports. Every row records actor,
+  action, target, a short detail string, client IP, and timestamp.
 
 ### Per-user quotas
 
@@ -940,6 +1032,33 @@ accounting. Exceeding the quota on an upload that would *increase* an
 account's total size fails the write with **HTTP 413** (both at the sync API
 and the web editor); shrinking or no-op writes are never blocked by quota.
 `0` means unlimited (the default for both the per-user and global settings).
+
+## Branding
+
+Admins can replace "Noplin" with their own product name, and upload a logo
+and favicon, from **Admin → Settings**:
+
+- **App name** (up to 64 characters) replaces "Noplin" in the UI, the public
+  share page footer, and outbound email (password reset, share invitations).
+- **Logo and favicon** accept PNG, JPEG, WebP, or SVG (SVG is sanitized on
+  upload — see below); the favicon additionally accepts `.ico`. Size limits
+  are 512 KiB for the logo and 128 KiB for the favicon. Uploads are stored in
+  the database, not the filesystem, so they survive a redeploy and work the
+  same way across all three database backends.
+- **Sensible defaults ship built in** — a bundled logo and favicon render
+  until an admin uploads a replacement, and "Reset to default" removes an
+  override at any time.
+- Assets are served at `/branding/logo`, `/branding/favicon`, and
+  `/favicon.ico` with HTTP caching (`ETag`/304, cache-busted automatically on
+  every change), so a normal page render never touches the stored blob.
+
+**Uploaded SVGs are sanitized, not merely validated.** An admin-uploaded SVG
+is re-serialized through a strict allowlist rather than trusted as-is: a
+DOCTYPE is rejected outright, and `<script>`, `<foreignObject>`, `<style>`,
+event-handler attributes, and any `href`/`xlink:href` reference are dropped —
+the same class of protection as the note-body sanitizer, applied here to an
+asset every single page load fetches. Every branding change (app name, logo,
+favicon — including resets) is recorded in the [audit log](#admin-dashboard).
 
 ## Metrics
 
@@ -1184,6 +1303,12 @@ them when `node` is available.
 - **systemd hardening:** the provided unit runs as an unprivileged user with
   `NoNewPrivileges`, `ProtectSystem=strict`, dropped capabilities, a syscall
   allowlist, and W^X memory. See [deploy/noplin.service](deploy/noplin.service).
+- **LaTeX rendering never writes attacker-controlled text to server logs.**
+  The MathML library Noplin uses for [math rendering](#math-and-syntax-highlighting)
+  prints recovered parse panics and the offending TeX to `os.Stdout` (a log-
+  injection risk on deployments that capture stdout into the log stream); `noplin
+  serve` parks `os.Stdout` on `/dev/null` before handling any request to close
+  that off, independent of the MathML output sanitization itself.
 - **Always run behind TLS.** Bind Noplin to loopback and terminate TLS in a
   reverse proxy (see [deploy/nginx-noplin.conf](deploy/nginx-noplin.conf)); keep
   `secure_cookies = true`. **HSTS is not set by Noplin itself** — it terminates
@@ -1197,12 +1322,16 @@ them when `node` is available.
 
 The larger items previously listed here have now shipped. Notebook sharing and
 note publishing, the additional storage backends (PostgreSQL, MySQL/MariaDB),
-and browser-side E2EE shipped earlier; this round added the
+and browser-side E2EE shipped earlier; a later round added the
 [delta-with-items](#sync-performance) sync optimization, browser-side E2EE key
 sealing for [encrypted notebook shares](#sharing--publishing),
 [share-invitation email](#email--smtp), and [web JEX
-export](#web-jex-importexport) (server-streamed and browser-decrypted). See the
-respective sections above.
+export](#web-jex-importexport) (server-streamed and browser-decrypted). This
+round added [server-rendered LaTeX math and syntax
+highlighting](#math-and-syntax-highlighting), a first-party live-preview
+[editor](#editor) (replacing EasyMDE), and admin-configurable
+[branding](#branding) (app name, logo, favicon). See the respective sections
+above.
 
 What remains are deliberate, honestly-scoped limitations rather than
 half-built seams:

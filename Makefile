@@ -6,7 +6,7 @@
 LOCAL_GO := $(CURDIR)/.toolchain/go/bin/go
 GO := $(if $(wildcard $(LOCAL_GO)),$(LOCAL_GO),go)
 
-.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa test-jopitem test-export-js docker-release docker-pin editor
+.PHONY: build test race lint integration release clean test-pg test-mysql test-e2ee test-rsa test-jopitem test-export-js test-render docker-release docker-pin editor
 
 build:
 	CGO_ENABLED=0 $(GO) build -o noplin ./cmd/noplin
@@ -73,6 +73,16 @@ test-export-js:
 		exit 0; \
 	fi
 	node testdata/export/conformance.mjs
+
+# test-render runs the client markdown pipeline (static/render.js: marked +
+# math placeholder extensions) under Node against the vendored marked build,
+# asserting tokenizing/escaping/fence behavior. No-op (exit 0) without node.
+test-render:
+	@if ! command -v node >/dev/null 2>&1; then \
+		echo "node not found; skipping test-render"; \
+		exit 0; \
+	fi
+	node testdata/render/conformance.mjs
 
 # editor rebuilds the vendored CodeMirror live-preview bundle from
 # tools/noplin-editor (see internal/web/static/vendor/noplin-editor/BUILD.md).

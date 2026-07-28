@@ -1,10 +1,17 @@
-import { Decoration, ViewPlugin, WidgetType, EditorView } from "@codemirror/view";
+import { Decoration, WidgetType, EditorView } from "@codemirror/view";
+import { StateField } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 
 // Live preview: constructs render fully while the selection is elsewhere and
-// reveal their markdown source when the selection touches them. Everything is
-// recomputed over the visible viewport on doc/selection/viewport changes, so
-// cost tracks what's on screen, not note size.
+// reveal their markdown source when the selection touches them.
+//
+// Decorations are supplied by a StateField, not a ViewPlugin: CodeMirror
+// forbids a plugin from producing *block* decorations (the full-width code,
+// table and display-math widgets), and a field is also where atomic ranges
+// belong. The tradeoff is that a field has no viewport, so we recompute over
+// the whole document on any doc/selection change rather than just the visible
+// lines. Notes are small enough that this is not worth optimizing; if it ever
+// mattered, the recompute could be gated on large docs.
 
 // --- reveal rules -------------------------------------------------------------
 
@@ -253,188 +260,184 @@ function scanMath(state, tree, from, to, out) {
   }
 }
 
-// --- the plugin -------------------------------------------------------------------
+// --- decoration computation -------------------------------------------------------
 
+// computeSets walks the whole document once and returns the decoration set to
+// render plus the matching atomic-range set (so the cursor skips over a
+// rendered widget in one arrow press instead of landing in hidden source).
+function computeSets(state, render) {
+  const tree = syntaxTree(state);
+  const decos = [];
+  const atomics = [];
+
+  const hide = (from, to) => {
+    if (to > from) {
+      const d = Decoration.replace({});
+      decos.push(d.range(from, to));
+      atomics.push(d.range(from, to));
+    }
+  };
+  const widget = (from, to, w, block = false) => {
+    const d = Decoration.replace({ widget: w, block });
+    decos.push(d.range(from, to));
+    atomics.push(d.range(from, to));
+  };
+
+  // math first: independent of the tree walk below
+  const mathSpans = [];
+  scanMath(state, tree, 0, state.doc.length, mathSpans);
+  for (const s of mathSpans) {
+    if (touchesRange(state, s.from, s.to)) continue;
+    const isBlockDisplay =
+      s.display &&
+      state.doc.lineAt(s.from).from === s.from &&
+      state.doc.lineAt(s.to).to === s.to;
+    widget(s.from, s.to, new MathWidget(s.tex, s.display), isBlockDisplay);
+  }
+
+  tree.iterate({
+    enter: (node) => {
+      const name = node.name;
+
+      // headings: size/weight always on (highlight style); hide the
+      // leading #-marks when the selection is off the line
+      if (/^ATXHeading[1-6]$/.test(name)) {
+        const level = +name.slice(-1);
+        const line = state.doc.lineAt(node.from);
+        decos.push(Decoration.line({ class: "np-line-h np-line-h" + level }).range(line.from));
+        if (!touchesLines(state, node.from, node.to)) {
+          const mark = node.node.getChild("HeaderMark");
+          if (mark) hide(mark.from, Math.min(mark.to + 1, node.to)); // mark + space
+        }
+        return;
+      }
+
+      if (name === "Blockquote") {
+        for (let n = state.doc.lineAt(node.from).number; n <= state.doc.lineAt(node.to).number; n++) {
+          decos.push(Decoration.line({ class: "np-line-quote" }).range(state.doc.line(n).from));
+        }
+        if (!touchesLines(state, node.from, node.to)) {
+          const cur = node.node.cursor();
+          if (cur.firstChild()) {
+            do {
+              if (cur.name === "QuoteMark") hide(cur.from, Math.min(cur.to + 1, state.doc.lineAt(cur.from).to));
+            } while (cur.next() && cur.from < node.to);
+          }
+        }
+        return;
+      }
+
+      if (name === "FencedCode") {
+        if (!touchesLines(state, node.from, node.to)) {
+          const info = node.node.getChild("CodeInfo");
+          const body = node.node.getChild("CodeText");
+          const lang = info ? state.sliceDoc(info.from, info.to) : "";
+          const code = body ? state.sliceDoc(body.from, body.to) : "";
+          widget(node.from, node.to, new CodeBlockWidget(code, lang), true);
+          return false;
+        }
+        return;
+      }
+
+      if (name === "Table" && render) {
+        if (!touchesLines(state, node.from, node.to)) {
+          widget(node.from, node.to, new TableWidget(state.sliceDoc(node.from, node.to), render), true);
+          return false;
+        }
+        return;
+      }
+
+      if (name === "HorizontalRule") {
+        if (!touchesLines(state, node.from, node.to)) {
+          widget(node.from, node.to, new HRWidget(), true);
+        }
+        return;
+      }
+
+      if (name === "Image") {
+        if (!touchesRange(state, node.from, node.to)) {
+          const urlNode = node.node.getChild("URL");
+          const url = urlNode ? state.sliceDoc(urlNode.from, urlNode.to) : "";
+          const alt = state
+            .sliceDoc(node.from, node.to)
+            .replace(/^!\[/, "")
+            .replace(/\].*$/, "");
+          widget(node.from, node.to, new ImageWidget(url, alt));
+          return false;
+        }
+        return;
+      }
+
+      if (name === "TaskMarker") {
+        if (!touchesRange(state, node.from, node.to)) {
+          const checked = /x/i.test(state.sliceDoc(node.from, node.to));
+          widget(node.from, node.to, new CheckboxWidget(checked));
+        }
+        return;
+      }
+
+      if (name === "Emphasis" || name === "StrongEmphasis" || name === "InlineCode" || name === "Strikethrough") {
+        if (!touchesRange(state, node.from, node.to)) {
+          const cur = node.node.cursor();
+          if (cur.firstChild()) {
+            do {
+              if (cur.name === "EmphasisMark" || cur.name === "CodeMark" || cur.name === "StrikethroughMark") {
+                hide(cur.from, cur.to);
+              }
+            } while (cur.nextSibling());
+          }
+        }
+        return;
+      }
+
+      if (name === "Link") {
+        if (!touchesRange(state, node.from, node.to)) {
+          // hide everything except the link text: [text](url "title")
+          const cur = node.node.cursor();
+          if (cur.firstChild()) {
+            let sawText = false;
+            do {
+              if (cur.name === "LinkMark") {
+                if (!sawText) {
+                  hide(cur.from, cur.to); // opening [
+                  sawText = true;
+                } else {
+                  hide(cur.from, node.to); // ]( … ) through the end
+                  break;
+                }
+              }
+            } while (cur.nextSibling());
+          }
+        }
+        return;
+      }
+    }
+  });
+
+  return {
+    decorations: Decoration.set(decos, true),
+    atomics: Decoration.set(atomics, true)
+  };
+}
+
+// livePreview returns the StateField plus the facet providers that feed its
+// decorations to the view and register its atomic ranges.
 export function livePreview(opts = {}) {
   const render = opts.render || null;
 
-  const plugin = ViewPlugin.fromClass(
-    class {
-      constructor(view) {
-        this.compute(view);
-      }
-      update(update) {
-        if (update.docChanged || update.selectionSet || update.viewportChanged) {
-          this.compute(update.view);
-        }
-      }
-      compute(view) {
-        const { state } = view;
-        const tree = syntaxTree(state);
-        const decos = [];
-        const atomics = [];
-
-        const hide = (from, to) => {
-          if (to > from) {
-            const d = Decoration.replace({});
-            decos.push(d.range(from, to));
-            atomics.push(d.range(from, to));
-          }
-        };
-        const widget = (from, to, w, block = false) => {
-          const d = Decoration.replace({ widget: w, block });
-          decos.push(d.range(from, to));
-          atomics.push(d.range(from, to));
-        };
-
-        for (const range of view.visibleRanges) {
-          // math first: independent of the tree walk below
-          const mathSpans = [];
-          scanMath(state, tree, range.from, range.to, mathSpans);
-          for (const s of mathSpans) {
-            if (touchesRange(state, s.from, s.to)) continue;
-            const isBlockDisplay =
-              s.display &&
-              state.doc.lineAt(s.from).from === s.from &&
-              state.doc.lineAt(s.to).to === s.to;
-            widget(s.from, s.to, new MathWidget(s.tex, s.display), isBlockDisplay);
-          }
-
-          tree.iterate({
-            from: range.from,
-            to: range.to,
-            enter: (node) => {
-              const name = node.name;
-
-              // headings: size/weight always on (highlight style); hide the
-              // leading #-marks when the selection is off the line
-              if (/^ATXHeading[1-6]$/.test(name)) {
-                const level = +name.slice(-1);
-                const line = state.doc.lineAt(node.from);
-                decos.push(Decoration.line({ class: "np-line-h np-line-h" + level }).range(line.from));
-                if (!touchesLines(state, node.from, node.to)) {
-                  const mark = node.node.getChild("HeaderMark");
-                  if (mark) hide(mark.from, Math.min(mark.to + 1, node.to)); // mark + space
-                }
-                return;
-              }
-
-              if (name === "Blockquote") {
-                for (let n = state.doc.lineAt(node.from).number; n <= state.doc.lineAt(node.to).number; n++) {
-                  decos.push(Decoration.line({ class: "np-line-quote" }).range(state.doc.line(n).from));
-                }
-                if (!touchesLines(state, node.from, node.to)) {
-                  const cur = node.node.cursor();
-                  if (cur.firstChild()) {
-                    do {
-                      if (cur.name === "QuoteMark") hide(cur.from, Math.min(cur.to + 1, state.doc.lineAt(cur.from).to));
-                    } while (cur.next() && cur.from < node.to);
-                  }
-                }
-                return; // children still visited for inline styling? no: iterate() continues unless false
-              }
-
-              if (name === "FencedCode") {
-                if (!touchesLines(state, node.from, node.to)) {
-                  const info = node.node.getChild("CodeInfo");
-                  const body = node.node.getChild("CodeText");
-                  const lang = info ? state.sliceDoc(info.from, info.to) : "";
-                  const code = body ? state.sliceDoc(body.from, body.to) : "";
-                  widget(node.from, node.to, new CodeBlockWidget(code, lang), true);
-                  return false;
-                }
-                return;
-              }
-
-              if (name === "Table" && render) {
-                if (!touchesLines(state, node.from, node.to)) {
-                  widget(node.from, node.to, new TableWidget(state.sliceDoc(node.from, node.to), render), true);
-                  return false;
-                }
-                return;
-              }
-
-              if (name === "HorizontalRule") {
-                if (!touchesLines(state, node.from, node.to)) {
-                  widget(node.from, node.to, new HRWidget());
-                }
-                return;
-              }
-
-              if (name === "Image") {
-                if (!touchesRange(state, node.from, node.to)) {
-                  const urlNode = node.node.getChild("URL");
-                  const url = urlNode ? state.sliceDoc(urlNode.from, urlNode.to) : "";
-                  const alt = state
-                    .sliceDoc(node.from, node.to)
-                    .replace(/^!\[/, "")
-                    .replace(/\].*$/, "");
-                  widget(node.from, node.to, new ImageWidget(url, alt));
-                  return false;
-                }
-                return;
-              }
-
-              if (name === "TaskMarker") {
-                if (!touchesRange(state, node.from, node.to)) {
-                  const checked = /x/i.test(state.sliceDoc(node.from, node.to));
-                  widget(node.from, node.to, new CheckboxWidget(checked));
-                }
-                return;
-              }
-
-              if (name === "Emphasis" || name === "StrongEmphasis" || name === "InlineCode" || name === "Strikethrough") {
-                if (!touchesRange(state, node.from, node.to)) {
-                  const cur = node.node.cursor();
-                  if (cur.firstChild()) {
-                    do {
-                      if (cur.name === "EmphasisMark" || cur.name === "CodeMark" || cur.name === "StrikethroughMark") {
-                        hide(cur.from, cur.to);
-                      }
-                    } while (cur.nextSibling());
-                  }
-                }
-                return;
-              }
-
-              if (name === "Link") {
-                if (!touchesRange(state, node.from, node.to)) {
-                  // hide everything except the link text: [text](url "title")
-                  const cur = node.node.cursor();
-                  if (cur.firstChild()) {
-                    let sawText = false;
-                    do {
-                      if (cur.name === "LinkMark") {
-                        if (!sawText) {
-                          hide(cur.from, cur.to); // opening [
-                          sawText = true;
-                        } else {
-                          hide(cur.from, node.to); // ]( … ) through the end
-                          break;
-                        }
-                      }
-                    } while (cur.nextSibling());
-                  }
-                }
-                return;
-              }
-            }
-          });
-        }
-
-        this.decorations = Decoration.set(decos, true);
-        this.atomics = Decoration.set(atomics, true);
-      }
+  const field = StateField.define({
+    create: (state) => computeSets(state, render),
+    update: (value, tr) => {
+      // selection changes carry no docChanged flag; recompute on either so the
+      // reveal-on-cursor behaviour tracks the caret.
+      if (tr.docChanged || tr.selection) return computeSets(tr.state, render);
+      return value;
     },
-    {
-      decorations: (v) => v.decorations,
-      provide: (p) =>
-        EditorView.atomicRanges.of((view) => {
-          const inst = view.plugin(p);
-          return inst ? inst.atomics : Decoration.none;
-        })
-    }
-  );
+    provide: (f) => [
+      EditorView.decorations.from(f, (v) => v.decorations),
+      EditorView.atomicRanges.of((view) => view.state.field(f).atomics)
+    ]
+  });
 
-  return plugin;
+  return field;
 }

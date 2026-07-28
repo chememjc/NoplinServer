@@ -642,7 +642,7 @@ docker compose up -d
 
 This starts `postgres:16` (container `noplin-db`) plus `noplin`. noplin waits for
 the database's `pg_isready` healthcheck before starting, then runs its migrations
-automatically (14 tables). Postgres data lives in a named volume
+automatically (15 tables). Postgres data lives in a named volume
 (`noplin-pgdata`); the app's `./data` directory then holds only `secret.key`.
 
 The database is reachable only on the private compose network (no published

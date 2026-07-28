@@ -2,7 +2,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView, keymap, drawSelection, dropCursor, rectangularSelection, highlightActiveLine } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { markdown, markdownLanguage, insertNewlineContinueMarkup, deleteMarkupBackward } from "@codemirror/lang-markdown";
-import { syntaxHighlighting, indentUnit } from "@codemirror/language";
+import { syntaxHighlighting, indentUnit, forceParsing } from "@codemirror/language";
 import { livePreview } from "./livePreview.js";
 import { buildToolbar, toolbarKeymap } from "./toolbar.js";
 import { editorTheme, markdownHighlightStyle } from "./theme.js";
@@ -73,6 +73,12 @@ export function attach(textarea, opts = {}) {
     }),
     parent: host
   });
+
+  // The live-preview decorations come from a StateField, which sees only the
+  // syntax tree parsed so far. For a freshly loaded note that can be partial,
+  // leaving the first paint undecorated until an edit nudges it. Force a full
+  // parse (notes are small) so the initial render is complete.
+  forceParsing(view, view.state.doc.length, 5000);
 
   textarea.classList.add("np-editor-src"); // hidden via CSS, stays in the form
 
