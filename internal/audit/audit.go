@@ -35,6 +35,7 @@ const (
 	UserEnable      = "admin.user.enable"
 	UserPassword    = "admin.user.password_reset"
 	SettingsChange  = "settings.change"
+	BrandingChange  = "branding.change"
 	QuotaChange     = "quota.change"
 	MigrationRun    = "db.migration"
 	JEXImport       = "jex.import"

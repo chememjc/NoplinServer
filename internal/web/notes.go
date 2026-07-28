@@ -122,6 +122,30 @@ type notebooksData struct {
 	// Sharing (deliverable 4).
 	FolderShares []folderShareView
 	Invitations  []service.InvitationView
+	// SharingOpen reopens the sharing/invitations <details> panels right after
+	// a share mutation redirects back here (see shares.go's ?sharing=1 query).
+	SharingOpen bool
+	// HasPendingInvites forces the invitations panel open even without
+	// ?sharing=1: a pending invitation must never hide behind a closed panel.
+	HasPendingInvites bool
+}
+
+// sidebarData drives the persistent notebooks sidebar rendered by
+// templates/foldertree.html's "sidebar" block on every note-centric page.
+type sidebarData struct {
+	Tree       []*folderNode
+	SelectedID string
+}
+
+// sidebarFor loads the folder tree for the sidebar. On error it logs and
+// returns nil so the page still renders (without a sidebar) instead of 500ing.
+func (h *Handler) sidebarFor(ctx context.Context, userID, selected string) *sidebarData {
+	folders, err := h.loadFolders(ctx, userID)
+	if err != nil {
+		h.log.Error("web: sidebar folder load failed", "userID", userID, "err", err)
+		return nil
+	}
+	return &sidebarData{Tree: buildTree(folders), SelectedID: selected}
 }
 
 func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -151,6 +175,13 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 	data.Invitations = invs
+	for _, inv := range invs {
+		if inv.ShareUser.Status == model.ShareWaiting {
+			data.HasPendingInvites = true
+			break
+		}
+	}
+	data.SharingOpen = r.URL.Query().Get("sharing") == "1"
 
 	if sel := r.URL.Query().Get("folder"); sel != "" {
 		for _, f := range folders {
@@ -169,7 +200,8 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 			data.Notes = notes
 		}
 	}
-	h.render(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, data)
+	sidebar := &sidebarData{Tree: data.Tree, SelectedID: data.SelectedID}
+	h.renderWithSidebar(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, sidebar, data)
 }
 
 type noteViewData struct {
@@ -182,6 +214,9 @@ type noteViewData struct {
 	Share            *shareView // non-nil when this note is published
 	FolderShared     bool       // the note's parent notebook is shared
 	FolderRecipients int        // number of recipients on that folder share
+	// ShareOpen reopens the sharing <details> panel right after a publish or
+	// unpublish redirects back here (see shares.go's ?sharing=1 query).
+	ShareOpen bool
 }
 
 func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -195,7 +230,8 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		h.notFound(w, r, "Note not found.")
 		return
 	}
-	data := noteViewData{JopID: jopID, FolderID: it.JopParentID, Encrypted: it.JopEncryptionApplied}
+	data := noteViewData{JopID: jopID, FolderID: it.JopParentID, Encrypted: it.JopEncryptionApplied,
+		ShareOpen: r.URL.Query().Get("sharing") == "1"}
 
 	// Publish status for this note.
 	if info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID); err != nil {
@@ -215,8 +251,9 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
+	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID)
 	if it.JopEncryptionApplied {
-		h.render(w, r, http.StatusOK, "note.html", "Note", user, sess, data)
+		h.renderWithSidebar(w, r, http.StatusOK, "note.html", "Note", user, sess, sidebar, data)
 		return
 	}
 	doc, err := serial.ParseDoc(it.Content)
@@ -226,7 +263,7 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 	}
 	data.Title = doc.Title
 	data.Body = h.renderMarkdown(doc.Body)
-	h.render(w, r, http.StatusOK, "note.html", data.Title, user, sess, data)
+	h.renderWithSidebar(w, r, http.StatusOK, "note.html", data.Title, user, sess, sidebar, data)
 }
 
 type noteEditData struct {
@@ -256,7 +293,8 @@ func (h *Handler) handleNoteEdit(w http.ResponseWriter, r *http.Request, user *m
 		h.serverError(w, r, err)
 		return
 	}
-	h.render(w, r, http.StatusOK, "note_edit.html", "Edit note", user, sess,
+	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID)
+	h.renderWithSidebar(w, r, http.StatusOK, "note_edit.html", "Edit note", user, sess, sidebar,
 		noteEditData{JopID: jopID, Title: doc.Title, Body: doc.Body, FolderID: it.JopParentID})
 }
 

@@ -145,6 +145,13 @@ type Q interface {
 	SettingSet(ctx context.Context, key, value string, now int64) error
 	SettingDelete(ctx context.Context, key string) error
 
+	// Setting blobs (binary settings values, e.g. admin-uploaded branding
+	// assets, stored outside the text-only settings table). SettingBlobGet
+	// returns (nil, nil) when key is absent, matching the other lookup methods.
+	SettingBlobGet(ctx context.Context, key string) (*model.SettingBlob, error)
+	SettingBlobSet(ctx context.Context, b *model.SettingBlob) error
+	SettingBlobDelete(ctx context.Context, key string) error
+
 	// Audit log (append-only). AuditPage returns rows newest-first, filtered by
 	// the non-empty fields of AuditFilter and paginated by an id cursor.
 	AppendAudit(ctx context.Context, e *model.AuditEntry) error

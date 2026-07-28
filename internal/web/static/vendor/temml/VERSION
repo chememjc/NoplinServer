@@ -1,0 +1,5 @@
+temml 0.12.1
+Source: https://cdn.jsdelivr.net/npm/temml@0.12.1/dist/
+Upstream: https://github.com/ronkok/Temml
+License: MIT (see LICENSE)
+Files: temml.min.js, Temml-Local.css (system-font variant), Temml.woff2

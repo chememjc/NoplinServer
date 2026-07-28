@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Bubbling beaker and Erlenmeyer flask">
+  <defs>
+    <linearGradient id="liq" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e35d5d"/>
+      <stop offset="0.45" stop-color="#c23b3b"/>
+      <stop offset="1" stop-color="#8f2424"/>
+    </linearGradient>
+    <linearGradient id="liqB" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d94f4f"/>
+      <stop offset="1" stop-color="#9c2a2a"/>
+    </linearGradient>
+    <clipPath id="flaskClip">
+      <path d="M73 30 L73 56 L52 98 Q48 106 56 106 L100 106 Q108 106 104 98 L83 56 L83 30 Z"/>
+    </clipPath>
+    <clipPath id="beakerClip">
+      <path d="M22 52 L22 102 Q22 108 28 108 L56 108 Q62 108 62 102 L62 52 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- smoke wisps rising from the flask neck -->
+  <g fill="none" stroke="#8a939e" stroke-linecap="round">
+    <path d="M74 24 C70 18 76 14 72 8" stroke-width="3" opacity="0.45"/>
+    <path d="M80 22 C84 16 78 12 83 5" stroke-width="3" opacity="0.35"/>
+    <path d="M87 26 C90 21 87 18 90 13" stroke-width="2.5" opacity="0.25"/>
+  </g>
+
+  <!-- beaker behind, left -->
+  <g>
+    <g clip-path="url(#beakerClip)">
+      <rect x="22" y="70" width="40" height="38" fill="url(#liqB)"/>
+      <!-- froth line at the surface -->
+      <g fill="#f2b0b0">
+        <circle cx="27" cy="70" r="3"/>
+        <circle cx="34" cy="68.5" r="3.6"/>
+        <circle cx="42" cy="70.5" r="3.2"/>
+        <circle cx="50" cy="68.8" r="3.5"/>
+        <circle cx="57" cy="70.2" r="3"/>
+      </g>
+      <!-- rising bubbles -->
+      <g fill="#f6d2d2">
+        <circle cx="34" cy="88" r="2.2"/>
+        <circle cx="47" cy="96" r="1.7"/>
+        <circle cx="41" cy="79" r="1.4"/>
+      </g>
+    </g>
+    <!-- beaker outline with pouring spout -->
+    <path d="M18 50 L22 52 L22 102 Q22 108 28 108 L56 108 Q62 108 62 102 L62 52 L66 50"
+          fill="none" stroke="#3a4450" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- graduation marks -->
+    <g stroke="#3a4450" stroke-width="2.5" stroke-linecap="round" opacity="0.55">
+      <path d="M27 62 L35 62"/>
+      <path d="M27 78 L35 78"/>
+      <path d="M27 94 L35 94"/>
+    </g>
+    <!-- bubbles escaping the beaker -->
+    <g fill="none" stroke="#c23b3b" stroke-width="2">
+      <circle cx="30" cy="42" r="3"/>
+      <circle cx="44" cy="36" r="4"/>
+      <circle cx="56" cy="43" r="2.5"/>
+    </g>
+  </g>
+
+  <!-- Erlenmeyer flask in front, right -->
+  <g>
+    <g clip-path="url(#flaskClip)">
+      <rect x="44" y="66" width="68" height="40" fill="url(#liq)"/>
+      <!-- froth at the surface -->
+      <g fill="#f2b0b0">
+        <circle cx="60" cy="66" r="3.4"/>
+        <circle cx="68" cy="64.5" r="4"/>
+        <circle cx="77" cy="66.5" r="3.6"/>
+        <circle cx="86" cy="64.8" r="4"/>
+        <circle cx="95" cy="66.4" r="3.2"/>
+      </g>
+      <!-- rising bubbles -->
+      <g fill="#f6d2d2">
+        <circle cx="70" cy="84" r="2.6"/>
+        <circle cx="84" cy="92" r="2"/>
+        <circle cx="77" cy="76" r="1.6"/>
+        <circle cx="91" cy="80" r="1.3"/>
+      </g>
+    </g>
+    <!-- flask outline: lipped neck, conical body -->
+    <path d="M70 24 Q68 22 70 20 L86 20 Q88 22 86 24 L83 26 L83 56 L104 98 Q108 106 100 106 L56 106 Q48 106 52 98 L73 56 L73 26 Z"
+          fill="none" stroke="#3a4450" stroke-width="4" stroke-linejoin="round"/>
+    <!-- neck highlight -->
+    <path d="M76 32 L76 50" stroke="#3a4450" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
+    <!-- bubbles popping out of the neck -->
+    <g fill="none" stroke="#c23b3b" stroke-width="2">
+      <circle cx="78" cy="14" r="2.5"/>
+      <circle cx="90" cy="9" r="3.5"/>
+    </g>
+  </g>
+</svg>

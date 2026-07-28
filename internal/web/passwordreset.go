@@ -110,7 +110,7 @@ func (h *Handler) issueResetToken(ctx context.Context, emailAddr string) error {
 		return err
 	}
 	resetURL := strings.TrimRight(h.cfg.BaseURL, "/") + "/reset/" + raw
-	return email.SendPasswordReset(h.mailer, user.Email, resetURL)
+	return email.SendPasswordReset(h.mailer, user.Email, resetURL, h.appName())
 }
 
 type resetData struct {

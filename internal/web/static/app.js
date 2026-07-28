@@ -12,27 +12,12 @@
     });
   });
 
-  // Upgrade the note body textarea to the EasyMDE Markdown editor when the
-  // vendored library is present. Falls back to a plain textarea otherwise.
+  // Upgrade the note body textarea to the live-preview editor when the
+  // vendored bundle is present (see vendor/noplin-editor/BUILD.md). Falls
+  // back to a plain, fully functional textarea otherwise — the form never
+  // depends on JS. The editor carries its own unsaved-changes guard.
   var textarea = document.getElementById("editor");
-  if (textarea && typeof EasyMDE !== "undefined") {
-    new EasyMDE({
-      element: textarea,
-      autoDownloadFontAwesome: false,
-      spellChecker: false,
-      status: false,
-      // Text labels instead of FontAwesome icons so no external font is
-      // needed (CSP forbids external hosts).
-      toolbar: [
-        { name: "bold", action: EasyMDE.toggleBold, text: "B", title: "Bold" },
-        { name: "italic", action: EasyMDE.toggleItalic, text: "I", title: "Italic" },
-        { name: "heading", action: EasyMDE.toggleHeadingSmaller, text: "H", title: "Heading" },
-        "|",
-        { name: "link", action: EasyMDE.drawLink, text: "Link", title: "Insert link" },
-        { name: "list", action: EasyMDE.toggleUnorderedList, text: "List", title: "Bullet list" },
-        "|",
-        { name: "preview", action: EasyMDE.togglePreview, text: "Preview", title: "Toggle preview" }
-      ]
-    });
+  if (textarea && window.NoplinEditor) {
+    NoplinEditor.attach(textarea, { render: window.NoplinRender || null });
   }
 })();

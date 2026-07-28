@@ -6,6 +6,7 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -32,6 +33,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("RecoveryCodes", func(t *testing.T) { testRecoveryCodes(t, newStore(t)) })
 	t.Run("PasswordResetTokens", func(t *testing.T) { testPasswordResetTokens(t, newStore(t)) })
 	t.Run("Settings", func(t *testing.T) { testSettings(t, newStore(t)) })
+	t.Run("SettingBlobs", func(t *testing.T) { testSettingBlobs(t, newStore(t)) })
 	t.Run("AuditLog", func(t *testing.T) { testAuditLog(t, newStore(t)) })
 	t.Run("QuotaColumns", func(t *testing.T) { testQuotaColumns(t, newStore(t)) })
 	t.Run("ConsumeTOTPStep", func(t *testing.T) { testConsumeTOTPStep(t, newStore(t)) })
@@ -65,6 +67,62 @@ func testSettings(t *testing.T, s store.Store) {
 	}
 	// Deleting a missing key is a no-op.
 	mustWrite(t, s, func(q store.Q) error { return q.SettingDelete(ctx, "feature.x") })
+}
+
+// testSettingBlobs round-trips a large binary value through setting_blobs,
+// including NUL and 0xFF bytes that would corrupt a TEXT column, then checks
+// overwrite and not-found semantics (absent key and post-delete).
+func testSettingBlobs(t *testing.T, s store.Store) {
+	ctx := context.Background()
+
+	if b, err := s.Read().SettingBlobGet(ctx, "branding.logo"); err != nil || b != nil {
+		t.Fatalf("unknown key should be (nil, nil), got %+v err=%v", b, err)
+	}
+
+	// ~100KB payload with a repeating pattern that includes NUL and 0xFF, the
+	// two byte values most likely to trip a charset-aware TEXT column.
+	content := make([]byte, 100*1024)
+	for i := range content {
+		switch i % 4 {
+		case 0:
+			content[i] = 0x00
+		case 1:
+			content[i] = 0xFF
+		default:
+			content[i] = byte(i)
+		}
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		return q.SettingBlobSet(ctx, &model.SettingBlob{
+			Key: "branding.logo", Mime: "image/png", Content: content, UpdatedTime: 10,
+		})
+	})
+	got, err := s.Read().SettingBlobGet(ctx, "branding.logo")
+	if err != nil || got == nil {
+		t.Fatalf("SettingBlobGet after set: %+v err=%v", got, err)
+	}
+	if got.Mime != "image/png" || got.UpdatedTime != 10 || !bytes.Equal(got.Content, content) {
+		t.Fatalf("SettingBlobGet round-trip mismatch: mime=%q updated=%d len=%d", got.Mime, got.UpdatedTime, len(got.Content))
+	}
+
+	// Overwrite with a different mime and (smaller) content.
+	newContent := []byte("\x00favicon bytes\xff")
+	mustWrite(t, s, func(q store.Q) error {
+		return q.SettingBlobSet(ctx, &model.SettingBlob{
+			Key: "branding.logo", Mime: "image/x-icon", Content: newContent, UpdatedTime: 20,
+		})
+	})
+	got, err = s.Read().SettingBlobGet(ctx, "branding.logo")
+	if err != nil || got == nil || got.Mime != "image/x-icon" || got.UpdatedTime != 20 || !bytes.Equal(got.Content, newContent) {
+		t.Fatalf("SettingBlobGet after overwrite: %+v err=%v", got, err)
+	}
+
+	mustWrite(t, s, func(q store.Q) error { return q.SettingBlobDelete(ctx, "branding.logo") })
+	if b, err := s.Read().SettingBlobGet(ctx, "branding.logo"); err != nil || b != nil {
+		t.Fatalf("get-after-delete should be (nil, nil), got %+v err=%v", b, err)
+	}
+	// Deleting a missing key is a no-op.
+	mustWrite(t, s, func(q store.Q) error { return q.SettingBlobDelete(ctx, "branding.logo") })
 }
 
 // testAuditLog exercises append + filtered, paginated query.

@@ -3,8 +3,9 @@
 // the same write path the sync API uses, so edits made in the browser record
 // change-log rows and propagate to desktop/mobile clients via normal sync.
 //
-// All assets (templates, CSS, JS, the vendored EasyMDE editor) are embedded
-// with go:embed; the UI has no external network dependency at runtime.
+// All assets (templates, CSS, JS, the vendored live-preview editor bundle)
+// are embedded with go:embed; the UI has no external network dependency at
+// runtime.
 //
 // # Wiring
 //
@@ -38,7 +39,9 @@ import (
 	"sync"
 	"time"
 
+	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
 	"github.com/yuin/goldmark"
+	highlighting "github.com/yuin/goldmark-highlighting/v2"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/util"
@@ -48,6 +51,7 @@ import (
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/email"
+	"curtisanalytical.com/noplin/internal/mathext"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
@@ -74,9 +78,10 @@ const pending2FACookie = "noplin_2fa"
 const pending2FATTL = 5 * time.Minute
 
 // Content-Security-Policy for all HTML responses. script-src falls back to
-// default-src 'self' (no inline scripts; app.js and the vendored EasyMDE load
-// from /static). style-src additionally allows 'unsafe-inline' because
-// EasyMDE/CodeMirror set inline style attributes on editor elements. The
+// default-src 'self' (no inline scripts; app.js and the vendored editor
+// bundle load from /static). style-src additionally allows 'unsafe-inline'
+// because the CodeMirror-based editor injects its structural styles through
+// a runtime <style> element (style-mod) and sets inline style attributes. The
 // object-src/base-uri/frame-ancestors/form-action tighten the policy against
 // plugin embeds, base-tag hijacking, framing and cross-origin form posts (L).
 const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
@@ -175,7 +180,20 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 		mux:       http.NewServeMux(),
 		templates: parseTemplates(),
 		md: goldmark.New(
-			goldmark.WithExtensions(extension.GFM),
+			goldmark.WithExtensions(
+				extension.GFM,
+				// LaTeX -> MathML on the server. Both the authenticated view and
+				// the public publish page render math with no script and no CSP
+				// change; see internal/mathext for the sanitizing wrapper.
+				mathext.New(),
+				// Syntax highlighting as class names only (WithClasses), never
+				// inline styles: the public page's CSP has no script-src and its
+				// stylesheet is inlined, so highlighting has to be pure markup.
+				highlighting.NewHighlighting(
+					highlighting.WithStyle(chromaStyleName),
+					highlighting.WithFormatOptions(chromahtml.WithClasses(true)),
+				),
+			),
 			// M9: sanitize link/image URLs (raw HTML stays escaped; WithUnsafe OFF).
 			goldmark.WithParserOptions(parser.WithASTTransformers(
 				util.Prioritized(urlSanitizer{}, 100))),
@@ -255,6 +273,16 @@ func (h *Handler) routes() {
 	static, _ := fs.Sub(staticFS, "static")
 	h.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(static))))
 
+	// Generated (not embedded) stylesheet: syntax-highlighting classes.
+	h.mux.HandleFunc("GET /css/chroma.css", h.handleChromaCSS)
+
+	// Branding assets: unauthenticated (the login page and every page's
+	// <head> render them before any session exists). Falls back to the
+	// embedded default when no admin-uploaded asset is stored.
+	h.mux.HandleFunc("GET /branding/logo", h.handleBrandingLogo)
+	h.mux.HandleFunc("GET /branding/favicon", h.handleBrandingFavicon)
+	h.mux.HandleFunc("GET /favicon.ico", h.handleBrandingFavicon)
+
 	h.mux.HandleFunc("GET /login", h.handleLoginForm)
 	h.mux.HandleFunc("POST /login", h.handleLogin)
 	h.mux.HandleFunc("GET /login/2fa", h.handleLogin2FAForm)
@@ -330,6 +358,8 @@ func (h *Handler) routes() {
 	// Phase 11 admin platform: runtime settings, database health, audit log.
 	h.mux.HandleFunc("GET /admin/settings", h.adminOnly(h.handleAdminSettings))
 	h.mux.HandleFunc("POST /admin/settings/{key}", h.adminOnly(h.handleAdminSettingSet))
+	h.mux.HandleFunc("POST /admin/branding/{asset}", h.adminOnly(h.handleAdminBrandingUpload))
+	h.mux.HandleFunc("POST /admin/branding/{asset}/reset", h.adminOnly(h.handleAdminBrandingReset))
 	h.mux.HandleFunc("GET /admin/database", h.adminOnly(h.handleAdminDatabase))
 	h.mux.HandleFunc("POST /admin/database/migrate", h.adminOnly(h.handleAdminDatabaseMigrate))
 	h.mux.HandleFunc("GET /admin/audit", h.adminOnly(h.handleAdminAudit))
@@ -417,7 +447,8 @@ func webRouteClass(path string) string {
 	switch {
 	case path == "/login" || path == "/login/2fa" || path == "/logout":
 		return "auth"
-	case strings.HasPrefix(path, "/static/"):
+	case strings.HasPrefix(path, "/static/"), strings.HasPrefix(path, "/css/"),
+		strings.HasPrefix(path, "/branding/"), path == "/favicon.ico":
 		return "static"
 	case strings.HasPrefix(path, "/admin/"):
 		return "admin"
@@ -573,11 +604,21 @@ type pageData struct {
 	SMTP      bool // email features available
 	WebImport bool // web JEX import available
 	WebExport bool // web JEX export available
+	// AppName is the branding override (or "Noplin"), shown in the page
+	// title and the nav brand link. LogoVersion/FaviconVersion are
+	// cache-buster query values for the /branding/* asset URLs, bumped on
+	// each admin upload/reset.
+	AppName        string
+	LogoVersion    string
+	FaviconVersion string
 	// ImportMax is jex.max_import_bytes as a human-readable label, shown on
 	// the import form. A user who only learns the ceiling exists by uploading
 	// past it has already spent the upload.
 	ImportMax string
-	Data      any
+	// Sidebar, when non-nil, makes layout.html render the persistent
+	// notebooks sidebar alongside the page body (note-centric pages only).
+	Sidebar *sidebarData
+	Data    any
 }
 
 // humanSize renders a byte count as a compact MiB/GiB label for the UI.
@@ -636,7 +677,7 @@ func parseTemplates() map[string]*template.Template {
 	out := make(map[string]*template.Template, len(pages)+1)
 	for _, p := range pages {
 		out[p] = template.Must(template.New("layout.html").Funcs(funcs).
-			ParseFS(templatesFS, "templates/layout.html", "templates/"+p))
+			ParseFS(templatesFS, "templates/layout.html", "templates/foldertree.html", "templates/"+p))
 	}
 	// The public publish page is deliberately standalone: it does NOT extend
 	// the authenticated layout (no nav, no session, its own minimal chrome).
@@ -646,6 +687,17 @@ func parseTemplates() map[string]*template.Template {
 }
 
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, data any) {
+	h.renderPage(w, r, status, page, title, user, sess, nil, data)
+}
+
+// renderWithSidebar is render plus the persistent notebooks sidebar (see
+// sidebarData/sidebarFor in notes.go), for note-centric pages: /notebooks,
+// note view and note edit.
+func (h *Handler) renderWithSidebar(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, sidebar *sidebarData, data any) {
+	h.renderPage(w, r, status, page, title, user, sess, sidebar, data)
+}
+
+func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int, page, title string, user *model.User, sess *model.Session, sidebar *sidebarData, data any) {
 	t, ok := h.templates[page]
 	if !ok {
 		h.serverError(w, r, nil)
@@ -654,7 +706,10 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	pd := pageData{Title: title, User: user, Data: data, Flash: h.takeFlash(w, r),
 		Backup: h.backupNow != nil, TwoFA: h.featureEnabled("twofa"), SMTP: h.featureEnabled("smtp"),
 		WebImport: h.featureEnabled("web_jex_import"), WebExport: h.featureEnabled("web_jex_export"),
-		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes)}
+		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes), Sidebar: sidebar,
+		AppName:        h.appName(),
+		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
+		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0")}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

@@ -106,57 +106,16 @@
 		doc.props.splice(doc.props.length - 1, 0, { key: key, value: escaped });
 	}
 
-	// --- client-side markdown render (sanitized) ------------------------------
-
-	// sanitize removes raw scripting/embedding and dangerous attributes/URLs
-	// from marked's output. Raw HTML rendering is also disabled at the marked
-	// level; this is defence in depth.
-	var BLOCK_TAGS = { SCRIPT: 1, STYLE: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, LINK: 1, META: 1, BASE: 1, FORM: 1, INPUT: 1, BUTTON: 1 };
-	function safeURL(u) {
-		if (!u) return false;
-		var s = u.trim().toLowerCase();
-		if (s.indexOf('javascript:') === 0 || s.indexOf('vbscript:') === 0) return false;
-		if (s.indexOf('data:') === 0 && s.indexOf('data:image/') !== 0) return false;
-		return true;
-	}
-	function sanitize(html) {
-		var tpl = document.createElement('template');
-		tpl.innerHTML = html;
-		var walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_ELEMENT, null);
-		var toRemove = [];
-		var node = walker.nextNode();
-		while (node) {
-			if (BLOCK_TAGS[node.tagName]) {
-				toRemove.push(node);
-			} else {
-				for (var a = node.attributes.length - 1; a >= 0; a--) {
-					var attr = node.attributes[a];
-					var name = attr.name.toLowerCase();
-					if (name.indexOf('on') === 0) { node.removeAttribute(attr.name); continue; }
-					if ((name === 'href' || name === 'src' || name === 'xlink:href') && !safeURL(attr.value)) {
-						node.removeAttribute(attr.name);
-					}
-				}
-				if (node.tagName === 'A') { node.setAttribute('rel', 'noopener noreferrer nofollow'); }
-			}
-			node = walker.nextNode();
-		}
-		for (var r = 0; r < toRemove.length; r++) {
-			if (toRemove[r].parentNode) toRemove[r].parentNode.removeChild(toRemove[r]);
-		}
-		return tpl.innerHTML;
-	}
-
-	var markedReady = false;
-	function ensureMarked() {
-		if (markedReady || !window.marked) return;
-		window.marked.use({ gfm: true, breaks: false, renderer: { html: function () { return ''; } } });
-		markedReady = true;
-	}
-	function renderMarkdown(md) {
-		if (!window.marked) return '<pre></pre>';
-		ensureMarked();
-		return sanitize(window.marked.parse(md));
+	// --- client-side markdown render --------------------------------------
+	// Markdown rendering (marked + math placeholders + sanitizing) and the
+	// post-render enhancement pass (Temml, hljs) live in the shared
+	// NoplinRender pipeline (render.js), also used by the live-preview editor.
+	// If it failed to load, render nothing rather than risk unsanitized
+	// innerHTML — fail closed.
+	function renderInto(container, markdown) {
+		if (!window.NoplinRender) { container.innerHTML = ''; return; }
+		container.innerHTML = window.NoplinRender.renderMarkdown(markdown || '');
+		window.NoplinRender.enhance(container);
 	}
 
 	// --- UI flow --------------------------------------------------------------
@@ -177,7 +136,7 @@
 	function applyDecrypted(doc) {
 		currentDoc = doc;
 		if (el.h1 && doc.hasTitle) el.h1.textContent = doc.title || '(untitled)';
-		el.rendered.innerHTML = renderMarkdown(doc.body || '');
+		renderInto(el.rendered, doc.body);
 		showView();
 	}
 
@@ -217,15 +176,29 @@
 		el.password.value = '';
 		try { sessionStorage.removeItem(SS_KEY); } catch (e) { /* ignore */ }
 		el.rendered.innerHTML = '';
+		// plaintext must not linger in the editor or its hidden textarea
+		if (editor) { editor.setValue('', true); }
+		el.body.value = '';
 		showLocked();
 	}
 
+	// Live-preview editor over the E2EE textarea. Attached lazily on first
+	// edit; decryption, editing and re-encryption all stay in the browser.
+	var editor = null;
 	function beginEdit() {
 		if (!currentDoc) return;
 		el.title.value = currentDoc.title || '';
 		el.body.value = currentDoc.body || '';
+		if (window.NoplinEditor) {
+			if (!editor) {
+				editor = NoplinEditor.attach(el.body, { render: window.NoplinRender || null });
+			} else {
+				editor.setValue(currentDoc.body || '', true);
+			}
+		}
 		clearError(el.status);
 		showEdit();
+		if (editor) editor.focus();
 	}
 
 	async function save() {
@@ -237,7 +210,8 @@
 		el.status.textContent = 'Re-encrypting and verifying…';
 		try {
 			// Build the new plaintext item: edit title/body, bump updated_time.
-			var doc = { hasTitle: true, title: el.title.value, body: (el.body.value || '').replace(/\r\n/g, '\n'), props: currentDoc.props.map(function (p) { return { key: p.key, value: p.value }; }) };
+			var bodyText = editor ? editor.getValue() : (el.body.value || '');
+			var doc = { hasTitle: true, title: el.title.value, body: bodyText.replace(/\r\n/g, '\n'), props: currentDoc.props.map(function (p) { return { key: p.key, value: p.value }; }) };
 			// toISOString() yields e.g. 2026-07-19T01:30:00.000Z — exactly Joplin's
 			// serialized timestamp format (ISO 8601 UTC, millisecond precision).
 			setProp(doc, 'updated_time', new Date().toISOString());
@@ -261,7 +235,8 @@
 			// Update in-memory view to the saved content.
 			currentDoc = parseDoc(plaintext);
 			if (el.h1) el.h1.textContent = currentDoc.title || '(untitled)';
-			el.rendered.innerHTML = renderMarkdown(currentDoc.body || '');
+			renderInto(el.rendered, currentDoc.body);
+			if (editor) editor.markClean(); // saved: disarm the leave-page guard
 			el.status.textContent = 'Saved (encrypted).';
 			setTimeout(function () { showView(); }, 400);
 		} catch (e) {

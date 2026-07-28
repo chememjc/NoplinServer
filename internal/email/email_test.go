@@ -151,7 +151,7 @@ func TestSendPasswordResetUsesSender(t *testing.T) {
 		captured.to, captured.subject, captured.body = to, subject, body
 		return nil
 	})
-	if err := SendPasswordReset(fake, "user@example.com", "https://x/reset/abc"); err != nil {
+	if err := SendPasswordReset(fake, "user@example.com", "https://x/reset/abc", "Noplin"); err != nil {
 		t.Fatal(err)
 	}
 	if captured.to != "user@example.com" {
@@ -159,6 +159,26 @@ func TestSendPasswordResetUsesSender(t *testing.T) {
 	}
 	if !strings.Contains(captured.body, "https://x/reset/abc") {
 		t.Fatalf("reset link missing from body: %q", captured.body)
+	}
+}
+
+// TestSendPasswordResetUsesAppName pins the branding wiring: a custom app
+// name must appear in both the subject and the body, not just get accepted
+// and silently ignored.
+func TestSendPasswordResetUsesAppName(t *testing.T) {
+	var captured struct{ subject, body string }
+	fake := senderFunc(func(to, subject, body string) error {
+		captured.subject, captured.body = subject, body
+		return nil
+	})
+	if err := SendPasswordReset(fake, "user@example.com", "https://x/reset/abc", "LabNotes"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(captured.subject, "LabNotes") {
+		t.Fatalf("subject missing app name: %q", captured.subject)
+	}
+	if !strings.Contains(captured.body, "LabNotes") {
+		t.Fatalf("body missing app name: %q", captured.body)
 	}
 }
 

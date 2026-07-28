@@ -24,6 +24,10 @@
 /integration/node_modules/
 /integration/package-lock.json
 
+# Editor bundle build dependencies (the built bundle is committed under
+# internal/web/static/vendor/noplin-editor/; the lockfile IS committed)
+/tools/noplin-editor/node_modules/
+
 # Editor/OS noise
 *.swp
 .DS_Store

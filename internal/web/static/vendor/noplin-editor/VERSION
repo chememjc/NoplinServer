@@ -1,0 +1,3 @@
+noplin-editor 1.0.0 (first-party bundle, MIT like the rest of Noplin)
+Built from: tools/noplin-editor/ (source + package-lock.json in this repo)
+See BUILD.md for the exact toolchain and dependency versions.

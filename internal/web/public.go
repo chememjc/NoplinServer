@@ -15,6 +15,7 @@ import (
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
+	"curtisanalytical.com/noplin/internal/settings"
 )
 
 // publicCSP is a deliberately tight policy for the public publish page: no
@@ -29,14 +30,26 @@ const unlockMaxAge = 3600
 // publicShareData drives templates/public_share.html. Exactly one of the
 // state flags (NotFound/Expired/Locked/Encrypted) or a Body is meaningful.
 type publicShareData struct {
-	Title     string
-	Body      template.HTML
-	ShareID   string
-	Locked    bool // password required, not yet unlocked
-	BadPass   bool // last unlock attempt was wrong
-	Expired   bool
-	Encrypted bool
-	NotFound  bool
+	Title string
+	Body  template.HTML
+	// ChromaCSS is the generated syntax-highlighting stylesheet, inlined because
+	// this page's CSP permits no external stylesheet (style-src 'unsafe-inline'
+	// only). It is a template.CSS so html/template emits it into <style>
+	// verbatim; the content is generated from a fixed chroma style, never from
+	// user input.
+	ChromaCSS template.CSS
+	// AppName and FaviconVersion drive the footer credit and the favicon
+	// link; populated centrally in renderPublic like ChromaCSS is. The
+	// public page's CSP (img-src 'self' data:) already permits the favicon
+	// fetch, so no CSP change is needed here.
+	AppName        string
+	FaviconVersion string
+	ShareID        string
+	Locked         bool // password required, not yet unlocked
+	BadPass        bool // last unlock attempt was wrong
+	Expired        bool
+	Encrypted      bool
+	NotFound       bool
 }
 
 // unlockToken is the HMAC binding a share id to its current password hash. It
@@ -329,6 +342,9 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+	data.ChromaCSS = chromaCSS
+	data.AppName = h.appName()
+	data.FaviconVersion = h.settings.String(settings.BrandingFaviconVersion, "0")
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)

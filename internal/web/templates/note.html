@@ -55,13 +55,17 @@
     <script src="/static/vendor/sjcl/sjcl.js" defer></script>
     <script src="/static/vendor/marked/marked.min.js" defer></script>
     <script src="/static/vendor/e2ee/noplin-e2ee.js" defer></script>
+    <script src="/static/vendor/temml/temml.min.js" defer></script>
+    <script src="/static/vendor/highlightjs/highlight.min.js" defer></script>
+    <script src="/static/render.js" defer></script>
+    <script src="/static/vendor/noplin-editor/noplin-editor.min.js" defer></script>
     <script src="/static/app-e2ee.js" defer></script>
   {{else}}
     <div class="rendered">{{.Data.Body}}</div>
   {{end}}
 
-  <section class="sharepanel">
-    <h2>Sharing</h2>
+  <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
+    <summary>Sharing{{if .Data.Share}} <span class="badge badge-pub">🌐 published</span>{{end}}</summary>
     {{if .Data.Share}}
       <p>This note is <strong>published</strong>. Anyone with the link can view it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
       <p class="publiclink">
@@ -99,6 +103,6 @@
         <button type="submit">Publish note</button>
       </form>
     {{end}}
-  </section>
+  </details>
 </article>
 {{end}}

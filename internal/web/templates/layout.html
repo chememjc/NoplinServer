@@ -3,13 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{if .Title}}{{.Title}} · {{end}}Noplin</title>
-  <link rel="stylesheet" href="/static/vendor/easymde/easymde.min.css">
+  <title>{{if .Title}}{{.Title}} · {{end}}{{.AppName}}</title>
+  <link rel="icon" href="/branding/favicon?v={{.FaviconVersion}}">
   <link rel="stylesheet" href="/static/site.css">
+  <link rel="stylesheet" href="/static/vendor/noplin-editor/noplin-editor.css">
+  <link rel="stylesheet" href="/css/chroma.css">
+  <link rel="stylesheet" href="/static/vendor/temml/Temml-Local.css">
+  <link rel="stylesheet" href="/static/vendor/highlightjs/github.min.css">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/notebooks">Noplin</a>
+    <a class="brand" href="/notebooks"><img class="brandlogo" src="/branding/logo?v={{.LogoVersion}}" alt="">{{.AppName}}</a>
     <nav>
       {{if .User}}
         <a href="/notebooks">Notebooks</a>
@@ -28,8 +32,8 @@
 
   {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
 
-  <main>
-    {{template "body" .}}
+  <main{{if .Sidebar}} class="withside"{{end}}>
+    {{if .Sidebar}}<div class="split"><aside class="sidebar">{{template "sidebar" .}}</aside><section class="content">{{template "body" .}}</section></div>{{else}}{{template "body" .}}{{end}}
   </main>
   <script src="/static/app.js" defer></script>
 </body>

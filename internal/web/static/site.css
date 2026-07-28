@@ -30,10 +30,12 @@ a:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 700; font-size: 1.1rem; color: var(--ink); }
+.brandlogo { height: 1.5rem; width: auto; vertical-align: -0.35rem; margin-right: 0.4rem; }
 .topbar nav { margin-left: auto; display: flex; align-items: center; gap: 1rem; }
 .topbar nav .who { color: var(--muted); font-size: 0.9rem; }
 
 main { max-width: 1000px; margin: 1.5rem auto; padding: 0 1rem; }
+main.withside { max-width: 1200px; }
 
 .flash {
   max-width: 1000px;
@@ -105,9 +107,16 @@ button:hover, .btn:hover { text-decoration: none; opacity: 0.92; }
 .split { display: flex; gap: 1.5rem; align-items: flex-start; }
 .sidebar { flex: 0 0 250px; }
 .content { flex: 1 1 auto; min-width: 0; }
+.split .sidebar {
+  position: sticky;
+  top: 1rem;
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+}
 @media (max-width: 720px) {
   .split { flex-direction: column; }
   .sidebar { flex-basis: auto; width: 100%; }
+  .split .sidebar { position: static; max-height: none; overflow-y: visible; }
 }
 
 .tree { list-style: none; padding-left: 1rem; margin: 0.25rem 0; }
@@ -118,6 +127,13 @@ button:hover, .btn:hover { text-decoration: none; opacity: 0.92; }
 
 .newnote { margin-top: 1.5rem; }
 .newnote summary { cursor: pointer; color: var(--accent); }
+
+/* generic <details> summary polish (newnote/sharepanel/sharing/invitations) */
+details > summary {
+  cursor: pointer;
+  list-style-position: outside;
+}
+details > summary .badge { margin-left: 0.4rem; vertical-align: middle; }
 
 /* note view */
 .notehead { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
@@ -140,6 +156,35 @@ button:hover, .btn:hover { text-decoration: none; opacity: 0.92; }
 }
 .rendered table { border-collapse: collapse; }
 .rendered th, .rendered td { border: 1px solid var(--line); padding: 0.3rem 0.6rem; }
+
+/* Server-rendered math (MathML) and syntax highlighting. Both are plain markup
+   plus CSS — no script — so the public publish page styles them identically;
+   keep internal/web/templates/public_share.html in step with this block. */
+.rendered math { font-size: 1.06em; }
+.rendered .mathblock {
+  margin: 1rem 0;
+  text-align: center;
+  overflow-x: auto;
+}
+/* A formula we could not render safely falls back to its own source. */
+/* client-rendered math (E2EE notes, editor widgets): same look as server math */
+.noplin-math[data-display="1"] { margin: 1rem 0; text-align: center; overflow-x: auto; }
+.noplin-math-error { color: var(--danger); font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+.rendered .math-fallback {
+  background: #fdf1f1;
+  color: var(--danger);
+  border: 1px solid #f0d4d4;
+}
+/* chroma emits <pre class="chroma">; harmonize with .rendered pre above. The
+   two-class selector also outranks the generated /css/chroma.css background. */
+.rendered .chroma {
+  background: #f0f2f5;
+  padding: 0.75rem;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+.rendered .chroma code { background: none; padding: 0; }
 
 /* admin table */
 table.grid { width: 100%; border-collapse: collapse; margin-bottom: 1.5rem; }
@@ -176,13 +221,14 @@ table.grid th, table.grid td {
   padding-top: 1rem;
   border-top: 1px solid var(--line);
 }
-.sharepanel h2 { font-size: 1.1rem; }
+.sharepanel summary { font-size: 1.1rem; font-weight: 600; color: var(--accent); }
 .sharemeta { list-style: none; padding: 0; color: var(--muted); }
 .sharemeta li { padding: 0.15rem 0; }
 .publiclink input[type=text] { width: 100%; max-width: 520px; padding: 0.4rem; }
 
 /* notebooks sharing sections */
 .sharing, .invitations { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.sharing summary, .invitations summary { font-size: 1.1rem; font-weight: 600; color: var(--accent); }
 .sharelist { list-style: none; padding: 0; }
 .shareitem { padding: 0.75rem 0; border-bottom: 1px solid var(--line); }
 .sharehead { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }

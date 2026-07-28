@@ -25,8 +25,12 @@ seams rather than adding new subsystems: the delta-with-items sync
 optimization (§2.4), browser-side E2EE key sealing for encrypted folder shares
 (§11.5), scoped and browser-decrypted web JEX export (§11.6), and
 share-invitation email (§12.6) — the extension points §6 previously listed as
-open. §14 is a running list of observed inconsistencies across all three
-rounds.
+open. **Round 4** adds three more: server-side LaTeX math and syntax
+highlighting rendering (§15), a first-party CodeMirror live-preview editor
+replacing EasyMDE (§16), and admin-configurable branding — app name, logo,
+favicon (§17) — plus the persistent notebooks sidebar and collapsed sharing
+panels folded into §4's `internal/web` tour. §14 is a running list of
+observed inconsistencies across all four rounds.
 
 The protocol was reconstructed by reading the Joplin client library and
 writing down its observable behavior; no Joplin code is vendored or copied.
@@ -381,8 +385,9 @@ Schema lives in `internal/db/migrations/{sqlite,postgres,mysql}/0001_init.sql`
 `0003_twofa.sql` (§3.14-3.15 and the `users` 2FA columns), and
 `0004_platform.sql` (§3.11-3.13 and the `users` quota columns), and one
 Round-3 migration, `0005_item_parent_index.sql` (an index on
-`items.jop_parent_id` backing the scoped-export subtree walk, §11.6) — each
-present, in parallel, under all three dialect directories (§8.2). Go structs in
+`items.jop_parent_id` backing the scoped-export subtree walk, §11.6), and one
+Round-4 migration, `0007_branding.sql` (§3.16) — each present, in parallel,
+under all three dialect directories (§8.2). Go structs in
 `internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
 every backend (stored as `INTEGER` on SQLite, `BIGINT` on Postgres/MySQL —
 never a native timestamp type, so the Go code always scans `int64`; see §8.4).
@@ -546,6 +551,14 @@ user-chosen secrets, so a lighter cost is enough to slow brute force while
 keeping login-time verification cheap), `used` (bool, one-time consumption),
 `created_time`. 10 codes are generated at 2FA-enable time and shown once;
 `Disable`/`AdminReset` delete all of a user's codes. See §12.
+
+### 3.16 `setting_blobs` (Round 4 — `0007_branding.sql`)
+
+`skey` (PK, e.g. `"branding.logo"`/`"branding.favicon"`), `mime`, `content`
+(binary — `BLOB` on SQLite/Postgres, `MEDIUMBLOB` on MySQL since its plain
+`BLOB` caps out at 64 KiB, too small for a 512 KiB logo), `updated_time`. A
+sibling to `settings` (§3.11) for values that don't fit a `TEXT` column: an
+admin-uploaded logo/favicon. See §17.1.
 
 ---
 
@@ -899,6 +912,48 @@ differ between SQLite/Postgres/MySQL.
   hardcoded 15 minutes; see §14 item 5); `api.New` feeds it
   `cfg.Security.LoginMaxAttempts`/`cfg.LoginWindow()`.
 
+### `internal/mathext` — LaTeX math as a goldmark extension (Round 4)
+
+See §15 for the full design. In short: `mathext.New()` (`mathext.go`) adds an
+inline parser (`$...$`/`$$...$$`, triggered on `$`, with currency/code-span
+disambiguation so `$5 and $6` and `` `$x$` `` don't become equations) and a
+block parser (`\begin{env}...\end{env}` and multi-line `$$` fences, triggered
+on `$`/`\`) to a goldmark pipeline; both hand their captured TeX to
+`safeMathML` (`mathml.go`), which calls `github.com/wyatt915/treeblood` and
+then **re-serializes its output from scratch** through an element/attribute
+allowlist (`allowedElements`/`allowedAttrs`) rather than trusting anything
+TreeBlood wrote — TreeBlood's own output is not safe to embed as-is (its doc
+comment enumerates the concrete injection vectors verified against v0.1.16:
+unescaped `\text{}`/`\color{}` arguments, raw `<`/`>` from `\ce{}`). Anything
+that fails to parse, exceeds `maxTeXBytes`/`maxMathMLBytes`/`maxMathMLDepth`,
+or isn't on the allowlist falls back to the escaped TeX source in a
+`<code class="math-fallback">` span rather than ever emitting partial or
+unsanitized markup — a fail-closed design, not fail-open.
+
+### `internal/svgclean` — SVG upload sanitization (Round 4)
+
+See §17 for how the branding upload path uses this. `Clean(in, maxLen)` is a
+strict re-serializer, not a blocklist filter: it decodes the input with Go's
+`encoding/xml` `Decoder`, rejects a `DOCTYPE` (or any other markup
+declaration) and anything whose root element isn't a single well-formed
+`<svg>`, then writes out only elements/attributes it explicitly recognizes.
+Dropped outright (with their entire subtree): `<script>`, `<foreignObject>`
+(arbitrary foreign-namespace embedded content), `<style>` (a CSS injection
+vector `<script>`-style filtering alone would miss). Stripped from surviving
+elements: any `on*` event-handler attribute (checked case-insensitively, any
+namespace prefix — `isHrefAttr` treats *any* prefixed `href` as href-like,
+since an ancestor could remap a made-up prefix to the xlink namespace via
+`xmlns:evil="...xlink"` and make `evil:href` a real reference), any inline
+`style=""` attribute, and any `href`/`xlink:href` value that is neither a
+same-document `#fragment` reference nor (for `<use>`/`<image>` specifically)
+an inline raster `data:image/...` URI — closing off both an external
+resource reference and a SMIL `<animate attributeName="href">` trick that
+would retarget a reference or reintroduce `style` after the static checks
+ran. The two bundled defaults
+(`static/branding/default-logo.svg`, `default-favicon.svg`) don't need
+cleaning (they're first-party), but every admin-uploaded SVG goes through
+this unconditionally before it's stored.
+
 ### `internal/web` — the server-rendered web UI (a first-class sync client)
 
 Every note/notebook mutation goes through `service.Items`, so browser edits
@@ -908,15 +963,38 @@ record change rows and sync to Joplin apps like any other client.
   (`go:embed`), template parsing (each page composed with `layout.html`; a
   `dict` func supports the recursive folder-tree template), rendering
   (buffered so a template error doesn't emit a half-page), markdown rendering
-  (goldmark GFM, **unsafe HTML renderer deliberately off** — raw HTML is
-  escaped), CSRF/same-origin machinery, flash cookies, and per-response
-  security headers (`Content-Security-Policy` self-only + `data:` images +
-  inline styles for EasyMDE; `X-Content-Type-Options`, `X-Frame-Options:
-  DENY`). `authed` requires a valid **web-kind** session and enforces CSRF on
+  (goldmark GFM plus `mathext.New()` and `goldmark-highlighting`, §15 —
+  **unsafe HTML renderer deliberately off**, raw HTML is escaped), CSRF/
+  same-origin machinery, flash cookies, and per-response security headers
+  (`Content-Security-Policy` self-only + `data:` images; `X-Content-Type-
+  Options`, `X-Frame-Options: DENY`). **Round 4:** `style-src` keeps
+  `'unsafe-inline'`, but the reason changed — EasyMDE is gone, and the live-
+  preview editor (§16) is what now injects structural `<style>` content and
+  inline `style=""` attributes at runtime (CodeMirror's `style-mod`); math and
+  syntax highlighting need no CSP relaxation at all, since both render as
+  plain class-carrying markup (§15). Also registers `GET /css/chroma.css`
+  (`chroma.go`) and the `/branding/*` + `/favicon.ico` routes (`branding.go`,
+  §17). `authed` requires a valid **web-kind** session and enforces CSRF on
   non-GET; `adminOnly` adds an `IsAdmin` check. **Gotcha:** CSRF is
   origin/referer host match (against `base_url`'s host) **plus** a
   constant-time token compare; the login POST has no session yet so only the
   origin check applies.
+- **`chroma.go`** (Round 4) — generates the syntax-highlighting stylesheet
+  once at startup from a fixed chroma style (`github`) via
+  `chromahtml.WithClasses`, cached as both a string (inlined into
+  `public_share.html` as a `template.CSS`) and a `[]byte` (served at
+  `GET /css/chroma.css` for the authenticated UI, so it isn't duplicated
+  per-response there). One style, one generation path, two consumers.
+- **`branding.go`** (Round 4) — see §17 for the full design; in short,
+  `GET /branding/logo`/`/branding/favicon`/`/favicon.ico` serve a stored
+  `model.SettingBlob` (or an embedded default) with `ETag`/`Cache-Control`
+  and their own `brandingAssetCSP = "default-src 'none'"` (a directly
+  navigated SVG is its own browsing context, not just an `<img>`, so it gets
+  a policy independent of the page CSP); `POST /admin/branding/{asset}` and
+  `.../reset` (admin-only) validate, sniff, and — for anything that sniffs as
+  XML/text — run the upload through `internal/svgclean` before storing it.
+  `validateAppName` bounds the `branding.app_name` override to 64 runes and
+  rejects control characters.
 - **`auth.go`** — Login form/submit (sets an `HttpOnly`, `SameSite=Lax`,
   optionally `Secure` session cookie) and logout (clears it). Login verifies
   same-origin and the rate limiter before checking credentials.
@@ -932,7 +1010,16 @@ record change rows and sync to Joplin apps like any other client.
   one. `normalizeBody` strips CRLF so stored bodies are LF-only, matching the
   serializer. Also sets `Published`/`FolderShared`/`FolderRecipients` per note
   (via `service.Shares.ShareInfoByJopID`) so `notebooks.html`/`note.html` can
-  render the 🌐/👥 sharing status badges (§10).
+  render the 🌐/👥 sharing status badges (§10). **Round 4:** `sidebarFor`
+  loads the folder tree for the persistent notebooks sidebar shared by
+  `/notebooks`, note view, and note edit (`sidebarData{Tree, SelectedID}` via
+  `renderWithSidebar` in `web.go`); on a load error it logs and returns `nil`
+  rather than failing the page, so a sidebar problem never 500s a note view.
+  `SharingOpen`/`HasPendingInvites` on the note-view data reopen the
+  `<details class="sharing">`/`<details class="invitations">` panels
+  (collapsed by default in `notebooks.html`/`note.html`) right after a share
+  mutation redirects back with `?sharing=1`, or unconditionally when the
+  viewer has a pending invitation to accept.
 - **`docs.go`** — `buildNoteDoc`/`buildFolderDoc` construct fresh items whose
   prop tail replicates the **exact key order** of
   `testdata/serialized/note_full.md` / `folder.md` (title/body are separate
@@ -973,7 +1060,13 @@ record change rows and sync to Joplin apps like any other client.
   random per-process `unlockKey` — so it invalidates itself if the owner
   republishes with a new password), and `/shares/{id}/resource/{id}` blob
   serving. Uses a separate, tighter `publicCSP` (`default-src 'none'`, no
-  `/static` dependency — the template inlines its own CSS).
+  `/static` dependency — the template inlines its own CSS). **Round 4:**
+  `renderPublic` also populates `ChromaCSS` (inlined into the page's `<style>`
+  — the CSP has no `style-src 'self'` to load an external sheet with) and
+  `AppName`/`FaviconVersion` for the branding-aware footer/favicon (§17); the
+  `publicCSP` constant itself is **unchanged** — math renders as plain MathML
+  markup and highlighting as plain classed `<span>`s, so neither needed a
+  script-src or style-src relaxation to work here (§15).
 - **`e2ee.go`** (Round 2) — `GET/POST /notes/{id}/raw`, the browser-E2EE
   ciphertext/master-key relay described in §11.3. The only JED-aware Go code
   in the repo is a cheap `^JED\d\d` prefix sniff (`isEncryptedCipherText`) —
@@ -1017,31 +1110,55 @@ record change rows and sync to Joplin apps like any other client.
   (not imported) to keep the web package self-contained; also now resolves
   the client IP through `clientip.Trust` (§13.6) rather than raw headers.
 - **`templates/`** — `layout.html` (shell: nav, flash, `{{template "body"}}`,
-  EasyMDE + `site.css` + deferred `app.js`), plus `login`, `login_2fa`,
-  `notebooks`, `note`, `note_edit`, `admin_users`, `admin_backup`,
-  `admin_settings`, `admin_database`, `admin_audit`, `account`,
-  `twofa_codes`, `forgot`, `reset`, `import`, `export` (Round 3 — the scope
-  picker and the browser decrypted-export panel), `error` — each composed with
-  `layout.html` — and the deliberately **standalone**
-  `public_share.html` (Round 2), which does *not* extend `layout.html` (no
-  nav, no session, its own inline CSS) since it's served to unauthenticated
-  visitors under a tighter CSP. Escaping is
-  Go's `html/template` autoescaping; rendered note bodies are the only
+  `site.css` + deferred `app.js`; **Round 4:** no longer wires up EasyMDE —
+  the live-preview editor bundle is loaded from `app.js`/`app-e2ee.js`
+  instead, §16), plus `login`, `login_2fa`, `notebooks`, `note`, `note_edit`,
+  `admin_users`, `admin_backup`, `admin_settings` (Round 4: gained a Branding
+  card, §17), `admin_database`, `admin_audit`, `account`, `twofa_codes`,
+  `forgot`, `reset`, `import`, `export` (Round 3 — the scope picker and the
+  browser decrypted-export panel), `error` — each composed with `layout.html`
+  — and the deliberately **standalone** `public_share.html` (Round 2), which
+  does *not* extend `layout.html` (no nav, no session, its own inline CSS,
+  **Round 4:** now also inlines `ChromaCSS` and reads `AppName`/
+  `FaviconVersion` for its footer credit and favicon link, §15/§17) since it's
+  served to unauthenticated visitors under a tighter CSP. **Round 4:**
+  `notebooks.html`/`note.html`/`note_edit.html` all `{{template "foldertree.html"
+  ...}}` a new shared partial for the persistent sidebar (rather than each
+  duplicating the recursive tree markup), and the sharing/invitations blocks
+  in `notebooks.html`/`note.html` became `<details>` elements, collapsed by
+  default (§4's `notes.go` covers what reopens them). Escaping is Go's
+  `html/template` autoescaping; rendered note bodies are the only
   pre-sanitized `template.HTML`.
 - **`static/`** — `site.css`, `app.js` (progressive enhancement: confirm
-  dialogs and upgrading the body textarea to EasyMDE; the UI works with JS
-  off), `app-e2ee.js` (Round 2 — the E2EE UI controller, §11.3), and the Round
-  3 controllers `app-share-e2ee.js` (the folder-share seal/re-seal/unseal flows,
-  §11.5) and `app-export-e2ee.js` (the browser decrypted-export panel, §11.6).
-  Vendored libraries: EasyMDE 2.20.0; `vendor/e2ee/noplin-e2ee.js` (Round 2,
-  §11.1-11.2, extended in Round 3 with `encryptMasterKeyContent` (method 8
-  KeyV1) and `decryptResourceBlob` (method 9 FileV1 + legacy)); the Round 3
+  dialogs and, **Round 4**, attaching `window.NoplinEditor` to the body
+  textarea in place of EasyMDE; the UI works with JS off), `app-e2ee.js`
+  (Round 2 — the E2EE UI controller, §11.3; Round 4: also attaches the
+  live-preview editor and disarms its unsaved-changes guard via `markClean()`
+  after a successful save), and the Round 3 controllers `app-share-e2ee.js`
+  (the folder-share seal/re-seal/unseal flows, §11.5) and `app-export-e2ee.js`
+  (the browser decrypted-export panel, §11.6). **`render.js`** (Round 4,
+  `window.NoplinRender`, §15) is the shared client-side markdown pipeline —
+  `marked` with inert math placeholders, sanitize, then Temml + highlight.js
+  enhance the live DOM — used by `app-e2ee.js` for decrypted E2EE notes and by
+  the live-preview editor's rendered widgets.
+  Vendored libraries: `vendor/e2ee/noplin-e2ee.js` (Round 2, §11.1-11.2,
+  extended in Round 3 with `encryptMasterKeyContent` (method 8 KeyV1) and
+  `decryptResourceBlob` (method 9 FileV1 + legacy)); the Round 3
   `vendor/rsa/noplin-rsa.js` (a clean-room RSA/PPK implementation, §11.5) and
   `vendor/tar/` (`noplin-tar.js`, a clean-room USTAR writer, and
   `noplin-export-core.js`, the DOM-free export assembler, §11.6);
   `vendor/sjcl/` (legacy Joplin encryption-method decrypt support) and
-  `vendor/marked/` (client-side markdown rendering for decrypted E2EE notes) —
-  so there's no runtime CDN dependency (CSP forbids external hosts).
+  `vendor/marked/` (client-side markdown rendering for decrypted E2EE notes
+  and the live-preview editor). **Round 4** removes `vendor/easymde/`
+  entirely and adds `vendor/noplin-editor/` (the first-party CodeMirror 6
+  bundle, built offline from `tools/noplin-editor` — see §16 and its
+  `BUILD.md`), `vendor/temml/` (MIT, MathML-to-visual rendering for the
+  client pipeline, ships one `.woff2` for glyphs the local system font
+  doesn't cover), and `vendor/highlightjs/` (BSD-3-Clause, classes-only via
+  its `github` theme, matching the server-side chroma style, §15). Every
+  vendored directory carries a `VERSION` file recording its upstream release
+  and license; there is still no runtime CDN dependency anywhere (the CSP
+  forbids external hosts).
 
 ### `internal/backup` — SQLite snapshots
 
@@ -1125,7 +1242,9 @@ libraries; and integration coverage for delta-with-items and encrypted
 sharing. A recurring principle across all of them is to verify against real
 Joplin output — the CLI's ciphertext, `@joplin/lib`'s `unserialize`,
 `node-rsa`'s sealing, the `joplin` CLI's own JEX import — rather than settling
-for self-consistency.
+for self-consistency. **Round 4** adds unit coverage for the two new
+sanitizers (`internal/mathext`, `internal/svgclean`, §15-§17) and one more
+client conformance script (`testdata/render/`, run by `make test-render`).
 
 **Unit tests (`go test ./...`).**
 - `internal/config/config_test.go` — defaults valid, file+env layering,
@@ -1133,9 +1252,10 @@ for self-consistency.
 - `internal/db/db_test.go` — open + migrate is idempotent, per backend.
 - `internal/store/storetest` + `internal/store/sqldb/conformance_test.go`
   (Round 2, replaces the old `internal/store/sqlite/sqlite_test.go`) — the
-  same 13-area conformance suite run against SQLite always, and Postgres/
-  MySQL when `NOPLIN_TEST_POSTGRES_DSN`/`NOPLIN_TEST_MYSQL_DSN` are set
-  (`make test-pg`/`make test-mysql`); see §8.5.
+  same conformance suite (16 areas as of Round 4's `SettingBlobs` addition,
+  §17.1) run against SQLite always, and Postgres/MySQL when
+  `NOPLIN_TEST_POSTGRES_DSN`/`NOPLIN_TEST_MYSQL_DSN` are set (`make
+  test-pg`/`make test-mysql`); see §8.5.
 - `internal/service/retention_test.go` — `RunOnce` prunes the right rows;
   `Schedule` stops on context cancel.
 - `internal/service/sharesync_test.go`, `shares_test.go` (Round 2) — the
@@ -1164,6 +1284,36 @@ for self-consistency.
   handlers and scope gating, the key-blind e2ee key endpoints and
   `validSealedOrReencryptedEntry` shape check, the encrypted-invite backstop,
   and the Node-backed RSA/export conformance shells (§11.5-11.6).
+- `internal/mathext/mathext_test.go`, `markdown_test.go` (Round 4) — hostile
+  TreeBlood input never reaches the page unsanitized (`TestSafeMathMLHostileInput`),
+  `safeMathML` never panics on arbitrary input (`TestSafeMathMLNeverPanics`,
+  fuzz-adjacent), the allowlist/fallback behavior, and the inline/display/
+  `\begin{env}` delimiter parsing against the markdown structure it must
+  leave untouched; see §15.1-15.2.
+- `internal/svgclean/svgclean_test.go` (Round 4) — malformed/oversized/
+  DOCTYPE-carrying input is rejected, `<script>`/`<foreignObject>`/`<style>`
+  and event-handler/`style`/unsafe-`href` attributes are dropped, benign
+  content and same-document `#fragment` references survive, and `Clean` is
+  idempotent on its own output; see §17.3.
+- `internal/web/render_test.go` (Round 4) — math and highlighting actually
+  appear on the note view and public share page
+  (`TestNoteViewRendersMathAndHighlighting`,
+  `TestPublicShareRendersMathAndHighlighting`), hostile math input renders
+  inert end-to-end through the real handler (`TestHostileMathIsInert`), and
+  the `/css/chroma.css` route serves the generated stylesheet
+  (`TestChromaCSSRoute`); see §15.
+- `internal/web/branding_test.go` (Round 4) — default assets serve when
+  nothing is uploaded, upload/serve/`ETag` round-trips, SVG uploads are
+  actually sanitized (not just accepted), unknown/random-byte/oversized
+  uploads are rejected, non-admins are forbidden, the app-name override
+  applies, and reset restores the default; see §17.
+- `internal/web/sidebar_test.go` (Round 4) — the persistent sidebar renders
+  on note-centric pages and stays absent elsewhere, and selects the current
+  folder; see §4's `notes.go`.
+- `internal/web/shares_test.go` gained `TestSharePanelCollapsedByDefault`,
+  `TestSharePanelReopensAfterPublish`, `TestInvitationsPanelOpensForPendingInvite`
+  (Round 4) — the `<details>` sharing/invitations panels default closed and
+  reopen exactly when they should (§4's `notes.go`).
 
 **Fixture-driven serialization tests (`internal/serial`).** The reverse-
 engineered format is pinned by eight hand-built fixtures in
@@ -1218,6 +1368,17 @@ asserts the archive extracts with the **system `tar`** with byte-exact
 decrypted contents and — the strongest check — **imports into the real
 `joplin` CLI** when present. See §11.6.
 
+**Client render-pipeline conformance (Round 4, `testdata/render/`, manual —
+see §15.4).** `conformance.mjs` runs the real, vendored `render.js` under
+Node in a `vm` context against the real vendored `marked.min.js`, asserting
+on the HTML its `marked`+math-placeholder tokenizer/renderer pipeline
+produces (fences, escaping, code-span interaction, the math placeholder
+handoff). It deliberately stubs `sanitize()` as an identity pass-through
+(no real DOM to walk), so the tag/attribute-scrub itself is instead covered
+by `internal/web/render_test.go`'s `TestHostileMathIsInert` against the
+policy-identical server-side sanitizer. Run by `make test-render` (a no-op
+when node is absent), or directly with `node testdata/render/conformance.mjs`.
+
 **Integration harness with the real Joplin CLI (`integration/`, build tag
 `integration`, `make integration`).** `harness.go` builds the real `noplin`
 binary once per run, starts `noplin serve` on a free port with a temp
@@ -1263,6 +1424,9 @@ proves:
 | RSA/PPK conformance | `testdata/rsa/`, `make test-rsa` | Browser share-key sealing matches node-rsa / `@joplin/lib`, both directions |
 | jopItem oracle | `testdata/jopitem/`, `make test-jopitem` | `BuildJopItem` matches the real client's `unserialize` (delta-with-items) |
 | Export conformance | `testdata/export/`, `make test-export-js` | Browser-built `.jex` extracts with system tar and imports into the real joplin CLI |
+| Math/MathML sanitization | `internal/mathext/*_test.go` | Hostile TreeBlood output never reaches the page; fail-closed fallback |
+| SVG sanitization | `internal/svgclean/svgclean_test.go` | Uploaded SVG allowlist: rejects/strips scripts, styles, unsafe hrefs |
+| Client render conformance | `testdata/render/conformance.mjs` (`make test-render`) | `render.js`'s marked+math pipeline matches the server pipeline's delimiter rules |
 | Fuzz | `serial.FuzzParseProps` | Untrusted-input crash-freedom |
 | Integration | `integration/` (real joplin CLI) | Real clients sync; web UI, JEX, sharing, and delta-with-items interop |
 
@@ -1662,7 +1826,15 @@ resource route use a separate, deliberately tighter
 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors
 'none'"` — no scripts at all, and (unlike the authenticated UI's CSP) no
 `style-src 'self'`, because the template inlines all of its own CSS and has
-no `/static` dependency.
+no `/static` dependency. **This is why math (§15) had to be a server-side,
+markup-only feature to work here at all:** with no `script-src` present at
+all, a client-side MathML/highlighting library was never an option for this
+page. `internal/mathext` renders `$...$`/`$$...$$`/`\begin{env}` to sanitized
+MathML and `goldmark-highlighting`+chroma render fenced code to classed
+`<span>`s — both plain HTML the browser displays with zero script, so
+`publicCSP` needed **no changes** to support either; the chroma stylesheet is
+simply inlined into this template's own `<style>` block (§4's `chroma.go`)
+rather than fetched, keeping the "no `/static` dependency" property intact.
 
 ---
 
@@ -1971,7 +2143,11 @@ returns `ErrDisabled` immediately. `SendPasswordReset` is called from the
 password-reset flow (§12.7); `SendShareInvite` is called from the folder-share
 invite handler (Round 3 — `internal/web/shares.go`'s `sendShareInviteEmail`,
 fired as a best-effort async goroutine when SMTP is enabled, carrying the
-folder title and an accept URL and never failing the invite; §11.5).
+folder title and an accept URL and never failing the invite; §11.5). **Round
+4:** both functions gained an `appName` parameter (the caller resolves it via
+`h.appName()`, §17.4) substituted into the subject line and body in place of
+the previously hardcoded "Noplin", so a branded deployment's outbound email
+matches its configured name.
 
 ### 12.7 Password reset flow
 
@@ -2006,14 +2182,23 @@ process-wide within a few seconds even across multiple `noplin serve`
 instances sharing one external database. A transient store error during
 `reload` preserves the last-known cache rather than reverting to defaults
 ("a transient DB blip never flips a feature" — package comment). The
-complete key set (nine keys, no others exist):
+nine `config.toml`-backed feature-flag/quota keys, no others among these:
 `feature.smtp`, `feature.twofa`, `feature.publishing`,
 `feature.folder_sharing`, `feature.web_jex_import`, `feature.web_jex_export`
 (Round 3), `feature.delta_with_items` (Round 3 — the delta-with-items kill
 switch, §2.4), `feature.metrics`,
 `quota.default_max_total_size`. `internal/web/admin_platform.go`'s
 `handleAdminSettings`/`handleAdminSettingSet` are the only writers, and
-record `audit.SettingsChange`/`audit.QuotaChange`.
+record `audit.SettingsChange`/`audit.QuotaChange`; these nine are exactly
+what the admin Settings page's effective-value/source table shows.
+**Round 4** adds three more keys through the same `Service` (String-typed,
+no config.toml default to fall back to — `""` is a valid "unset" value for
+all three): `branding.app_name` (the display-name override, §17.4) and
+`branding.logo_version`/`branding.favicon_version` (cache-busting counters
+bumped on every upload/reset, §17.2). These are written by `branding.go`'s
+handlers, not `admin_platform.go`, and — being asset metadata rather than a
+`config.toml`-backed toggle — deliberately don't appear in the Settings
+page's feature-flag table.
 
 ### 13.2 `internal/setup`: the first-run wizard and bootstrap encryption
 
@@ -2094,7 +2279,8 @@ propagated to fail the action being audited. Action constants cover login
 success/failure/logout, the full 2FA lifecycle (enroll/disable/admin-reset/
 admin-require), the full sharing lifecycle (create/invite/accept/reject/
 unshare/publish/unpublish), user admin actions (create/disable/enable/
-password-reset), settings/quota changes, migration runs, and JEX imports.
+password-reset), settings/quota changes, branding changes (Round 4,
+`BrandingChange`, §17.4), migration runs, and JEX imports.
 (`SetupConfigured` is declared but never actually called anywhere — the setup
 wizard itself doesn't audit-log its own completion; a minor gap.) Schema is
 append-only (§3.12), and `handleAdminAudit` (`internal/web/admin_platform.go`)
@@ -2224,3 +2410,312 @@ attention:
    it's exactly the kind of spec drift a wire-compatibility change can hinge
    on — an item that decodes to the wrong value type would silently corrupt a
    delta-with-items client.
+
+---
+
+## 15. Server-side math and syntax highlighting rendering
+
+Round 4's rendering goal was strict: LaTeX math and highlighted code had to
+work on the public share page (§10.2), whose `publicCSP` carries no
+`script-src` at all and never will. That ruled out any client-side rendering
+library for the primary path, which is why both features are implemented as
+goldmark extensions that emit plain, sanitized markup — MathML for math,
+classed `<span>`s for code — indistinguishable from any other HTML the
+template already produces.
+
+### 15.1 `internal/mathext`: LaTeX as a goldmark extension
+
+`mathext.New()` registers an inline parser and a block parser alongside
+goldmark's GFM extension (`internal/web/web.go`'s markdown setup):
+
+- **Inline** (`$x^2$`, or `$$x^2$$` for inline-but-display-styled math)
+  triggers on `$`. `scanInlineMath` disambiguates it from ordinary prose: a
+  `$` glued to a preceding word byte is currency (`cost a$5`), a lone `$`
+  bracketing whitespace is currency too (`$5 or $6`), and a body containing a
+  backtick is code, not math — none of the three become an equation. Goldmark
+  itself suppresses the trigger after a backslash, so `\$` is never seen as an
+  opener.
+- **Block** (`\begin{env}...\end{env}`, or a `$$` fence spanning multiple
+  lines) triggers on `$`/`\`. `\begin{env}` blocks track a `closed` flag so
+  `Continue` recognizes the matching `\end{env}` (or the parse degrades to an
+  unterminated block, rendered as literal source rather than guessed-at
+  math — an equation that never got its closing tag should look broken, not
+  silently wrong). A `$$` fence whose closing delimiter shares a line with the
+  opener (`$$x^2$$` inline) is deliberately left to the *inline* parser
+  instead — the block parser only claims a genuine multi-line fence.
+- Both parsers hand their captured TeX string to `safeMathML` for rendering;
+  neither parser itself touches HTML/MathML output.
+
+### 15.2 `mathml.go`: why TreeBlood's output can't be trusted as-is
+
+`safeMathML` calls `github.com/wyatt915/treeblood` (pinned v0.1.16) to turn
+TeX into MathML, then **re-serializes that output from scratch** through an
+element/attribute allowlist rather than passing it through. This isn't
+defense-in-depth for a merely-untrusted library — TreeBlood's raw output is
+concretely unsafe, verified case-by-case against v0.1.16 (see
+`mathext_test.go`'s `TestSafeMathMLHostileInput`):
+
+- `\text{<script>alert(1)</script>}` places its argument inside an `<mtext>`
+  body **verbatim** — a live `<script>` element in the output.
+- Attribute values (from `\color{}`, `\class{}`, `\textcolor{}`) are written
+  without escaping, so a value like `red"><script>…` breaks out of its quoted
+  attribute.
+- The `\ce{}` (mhchem) code path emits raw, unescaped `<`/`>` as `<mo>` text.
+- TreeBlood's own escaping — where it exists at all — only covers `<` inside
+  the `<annotation>` TeX echo and inside single-character operators; nothing
+  else is escaped, and nothing is validated against an element allowlist.
+
+`sanitizeMathML` therefore treats TreeBlood's output as **untrusted input to
+parse**, not as safe HTML to forward: it walks the parsed tree and re-emits
+only elements in `allowedElements` (presentation MathML plus `<semantics>`)
+and attributes in `allowedAttrs`, escaping every value itself. Three bounds
+guard against a pathological or oversized formula: `maxTeXBytes` (10 kB
+input), `maxMathMLBytes` (256 KiB output), and `maxMathMLDepth` (256 levels of
+nesting — TreeBlood parses recursively, so unbounded nesting is a stack-depth
+question as much as a CPU one). **Anything unexpected — a foreign element, a
+parse failure, an oversized or over-deep result — fails closed**: `safeMathML`
+falls back to `mathFallback`, which HTML-escapes the original TeX source into
+a `<code class="math-fallback">` span rather than emitting anything from
+TreeBlood at all. `TestSafeMathMLNeverPanics` fuzzes this boundary; the
+allowlist/fallback behavior is asserted directly by
+`TestSanitizeMathMLRejects`/`TestSanitizeMathMLKeepsMath`/
+`TestSafeMathMLFallback`.
+
+**Log injection via stdout (`cmd/noplin/serve.go`).** TreeBlood recovers its
+own internal parse panics (a real fraction of malformed input triggers one)
+but, on the way, prints the panic **and the offending TeX** to `os.Stdout` —
+attacker-chosen text landing in whatever collects the process's stdout
+(journald/docker logs on a typical deployment). This has nothing to do with
+the MathML sanitization above (it happens whether or not the formula would
+have rendered safely) and can't be fixed from `internal/mathext` — TreeBlood
+does the printing internally. `cmdServe` mitigates it at the boundary
+instead: before request handling starts, it reopens `os.Stdout` onto
+`/dev/null`. Noplin never writes application logs to stdout on purpose (the
+logger is stderr-only), so this costs nothing and closes the injection
+channel wholesale; a real fix still needs a TreeBlood patch upstream.
+
+### 15.3 Syntax highlighting: chroma, classes only
+
+Fenced code blocks are highlighted via `goldmark-highlighting/v2` wrapping
+`github.com/alecthomas/chroma/v2`, configured with `WithFormatOptions(
+chromahtml.WithClasses(true))` — chroma **never** emits inline `style=""`
+attributes, only class names, which is what lets the same markup render
+correctly regardless of which CSP applies. `internal/web/chroma.go` generates
+the stylesheet for one fixed style (`chromaStyleName = "github"`) once at
+process start (`buildChromaCSS`, cached as both a string and a `[]byte`) —
+never per-request, and never from anything user-supplied. The authenticated
+UI fetches it from `GET /css/chroma.css`; the public share page, which has no
+`/static` route to fetch from, gets the same generated CSS inlined into its
+own `<style>` block as a `template.CSS` (§10.2). One generation path, two
+delivery mechanisms, so the two surfaces can never drift out of sync with
+each other.
+
+### 15.4 The client-side rendering pipeline (`render.js`)
+
+Everywhere a note is rendered **after** the browser already has decrypted
+plaintext — E2EE notes (`app-e2ee.js`, §11) and the live-preview editor's
+rendered widgets (§16) — goes through a second, independent pipeline:
+`internal/web/static/render.js` (`window.NoplinRender`). Ordering is the
+load-bearing decision, spelled out in the file's own header comment:
+
+```
+markdown --marked--> HTML with INERT math placeholders --sanitize--> DOM,
+then enhance() upgrades placeholders via Temml and code blocks via hljs.
+```
+
+Math is tokenized into inert placeholders **before** the HTML is sanitized,
+so the sanitizer (a blocklist-tags-plus-attribute-scrub walk, moved here from
+where `app-e2ee.js` used to keep its own copy) never has to reason about
+generated MathML content, and `marked` never gets a chance to mangle raw TeX
+as emphasis/emphasis-adjacent syntax first. [Temml](https://temml.org/)
+(vendored, MIT, §4's `static/` vendoring note) and
+[highlight.js](https://highlightjs.org/) (vendored, BSD-3-Clause, same
+`github` theme as the server-side chroma style) then run against the live,
+already-sanitized DOM, converting text content only — neither library is
+ever handed a raw string to turn into `innerHTML`. The two pipelines
+(server-side goldmark/chroma, client-side marked/Temml/hljs) independently
+implement the **same delimiter rules** so a note looks identical regardless
+of which one rendered it; `testdata/render/conformance.mjs` runs `render.js`
+under Node (loaded into a `vm` context against the real vendored
+`marked.min.js`, since the file is a browser IIFE with no module system) and
+asserts on the HTML the tokenizer/renderer pipeline produces. Its own header
+comment is explicit about scope: a hand-rolled `document`/`NodeFilter` stub
+makes `sanitize()` an identity pass-through in this harness (no real DOM tree
+to walk), so the tag/attribute-scrub itself is covered by Go tests instead
+(`internal/web/render_test.go`'s `TestHostileMathIsInert`) against the
+policy-identical server-side sanitizer. Like the E2EE/RSA/export conformance
+scripts (§5) it has its own target, `make test-render` (a no-op when node is
+absent); unlike them it is not also shelled out to from a Go test, so plain
+`make test` does not cover it — run `make test-render` in CI alongside it.
+
+---
+
+## 16. The live-preview editor
+
+Round 4 replaces the third-party EasyMDE editor with a first-party
+CodeMirror 6 bundle, `window.NoplinEditor`, sourced at `tools/noplin-editor`
+and vendored as a **built, committed artifact**
+(`internal/web/static/vendor/noplin-editor/noplin-editor.min.js`) rather than
+built at server-build time.
+
+### 16.1 Why the bundle is committed, not built on demand
+
+`make build` and the running server binary have never needed Node — the
+whole point of the pure-Go, `CGO_ENABLED=0` toolchain (§1). Requiring Node to
+produce a JS bundle at build time would break that property for everyone who
+just wants to build and run Noplin. Instead, `internal/web/static/vendor/
+noplin-editor/noplin-editor.min.js` is built offline with esbuild and checked
+into git like the other vendored libraries; `go:embed` picks it up like any
+other static asset, and the server never has an opinion about how it got
+there. `make editor` (new Makefile target) reruns `npm ci && npm run build`
+in `tools/noplin-editor` and is a no-op (exit 0) when `node` isn't installed
+— it exists purely for whoever next changes the editor's source, documented
+in `internal/web/static/vendor/noplin-editor/BUILD.md` alongside the exact
+esbuild invocation, the pinned toolchain versions (node v20.19.5, esbuild
+0.25.12) and the full dependency table (all MIT: `@codemirror/*`, `@lezer/*`,
+`crelt`, `style-mod`, `w3c-keyname`). `@codemirror/language-data` is
+deliberately **not** bundled — it would inline a grammar per language for
+syntax highlighting inside the editor itself, which the design doesn't need:
+fenced-code *source* stays monospace while editing, and the *rendered*
+code-block widget reuses highlight.js (§15.4) instead of a second highlighter.
+
+### 16.2 Obsidian-style live preview (`livePreview.js`)
+
+The editor doesn't switch between a raw-text mode and a rendered-preview mode
+— every construct is either **rendered** or **revealed**, per-line, based on
+where the selection currently is. A CodeMirror `ViewPlugin` recomputes
+decorations over the visible viewport (not the whole document) on every
+doc/selection/viewport change, so cost tracks what's on screen rather than
+note size. Reveal rules are boundary-inclusive by design (`touchesRange`/
+`touchesLines`): a cursor sitting immediately before or after a construct —
+not just inside it — reveals its source, which is what makes keyboard-only
+navigation (arrow keys) work without a construct trapping the cursor inside
+rendered output. Constructs handled: headings, emphasis (bold/italic), links,
+images (`safeImageURL` mirrors the server-side `markdown.go` policy: same-doc
+relative, `http(s)`, and raster `data:image/*` only — anything else renders
+as no image, both sides agreeing on what's safe), tables, fenced code
+(rendered via highlight.js, §15.4), inline/display math (rendered via Temml,
+§15.4), and task-list checkboxes (interactive — clicking one toggles the
+Markdown `[ ]`/`[x]` in place).
+
+### 16.3 Chrome: toolbar and progressive enhancement
+
+The toolbar (`toolbar.js`) is a Joplin-style row of icon buttons built from
+hand-authored SVG path data (`icons.js`, feather-style, 24×24 viewBox) via
+`createElementNS` — no `innerHTML`, no icon font, nothing that needs a
+relaxed CSP or an external font request. Commands (`wrapWith` and friends)
+toggle Markdown delimiters around the current selection, unwrapping if
+they're already present. `@codemirror/lang-markdown`'s
+`insertNewlineContinueMarkup` gives list continuation (Enter inside a list
+item continues the list; a second Enter on an empty item ends it) for free.
+
+**Progressive enhancement is structural, not incidental.** `attach()`
+upgrades a plain `<textarea>` that stays in the form as the actual value
+carrier — the editor mirrors *into* it rather than replacing it — so a note
+still saves correctly with JavaScript disabled, or if the bundle fails to
+load for any reason; this is the same textarea-first pattern `app.js` used
+for EasyMDE before it, just with a different library underneath.
+
+### 16.4 The unsaved-changes guard
+
+`attach()` tracks `lastSaved` (the content last accepted by the server, or by
+the E2EE save path) and compares it against the live document on every
+`beforeunload`, calling `e.preventDefault()`/setting `e.returnValue` (required
+by Chrome for the confirmation prompt to actually appear) whenever they
+differ. `setValue(text, markClean)` and `markClean()` are the two ways this
+gets disarmed: an ordinary form save re-renders the page (a fresh `attach()`
+call resets `lastSaved`), while the E2EE save path (`app-e2ee.js`) stays on
+the same page after an async fetch, so it calls `editor.markClean()`
+explicitly on success — "saved: disarm the leave-page guard" — rather than
+relying on a navigation that never happens.
+
+---
+
+## 17. Branding: admin-configurable app name, logo, and favicon
+
+Round 4 lets an admin replace "Noplin" with their own product name and
+upload a logo/favicon, everywhere the product identifies itself: the UI
+chrome, the public share page footer, and outbound email.
+
+### 17.1 Why binary assets got a new table instead of `settings`
+
+`settings.svalue` is `TEXT`, which every one of the three supported dialects
+treats as a text encoding (UTF-8/UTF-16, depending on backend) — an arbitrary
+binary blob (a PNG, typically) either fails to round-trip through that
+storage class or gets silently corrupted on re-encoding, and browsers'
+comfortable TEXT-column payload sizes sit well below a reasonable logo
+upload. Migration `0007_branding.sql` (all three dialect trees:
+`internal/db/migrations/{sqlite,postgres,mysql}/0007_branding.sql`) instead
+adds a dedicated `setting_blobs` table — `skey` (primary key, e.g.
+`"branding.logo"`/`"branding.favicon"`), `mime`, `content` (`BLOB`/`BYTEA`/
+**`MEDIUMBLOB`** — MySQL's plain `BLOB` caps out at 64 KiB, too small for the
+512 KiB logo limit), and `updated_time` — keeping the small, frequently-read
+`settings` table free of large rows while still surviving a redeploy and
+working identically across backends. `internal/store/sqldb/settingblobs.go`
+implements the `store.Q` methods (`SettingBlobGet`/`Set`/`Delete`) against
+this table per-dialect; `internal/store/storetest` exercises all three
+through the usual conformance suite (§8.5).
+
+### 17.2 Serving: `branding.go`
+
+`GET /branding/logo`, `GET /branding/favicon`, and `GET /favicon.ico` (an
+alias for the favicon route, since browsers request that path unconditionally)
+are unauthenticated — the login page and every page's `<head>` render these
+before any session exists. `serveBrandingAsset` reads the stored blob and
+falls back to an embedded default (`static/branding/default-logo.svg`/
+`default-favicon.svg`, read once at startup via `staticFS.ReadFile` — a
+missing embed is a packaging bug, so it panics rather than degrading into a
+500 on every request) when nothing has been uploaded, so the product **never**
+renders with a missing logo or favicon. Caching is a strong `ETag` keyed on
+the blob's `updated_time` (a reset reverts to `updated=0`, which round-trips
+to the same tag every time the default is in effect, so a reset is
+cache-friendly too) plus `Cache-Control: public, max-age=86400`; the settings
+keys `branding.logo_version`/`branding.favicon_version` are bumped on every
+upload/reset purely as a cache-busting query parameter (`?v=`) for `<img>`/
+`<link>` tags elsewhere in the templates, so a page render itself never has
+to touch the blob table to know whether the asset changed.
+
+**A directly-navigated SVG gets its own CSP.** `brandingAssetCSP =
+"default-src 'none'"` overrides the app-wide policy on these routes
+specifically: an SVG opened as a top-level document (not embedded as an
+`<img>`) creates its own browsing context and is subject to its *own* CSP,
+not the page that linked to it. Because `svgclean.Clean` (§4, §17.3) already
+strips both `<style>` elements and inline `style=""` from anything an admin
+uploads, and the two bundled defaults use only presentation attributes, this
+single directive is airtight — an SVG that can carry neither script nor any
+styling reaching outside the document has nothing left to do.
+
+### 17.3 Upload validation: sniff, then sanitize, never trust the declared type
+
+`POST /admin/branding/{asset}` (admin-only) never trusts the upload's
+declared `Content-Type`: it reads at most `MaxBytes+1` (512 KiB logo / 128
+KiB favicon, so an oversize upload is detected without ever buffering
+meaningfully past the cap) and sniffs the actual bytes with
+`http.DetectContentType`. Raster sniffs (`image/png`, `image/jpeg`,
+`image/webp`, plus `image/x-icon`/`image/vnd.microsoft.icon` for the favicon
+slot only) are stored verbatim. Anything that sniffs as XML/text-like
+(`text/xml`, `text/plain`, `text/html`, or the `DetectContentType` catch-all
+`application/octet-stream` — which is what an SVG with no `<?xml` prologue
+and no leading comment sniffs as) is **attempted** as SVG: it goes through
+`internal/svgclean.Clean` (§4), and only the sanitizer's own success or
+failure decides whether it's accepted — the sniff was never trusted as proof
+of SVG-ness on its own, `svgclean.Clean` rejecting malformed or non-single-
+root-`<svg>` XML is the actual gate. Anything else is rejected with the
+sniffed MIME type surfaced in the flash message. `validateAppName` bounds the
+`branding.app_name` override separately: trimmed, ≤64 runes
+(`maxAppNameRunes`), no control characters; an empty result after trimming is
+treated as "reset to default" rather than an error.
+
+### 17.4 Where the app name shows up
+
+`h.appName()` (`branding.go`) resolves `settings.BrandingAppName` with
+`"Noplin"` as the config-less default, and is threaded everywhere the
+product previously hardcoded its name: page titles and the nav brand link
+(authenticated UI), the public share page footer and favicon link
+(`renderPublic` populates `AppName`/`FaviconVersion` on every response, §10.2,
+§15.3), and `internal/email/messages.go`'s `SendPasswordReset`/
+`SendShareInvite`, which both gained an `appName` parameter used in their
+subject line and body text (§12.6). Every branding change — app name, logo,
+or favicon, including a reset — is recorded via `audit.BrandingChange`
+(§13.5), with the asset name and, for uploads, the stored MIME type and byte
+size as the detail string.

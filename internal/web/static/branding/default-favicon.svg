@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Script letter N">
+  <!-- script capital N, monoline: entry curl, slanted left stem, diagonal,
+       right stem with exit flourish -->
+  <path d="M7 51
+           C6 56 12 58 14 52
+           L23 14
+           C24 9 29 8 31 13
+           L42 49
+           C43 54 48 55 49 50
+           L56 14
+           C57 9 62 10 61 16"
+        fill="none" stroke="#2f6fed" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

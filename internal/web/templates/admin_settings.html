@@ -42,4 +42,51 @@
     <button type="submit" class="linkbtn">Reset to config default</button>
   </form>
 </div>
+
+<h2>Branding</h2>
+<div class="card">
+  <p><strong>App name:</strong> {{.Data.AppName}} ({{.Data.AppNameSrc}})</p>
+  <form method="post" action="/admin/settings/branding.app_name">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Name shown in the UI, emails and the public share page
+      <input type="text" name="value" maxlength="64" value="{{.Data.AppName}}">
+    </label>
+    <button type="submit">Save</button>
+  </form>
+  <form class="inline" method="post" action="/admin/settings/branding.app_name">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="reset">
+    <button type="submit" class="linkbtn">Reset to default (Noplin)</button>
+  </form>
+</div>
+
+<div class="card">
+  <p><strong>Logo</strong></p>
+  <p class="muted">PNG, JPEG, WebP, or SVG (sanitized on upload). Up to 512 KiB.</p>
+  <p><img src="/branding/logo?v={{.Data.LogoVersion}}" alt="Current logo" style="height:2.5rem;width:auto;"></p>
+  <form method="post" action="/admin/branding/logo" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="file" name="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" required>
+    <button type="submit">Upload logo</button>
+  </form>
+  <form class="inline" method="post" action="/admin/branding/logo/reset">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <button type="submit" class="linkbtn">Reset to default logo</button>
+  </form>
+</div>
+
+<div class="card">
+  <p><strong>Favicon</strong></p>
+  <p class="muted">PNG, JPEG, WebP, ICO, or SVG (sanitized on upload). Up to 128 KiB.</p>
+  <p><img src="/branding/favicon?v={{.Data.FaviconVersion}}" alt="Current favicon" style="height:2rem;width:auto;"></p>
+  <form method="post" action="/admin/branding/favicon" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="file" name="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" required>
+    <button type="submit">Upload favicon</button>
+  </form>
+  <form class="inline" method="post" action="/admin/branding/favicon/reset">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <button type="submit" class="linkbtn">Reset to default favicon</button>
+  </form>
+</div>
 {{end}}
