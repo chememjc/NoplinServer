@@ -86,6 +86,26 @@ var dataImageRe = regexp.MustCompile(`(?i)^data:image/(png|jpeg|jpg|gif|webp)[;,
 // defaultMaxLen is used when the caller passes maxLen <= 0.
 const defaultMaxLen = 1 << 20 // 1 MiB
 
+// svgNS is the SVG namespace; a default-namespace declaration to anything else
+// is rejected (see checkDefaultNS).
+const svgNS = "http://www.w3.org/2000/svg"
+
+// checkDefaultNS rejects a default-namespace declaration (xmlns="…") whose
+// value is anything but the SVG namespace. Prefixed declarations (xmlns:foo)
+// are not checked here: names are dropped by local part regardless of prefix
+// (dropAlways, isHrefAttr, attrTargetsHref all ignore the prefix), so a
+// rebound prefix cannot smuggle a dangerous element or attribute past them.
+func checkDefaultNS(attrs []xml.Attr) error {
+	for _, a := range attrs {
+		if a.Name.Space == "" && a.Name.Local == "xmlns" {
+			if a.Value != "" && a.Value != svgNS {
+				return fmt.Errorf("svgclean: non-SVG default namespace %q", a.Value)
+			}
+		}
+	}
+	return nil
+}
+
 // Clean parses in as XML, rejects it outright if it is malformed, oversized,
 // carries a DOCTYPE, or does not have <svg> as its root element, and
 // otherwise returns a rebuilt document with dangerous elements and
@@ -175,6 +195,18 @@ func Clean(in []byte, maxLen int) ([]byte, error) {
 			case (local == "use" || local == "image") && hasDisallowedHref(t.Attr):
 				skipDepth = 1
 				continue
+			}
+
+			// The element survives. Reject it if it declares a non-SVG default
+			// namespace: this is a blocklist, so it keeps unknown tags (<img>,
+			// <meta>, <p>) that are inert in the SVG namespace but become active
+			// when a subtree — or the root — is switched to the XHTML namespace
+			// via xmlns=. A <meta http-equiv="refresh"> inside an xhtml <g>
+			// would otherwise survive and redirect anyone who opens the asset.
+			// (Elements in a dropped subtree never reach here, so a stray xmlns
+			// inside e.g. a <foreignObject> is simply discarded with it.)
+			if err := checkDefaultNS(t.Attr); err != nil {
+				return nil, err
 			}
 
 			writeStartTag(&out, t.Name, cleanAttrs(local, t.Attr))
@@ -272,16 +304,23 @@ func isHrefAttr(name xml.Name) bool {
 
 // attrTargetsHref reports whether attrs contains an attributeName (the SMIL
 // attribute naming the property an <animate>/<set> element drives) whose
-// value is "href"/"xlink:href" — which would retarget a reference after the
-// static checks ran — or "style", which would reintroduce the inline CSS
-// that cleanAttrs strips.
+// target is an href or style property — either would undo a static check
+// (retarget a reference, or reintroduce the inline CSS cleanAttrs strips).
+//
+// The target QName may itself carry a prefix (attributeName="evil:href" with
+// xmlns:evil bound to the xlink namespace on an ancestor), so the prefix is
+// stripped before comparing the local part — mirroring isHrefAttr, which
+// treats every prefix as href-like for exactly this reason.
 func attrTargetsHref(attrs []xml.Attr) bool {
 	for _, a := range attrs {
 		if !strings.EqualFold(a.Name.Local, "attributeName") {
 			continue
 		}
 		v := strings.ToLower(strings.TrimSpace(a.Value))
-		if v == "href" || v == "xlink:href" || v == "style" {
+		if i := strings.LastIndexByte(v, ':'); i >= 0 {
+			v = v[i+1:] // drop any prefix, keep the local part
+		}
+		if v == "href" || v == "style" {
 			return true
 		}
 	}

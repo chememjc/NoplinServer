@@ -62,6 +62,10 @@ type DisplayMath struct {
 	// block. closed marks the block as complete so Continue stops.
 	env    string
 	closed bool
+
+	// overBudget is set in Close when the per-document math budget is spent;
+	// the renderer then shows the source instead of converting it (see budget).
+	overBudget bool
 }
 
 // Kind implements ast.Node.
@@ -77,6 +81,49 @@ func (n *DisplayMath) appendLine(line []byte) {
 		n.Value = append(n.Value, '\n')
 	}
 	n.Value = append(n.Value, line...)
+}
+
+// Per-document budgets. A single formula is already bounded (maxTeXBytes,
+// maxMathMLBytes in mathml.go), but nothing bounded how MANY formulas a
+// document may hold — and the rendered page is produced on every request,
+// including unauthenticated GETs of a published note. A body of millions of
+// `$x$` spans would otherwise turn each public-share fetch into a CPU/memory
+// DoS. Once either budget is spent, further `$…$`/`$$…$$`/`\begin{}` runs are
+// left as literal text (goldmark renders them cheaply), so the page still
+// serves — it just stops rendering math past the cap.
+//
+// maxFormulasPerDoc bounds the number of TeX→MathML conversions (each is a
+// recursive parse); maxTeXBytesPerDoc bounds their cumulative input, which in
+// turn bounds cumulative output (MathML is a bounded multiple of its source).
+const (
+	maxFormulasPerDoc = 4000
+	maxTeXBytesPerDoc = 256 * 1024
+)
+
+// budget tracks per-document math consumption. It lives in the parser.Context,
+// which is created fresh per Convert call, so it is inherently request-scoped
+// and needs no locking.
+type budget struct {
+	formulas int
+	texBytes int
+}
+
+var budgetKey = parser.NewContextKey()
+
+// claim reserves capacity for one formula of texLen source bytes, reporting
+// whether it fits within the remaining per-document budget.
+func claim(pc parser.Context, texLen int) bool {
+	b, _ := pc.Get(budgetKey).(*budget)
+	if b == nil {
+		b = &budget{}
+		pc.Set(budgetKey, b)
+	}
+	if b.formulas >= maxFormulasPerDoc || b.texBytes+texLen > maxTeXBytesPerDoc {
+		return false
+	}
+	b.formulas++
+	b.texBytes += texLen
+	return true
 }
 
 // New returns the math extension.
@@ -126,6 +173,11 @@ func (inlineParser) Parse(parent ast.Node, block text.Reader, pc parser.Context)
 	}
 	body, ok := scanInlineMath(line[delim:], delim)
 	if !ok {
+		return nil
+	}
+	// Over the per-document budget: leave the run as literal text rather than
+	// rendering it. Nothing is advanced, so goldmark emits the `$…$` verbatim.
+	if !claim(pc, len(body)) {
 		return nil
 	}
 	block.Advance(len(body) + 2*delim)
@@ -266,6 +318,11 @@ func (blockParser) Continue(node ast.Node, reader text.Reader, pc parser.Context
 func (blockParser) Close(node ast.Node, reader text.Reader, pc parser.Context) {
 	n := node.(*DisplayMath)
 	n.Value = bytes.Trim(n.Value, "\n")
+	// The full body is known only now, so the budget is claimed here; an
+	// over-budget block renders its source rather than converting it.
+	if !claim(pc, len(n.Value)) {
+		n.overBudget = true
+	}
 }
 
 // CanInterruptParagraph implements parser.BlockParser: a `$$` line directly
@@ -330,7 +387,7 @@ func (mathRenderer) renderDisplayMath(w util.BufWriter, source []byte, node ast.
 	// The wrapper is what gets the centering and horizontal scrolling; a wide
 	// equation must not stretch the page.
 	_, _ = w.WriteString(`<div class="mathblock">`)
-	if n.Terminated {
+	if n.Terminated && !n.overBudget {
 		_, _ = w.WriteString(safeMathML(string(n.Value), true))
 	} else {
 		_, _ = w.WriteString(mathFallback(string(n.Value), true))

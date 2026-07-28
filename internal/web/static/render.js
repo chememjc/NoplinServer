@@ -17,10 +17,28 @@
 (function () {
 	'use strict';
 
-	// --- sanitizer (moved from app-e2ee.js; identical policy) ------------------
-	// Blocklist tags + attribute scrub. Spans/tables/MathML survive, which is
-	// what lets the math placeholders and Temml output through.
-	var BLOCK_TAGS = { SCRIPT: 1, STYLE: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, LINK: 1, META: 1, BASE: 1, FORM: 1, INPUT: 1, BUTTON: 1 };
+	// --- sanitizer -------------------------------------------------------------
+	// Blocklist tags + attribute scrub. This is the ONLY sanitizer on E2EE note
+	// bodies (decrypted client-side, authored by one user, rendered in a
+	// share-collaborator's browser — the server never sees the plaintext), so
+	// it is deliberately broader than the constructs marked can currently emit.
+	// Spans/tables and the inert math placeholders survive; Temml's MathML is
+	// injected by enhance() AFTER this runs, so it is never sanitized away.
+	// The authenticated CSP (no script-src override) is the backstop behind it.
+	var BLOCK_TAGS = {
+		SCRIPT: 1, STYLE: 1, IFRAME: 1, OBJECT: 1, EMBED: 1, LINK: 1, META: 1,
+		BASE: 1, FORM: 1, INPUT: 1, BUTTON: 1, TEMPLATE: 1, NOSCRIPT: 1,
+		NOEMBED: 1, NOFRAMES: 1, XMP: 1, PLAINTEXT: 1, TEXTAREA: 1, TITLE: 1,
+		APPLET: 1, FRAME: 1, FRAMESET: 1, MARQUEE: 1, VIDEO: 1, AUDIO: 1,
+		SOURCE: 1, TRACK: 1, SVG: 1, MATH: 1
+	};
+	// Attributes stripped from any surviving element. on* handlers plus a set
+	// of attributes that can load a resource, submit a form, or reintroduce
+	// inline CSS (style-src 'unsafe-inline' is allowed for the editor).
+	var BAD_ATTRS = {
+		style: 1, srcset: 1, poster: 1, background: 1, formaction: 1,
+		srcdoc: 1, action: 1, 'attributename': 1, dynsrc: 1, lowsrc: 1
+	};
 	function safeURL(u) {
 		if (!u) return false;
 		var s = u.trim().toLowerCase();
@@ -41,7 +59,7 @@
 				for (var a = node.attributes.length - 1; a >= 0; a--) {
 					var attr = node.attributes[a];
 					var name = attr.name.toLowerCase();
-					if (name.indexOf('on') === 0) { node.removeAttribute(attr.name); continue; }
+					if (name.indexOf('on') === 0 || BAD_ATTRS[name]) { node.removeAttribute(attr.name); continue; }
 					if ((name === 'href' || name === 'src' || name === 'xlink:href') && !safeURL(attr.value)) {
 						node.removeAttribute(attr.name);
 					}

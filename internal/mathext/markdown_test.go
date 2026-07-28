@@ -19,6 +19,43 @@ func render(t *testing.T, src string) string {
 	return buf.String()
 }
 
+// TestPerDocumentBudget verifies that a document holding far more math than the
+// per-document budget stops converting past the cap — the surplus is left as
+// literal text — so an unauthenticated public-share render cannot be turned
+// into unbounded CPU/memory work by a note full of formulas.
+func TestPerDocumentBudget(t *testing.T) {
+	// Many more inline formulas than maxFormulasPerDoc, each tiny.
+	src := strings.Repeat("$x$ ", maxFormulasPerDoc+500)
+	out := render(t, src)
+	got := strings.Count(out, "<math")
+	if got > maxFormulasPerDoc {
+		t.Fatalf("rendered %d <math> elements; budget is %d", got, maxFormulasPerDoc)
+	}
+	if got == 0 {
+		t.Fatal("expected some math to render before the cap")
+	}
+	// Past the cap the source survives as literal text rather than vanishing.
+	if !strings.Contains(out, "$x$") {
+		t.Fatal("over-budget formulas should remain as literal source")
+	}
+}
+
+// TestPerDocumentByteBudget verifies the cumulative-TeX-bytes cap: a handful of
+// large formulas exhausts the byte budget even though the count cap is untouched.
+func TestPerDocumentByteBudget(t *testing.T) {
+	big := "$" + strings.Repeat("x+", 4000) + "x$\n\n" // ~8 KB of TeX per formula
+	src := strings.Repeat(big, 200)                    // ~1.6 MB total, well over the byte cap
+	out := render(t, src)
+	got := strings.Count(out, "<math")
+	if got*maxTeXBytesPerDoc == 0 && got != 0 {
+		t.Fatal("unreachable")
+	}
+	// maxTeXBytesPerDoc / ~8KB ≈ a few dozen formulas; must be far below 200.
+	if got >= 200 {
+		t.Fatalf("byte budget did not bind: rendered %d formulas", got)
+	}
+}
+
 func TestInlineMath(t *testing.T) {
 	cases := []struct {
 		name string

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -40,7 +41,9 @@ func dbDescription(cfg config.Config) string {
 	return cfg.DB.Driver
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(level string) *slog.Logger { return newLoggerTo(level, os.Stderr) }
+
+func newLoggerTo(level string, w io.Writer) *slog.Logger {
 	var l slog.Level
 	switch level {
 	case "debug":
@@ -52,7 +55,7 @@ func newLogger(level string) *slog.Logger {
 	default:
 		l = slog.LevelInfo
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: l}))
 }
 
 // resolveBoot applies the encrypted bootstrap file (if any) onto cfg and, when
@@ -129,20 +132,13 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	logger := newLogger(cfg.LogLevel)
 
-	// The server logs exclusively to stderr; nothing in the serve path writes
-	// to stdout on purpose. Third-party code is not so disciplined: treeblood
-	// (the LaTeX->MathML renderer) prints recovered parse panics AND the
-	// offending TeX source to stdout, which on docker/systemd deployments is
-	// collected into the same log stream — letting a note author write
-	// attacker-chosen lines into the server log (log injection). Parking
-	// stdout on /dev/null before any request handling starts closes that off
-	// wholesale; done once here, so there is no concurrent mutation of the
-	// package-level os.Stdout var later.
-	if devnull, derr := os.OpenFile(os.DevNull, os.O_WRONLY, 0); derr == nil {
-		os.Stdout = devnull
-	}
+	// Redirect stdout/stderr to /dev/null and log to a preserved dup, so a
+	// dependency that writes attacker-influenced text to the standard streams
+	// from a request handler (treeblood — see siphonThirdPartyStdio) cannot
+	// inject or flood the server log. Must happen before the logger is built
+	// and before any request handling.
+	logger := newLoggerTo(cfg.LogLevel, siphonThirdPartyStdio())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

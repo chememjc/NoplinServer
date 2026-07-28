@@ -39,6 +39,12 @@ func TestReject(t *testing.T) {
 		{"external doctype", `<!DOCTYPE svg SYSTEM "http://evil.example/x.dtd"><svg></svg>`},
 		{"trailing content after root", `<svg></svg><svg></svg>`},
 		{"trailing garbage after root", `<svg></svg>garbage`},
+		// #4: a non-SVG default namespace turns unknown tags into active HTML.
+		{"xhtml root namespace", `<svg xmlns="http://www.w3.org/1999/xhtml"><p>hi</p></svg>`},
+		{
+			"xhtml namespaced subtree with meta refresh",
+			`<svg xmlns="http://www.w3.org/2000/svg"><g xmlns="http://www.w3.org/1999/xhtml"><meta http-equiv="refresh" content="0;url=http://evil.example/"/></g></svg>`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -136,6 +142,18 @@ func TestDropsScriptAndEmbeds(t *testing.T) {
 			"anchor href aliased through a custom prefix",
 			`<svg xmlns="http://www.w3.org/2000/svg" xmlns:e="http://www.w3.org/1999/xlink"><a e:href="javascript:alert(1)"><text>hi</text></a></svg>`,
 			[]string{"javascript:alert"},
+		},
+		{
+			// #3: attributeName carrying a prefix bound to the xlink namespace
+			// still retargets href, so the whole animation element is dropped.
+			"animate attributeName aliased through a custom prefix",
+			`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:evil="http://www.w3.org/1999/xlink"><a xlink:href="#x"><text>hi</text><animate attributeName="evil:href" to="javascript:alert(1)" begin="0s" dur="9s"/></a></svg>`,
+			[]string{"javascript:alert", "<animate"},
+		},
+		{
+			"set attributeName aliased prefix to external image href",
+			`<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"><image xlink:href="#x"><set attributeName="x:href" to="https://evil.example/beacon.png"/></image></svg>`,
+			[]string{"evil.example", "<set"},
 		},
 	}
 	for _, c := range cases {

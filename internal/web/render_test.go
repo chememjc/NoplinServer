@@ -1,12 +1,31 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 )
+
+// TestCappedWriterAbortsOversizeRender checks the render backstop: markdown can
+// amplify its input (MathML, highlighted tokens) and the note is re-rendered on
+// every request, so an output that blows past the cap must fail the write (which
+// aborts Convert) rather than allocate unbounded memory.
+func TestCappedWriterAbortsOversizeRender(t *testing.T) {
+	var buf bytes.Buffer
+	w := &cappedWriter{buf: &buf, cap: 16}
+	if _, err := w.Write([]byte("under cap")); err != nil {
+		t.Fatalf("write under cap should succeed: %v", err)
+	}
+	if _, err := w.Write([]byte("this pushes well past the cap")); err == nil {
+		t.Fatal("write past cap should return an error")
+	}
+	if buf.Len() > 16 {
+		t.Fatalf("buffer grew past cap: %d bytes", buf.Len())
+	}
+}
 
 // mathNote exercises every rendering path the note view and the public publish
 // page share: inline math, a display block, a highlighted fence, a fence with an

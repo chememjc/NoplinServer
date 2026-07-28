@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"errors"
 	"html/template"
 	"regexp"
 	"strings"
@@ -132,6 +133,32 @@ func (h *Handler) renderMarkdown(src string) template.HTML {
 	return h.renderMarkdownWithResources(src, nil)
 }
 
+// maxRenderedBytes caps the HTML a single note may render to. Markdown can
+// amplify its input (a MathML formula, a highlighted code token), and the note
+// is re-rendered on every request including unauthenticated public-share GETs,
+// so an unbounded expansion is a memory-exhaustion lever. Past this cap the
+// render is abandoned and the escaped source is served instead — safe, and
+// bounded by the note size rather than its expansion. 8 MiB is far above any
+// genuine note's rendered size (the math extension has its own per-document
+// budget; this is the catch-all backstop).
+const maxRenderedBytes = 8 << 20
+
+// errRenderTooLarge aborts Convert once the output passes maxRenderedBytes.
+var errRenderTooLarge = errors.New("web: rendered output exceeds cap")
+
+// cappedWriter fails the write (and thus Convert) once total exceeds cap.
+type cappedWriter struct {
+	buf *bytes.Buffer
+	cap int
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > c.cap {
+		return 0, errRenderTooLarge
+	}
+	return c.buf.Write(p)
+}
+
 // renderMarkdownWithResources renders markdown to sanitized HTML, additionally
 // rewriting Joplin `:/<resourceId>` links via resolve when non-nil (used by the
 // public publish page to point resource images at its streaming sub-route).
@@ -141,7 +168,7 @@ func (h *Handler) renderMarkdownWithResources(src string, resolve func(string) s
 		pc.Set(resourceResolverKey, resolve)
 	}
 	var buf bytes.Buffer
-	if err := h.md.Convert([]byte(src), &buf, parser.WithContext(pc)); err != nil {
+	if err := h.md.Convert([]byte(src), &cappedWriter{buf: &buf, cap: maxRenderedBytes}, parser.WithContext(pc)); err != nil {
 		return template.HTML(template.HTMLEscapeString(src))
 	}
 	return template.HTML(buf.String())
