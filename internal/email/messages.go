@@ -22,6 +22,19 @@ will not change.
 	return s.Send(to, fmt.Sprintf("Reset your %s password", appName), body)
 }
 
+// SendTestEmail mails the admin diagnostic used by the settings page's
+// "send test email" check: proof that delivery works plus the server version
+// so an operator can confirm which build answered.
+func SendTestEmail(s Sender, to, appName, version string) error {
+	body := fmt.Sprintf(`This is a test email from your %s server.
+
+Server version: %s
+
+If you received this message, outgoing email is configured correctly.
+`, appName, version)
+	return s.Send(to, fmt.Sprintf("%s test email", appName), body)
+}
+
 // SendShareInvite mails a folder-share invitation. appName is the
 // branding-overridable product name shown in the subject and body.
 func SendShareInvite(s Sender, to, inviterEmail, folderName, acceptURL, appName string) error {

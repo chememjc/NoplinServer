@@ -256,3 +256,7 @@ func TwoFAUserKey(userID string) string { return "login-2fa:" + userID }
 // here: accounts are admin-created, so the address list is not a signup
 // surface.
 func InviteActorKey(userID string) string { return "share-invite:" + userID }
+
+// SMTPTestActorKey throttles admin "send test email" diagnostics per admin,
+// so a compromised admin session cannot turn the server into a mail cannon.
+func SMTPTestActorKey(userID string) string { return "smtp-test:" + userID }

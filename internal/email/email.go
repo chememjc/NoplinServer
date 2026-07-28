@@ -50,6 +50,23 @@ func NewSender(cfg Config) *SMTPSender {
 	return &SMTPSender{cfg: cfg, timeout: 15 * time.Second}
 }
 
+// dynamicSender re-resolves its configuration on every send, so settings
+// changed at runtime (the admin SMTP page) take effect immediately without
+// rebuilding anything.
+type dynamicSender struct {
+	cfg func() Config
+}
+
+// NewDynamic returns a Sender whose configuration is produced by cfg at each
+// Send. cfg must be safe for concurrent use.
+func NewDynamic(cfg func() Config) Sender {
+	return dynamicSender{cfg: cfg}
+}
+
+func (d dynamicSender) Send(to, subject, body string) error {
+	return NewSender(d.cfg()).Send(to, subject, body)
+}
+
 // Enabled reports whether the sender is configured to send.
 func (s *SMTPSender) Enabled() bool { return s.cfg.Enabled }
 
@@ -57,6 +74,14 @@ func (s *SMTPSender) Enabled() bool { return s.cfg.Enabled }
 func (s *SMTPSender) Send(to, subject, body string) error {
 	if !s.cfg.Enabled {
 		return ErrDisabled
+	}
+	// buildMessage interpolates from/to/subject into the RFC 5322 header
+	// block; a CR/LF smuggled through any of them (a crafted recipient
+	// field, a hand-edited config From) would inject arbitrary headers or
+	// messages. Reject outright.
+	if strings.ContainsAny(to, "\r\n") || strings.ContainsAny(subject, "\r\n") ||
+		strings.ContainsAny(s.cfg.From, "\r\n") {
+		return fmt.Errorf("email: from, recipient or subject contains a line break")
 	}
 	addr := net.JoinHostPort(s.cfg.Host, fmt.Sprintf("%d", s.cfg.Port))
 	msg := buildMessage(s.cfg.From, to, subject, body)
@@ -93,27 +118,35 @@ func (s *SMTPSender) Send(to, subject, body string) error {
 	return client.Quit()
 }
 
-// dial establishes an SMTP client per the configured TLS mode.
+// dial establishes an SMTP client per the configured TLS mode. Every branch
+// puts an absolute deadline on the connection so the WHOLE conversation —
+// not just connection establishment — is bounded: a tarpit or hung relay
+// otherwise pins a goroutine and its TCP connection forever (the admin
+// test-send abandons its goroutine after its own shorter timeout).
 func (s *SMTPSender) dial(addr string) (*smtp.Client, error) {
 	d := net.Dialer{Timeout: s.timeout}
+	deadline := time.Now().Add(4 * s.timeout)
 	switch strings.ToLower(s.cfg.TLSMode) {
 	case "tls":
 		conn, err := tls.DialWithDialer(&d, "tcp", addr, &tls.Config{ServerName: s.cfg.Host})
 		if err != nil {
 			return nil, fmt.Errorf("email: tls dial: %w", err)
 		}
+		_ = conn.SetDeadline(deadline)
 		return smtp.NewClient(conn, s.cfg.Host)
 	case "none":
 		conn, err := d.Dial("tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("email: dial: %w", err)
 		}
+		_ = conn.SetDeadline(deadline)
 		return smtp.NewClient(conn, s.cfg.Host)
 	default: // "starttls" (and empty)
 		conn, err := d.Dial("tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("email: dial: %w", err)
 		}
+		_ = conn.SetDeadline(deadline)
 		client, err := smtp.NewClient(conn, s.cfg.Host)
 		if err != nil {
 			conn.Close()

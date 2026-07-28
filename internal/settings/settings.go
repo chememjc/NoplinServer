@@ -29,6 +29,18 @@ const (
 	FeatureMetrics           = "feature.metrics"
 	QuotaDefaultMaxTotalSize = "quota.default_max_total_size"
 
+	// SMTP delivery settings. Seeded ONCE from the [smtp] config-file section
+	// when none of these keys exist in the database (fresh install or first
+	// boot after upgrade); from then on the database values are authoritative
+	// and the config file is ignored for SMTP. SMTPPassword is stored sealed
+	// with the server key (see web.Handler smtp handlers), prefixed "enc:".
+	SMTPHost     = "smtp.host"
+	SMTPPort     = "smtp.port"
+	SMTPUsername = "smtp.username"
+	SMTPPassword = "smtp.password"
+	SMTPFrom     = "smtp.from"
+	SMTPTLSMode  = "smtp.tls_mode"
+
 	// BrandingAppName overrides the product name shown in the web UI.
 	BrandingAppName = "branding.app_name"
 	// BrandingLogoVersion and BrandingFaviconVersion are cache-busters bumped

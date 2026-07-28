@@ -28,11 +28,11 @@
 
 <h2>Default storage quota</h2>
 <div class="card">
-  <p><strong>Current default:</strong> {{.Data.Quota}} bytes ({{.Data.QuotaSrc}}) &mdash; 0 means unlimited.</p>
+  <p><strong>Current default:</strong> {{.Data.QuotaMB}} MB ({{.Data.QuotaSrc}}) &mdash; 0 means unlimited.</p>
   <form method="post" action="/admin/settings/quota.default_max_total_size">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <label>Default per-user quota (bytes)
-      <input type="number" name="value" min="0" value="{{.Data.Quota}}">
+    <label>Default per-user quota (MB)
+      <input type="number" name="value" min="0" step="any" value="{{.Data.QuotaMB}}">
     </label>
     <button type="submit">Save</button>
   </form>
@@ -41,6 +41,57 @@
     <input type="hidden" name="action" value="reset">
     <button type="submit" class="linkbtn">Reset to config default</button>
   </form>
+</div>
+
+<h2>Email (SMTP)</h2>
+<div class="card">
+  <p>
+    <strong>Status:</strong>
+    {{if .Data.SMTP.Enabled}}enabled{{else}}disabled{{end}}
+    {{if .Data.SMTP.Host}}&mdash; {{.Data.SMTP.Host}}:{{.Data.SMTP.Port}}{{else}}&mdash; no server configured{{end}}
+    ({{.Data.SMTP.Source}})
+  </p>
+  <p class="muted">The config file's [smtp] section seeds these values once, on a fresh database;
+    after that this page is authoritative. Turn email on or off with the "Email (SMTP)" feature
+    toggle above.</p>
+  <form class="stack" method="post" action="/admin/smtp">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>SMTP server host
+      <input type="text" name="host" value="{{.Data.SMTP.Host}}" placeholder="smtp.example.com">
+    </label>
+    <label>Port
+      <input type="number" name="port" min="1" max="65535" value="{{.Data.SMTP.Port}}">
+    </label>
+    <label>TLS mode
+      <select name="tls_mode">
+        <option value="starttls"{{if eq .Data.SMTP.TLSMode "starttls"}} selected{{end}}>STARTTLS (port 587)</option>
+        <option value="tls"{{if eq .Data.SMTP.TLSMode "tls"}} selected{{end}}>Implicit TLS (port 465)</option>
+        <option value="none"{{if eq .Data.SMTP.TLSMode "none"}} selected{{end}}>None (trusted local relay only)</option>
+      </select>
+    </label>
+    <label>Username (empty for no authentication)
+      <input type="text" name="username" value="{{.Data.SMTP.Username}}" autocomplete="off">
+    </label>
+    <label>Password {{if .Data.SMTP.PasswordSet}}<span class="muted">(set &mdash; leave empty to keep)</span>{{else}}<span class="muted">(not set)</span>{{end}}
+      <input type="password" name="password" value="" autocomplete="new-password">
+    </label>
+    {{if .Data.SMTP.PasswordSet}}
+    <label class="inline muted"><input type="checkbox" name="clear_password" value="1"> Clear the stored password</label>
+    {{end}}
+    <label>From address
+      <input type="text" name="from" value="{{.Data.SMTP.From}}" placeholder="noplin@example.com">
+    </label>
+    <button type="submit">Save SMTP settings</button>
+  </form>
+  <form class="rowform" method="post" action="/admin/smtp/test">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label class="inline">Send test email to
+      <input type="email" name="to" placeholder="you@example.com" required>
+    </label>
+    <button type="submit"{{if not .Data.SMTP.Enabled}} disabled{{end}}>Send test email</button>
+    {{if not .Data.SMTP.Enabled}}<span class="muted">Enable the Email (SMTP) feature first.</span>{{end}}
+  </form>
+  <p class="muted">The test email reports the server version, so you can also use it to verify which build is running.</p>
 </div>
 
 <h2>Branding</h2>

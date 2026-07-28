@@ -211,6 +211,10 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	cfg := config.Default()
 	cfg.Env = "dev"
 	cfg.SMTP.Enabled = true
+	// featureEnabled("smtp") requires a deliverable configuration (host +
+	// From), not just the toggle.
+	cfg.SMTP.Host = "smtp.test.local"
+	cfg.SMTP.From = "noplin@test.local"
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)

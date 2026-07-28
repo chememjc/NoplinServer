@@ -2,8 +2,10 @@ package web
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"curtisanalytical.com/noplin/internal/audit"
@@ -44,7 +46,11 @@ func (h *Handler) featureDefs() []struct {
 type adminSettingsData struct {
 	Features []featureItem
 	Quota    int64
+	// QuotaMB is Quota rendered in mebibytes (1 MB = 1048576 bytes) for the
+	// admin form; the stored setting and the config file stay in bytes.
+	QuotaMB  string
 	QuotaSrc string
+	SMTP     smtpSettingsView
 	// Branding: current app-name override (and its source) plus the two
 	// asset cache-buster versions, used to build the logo/favicon preview
 	// URLs on the settings page.
@@ -78,15 +84,45 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 	if appNameFromDB {
 		appNameSrc = "db"
 	}
+	quota := h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize)
 	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
 		Features:       feats,
-		Quota:          h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize),
+		Quota:          quota,
+		QuotaMB:        formatMB(quota),
 		QuotaSrc:       quotaSrc,
+		SMTP:           h.smtpSettingsView(),
 		AppName:        h.appName(),
 		AppNameSrc:     appNameSrc,
 		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
 		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
 	})
+}
+
+// mbBytes is one mebibyte: the admin UI's "MB" (1 KB = 1024 bytes).
+const mbBytes = 1 << 20
+
+// formatMB renders a byte count as MB for the admin form, trimming trailing
+// zeros (104857600 -> "100", 1572864 -> "1.5").
+func formatMB(bytes int64) string {
+	s := strconv.FormatFloat(float64(bytes)/mbBytes, 'f', 2, 64)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
+}
+
+// parseMB parses the admin form's MB value (integer or decimal, >= 0) into
+// bytes, rounding to the nearest byte.
+func parseMB(s string) (int64, error) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0, err
+	}
+	// NaN slips past both range comparisons (all comparisons with NaN are
+	// false) and int64(NaN) is implementation-defined — reject explicitly.
+	// The cap is far above any sane quota but far below int64 overflow.
+	if math.IsNaN(f) || f < 0 || f > 1<<40 {
+		return 0, strconv.ErrRange
+	}
+	return int64(f*mbBytes + 0.5), nil
 }
 
 // knownSettingKey reports whether key is a setting the admin UI may change.
@@ -115,14 +151,15 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 		err = h.settings.Delete(r.Context(), key)
 		detail = key + " = (config default)"
 	case key == settings.QuotaDefaultMaxTotalSize:
-		n, perr := strconv.ParseInt(r.PostFormValue("value"), 10, 64)
-		if perr != nil || n < 0 {
-			h.setFlash(w, "Quota must be a non-negative integer (bytes).")
+		// The form takes MB (1 MB = 1048576 bytes); the setting stays bytes.
+		n, perr := parseMB(r.PostFormValue("value"))
+		if perr != nil {
+			h.setFlash(w, "Quota must be a non-negative number of MB (0 = unlimited).")
 			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
 			return
 		}
 		err = h.settings.SetInt(r.Context(), key, n)
-		detail = key + " = " + strconv.FormatInt(n, 10)
+		detail = key + " = " + strconv.FormatInt(n, 10) + " bytes (" + formatMB(n) + " MB)"
 	case key == settings.BrandingAppName:
 		v, verr := validateAppName(r.PostFormValue("value"))
 		if verr != nil {

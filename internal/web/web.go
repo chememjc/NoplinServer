@@ -109,6 +109,9 @@ type Handler struct {
 	audit     *audit.Logger
 	metrics   *metrics.Metrics
 	dbHandle  *db.DB
+	// version is the server build version (SetVersion); shown in diagnostics
+	// such as the admin SMTP test email.
+	version string
 	// unlockKey signs the short-lived per-share "unlocked" cookie for
 	// password-protected publish links. Random per process.
 	unlockKey []byte
@@ -222,6 +225,13 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 	if _, err := rand.Read(h.twoFAKey); err != nil {
 		panic(err) // crypto/rand failure is not recoverable
 	}
+	// No injected mailer (production): deliver through the runtime SMTP
+	// settings, re-resolved on every send so admin changes apply instantly.
+	// Tests inject mocks; featureEnabled("smtp") still reports unconfigured
+	// until a host and From address exist.
+	if h.mailer == nil {
+		h.mailer = email.NewDynamic(h.smtpRuntimeConfig)
+	}
 	h.routes()
 	return h
 }
@@ -238,6 +248,10 @@ func (h *Handler) SetLoginLimiter(l *ratelimit.Limiter) {
 // SetMetrics attaches a metrics recorder; nil disables instrumentation.
 func (h *Handler) SetMetrics(m *metrics.Metrics) { h.metrics = m }
 
+// SetVersion records the server build version for diagnostics (the admin
+// SMTP test email includes it).
+func (h *Handler) SetVersion(v string) { h.version = v }
+
 // SetDBHandle wires the live database handle so the admin database page can
 // report health, schema version and table counts, and run pending migrations.
 func (h *Handler) SetDBHandle(d *db.DB) { h.dbHandle = d }
@@ -251,7 +265,16 @@ func (h *Handler) clientIP(r *http.Request) string { return h.trust.From(r) }
 func (h *Handler) featureEnabled(name string) bool {
 	switch name {
 	case "smtp":
-		return h.settings.Bool(settings.FeatureSMTP, h.cfg.SMTP.Enabled) && h.mailer != nil
+		// Beyond the toggle, delivery needs a host and a From address. Read
+		// them directly (NOT via smtpRuntimeConfig): this gate runs on every
+		// page render, including unauthenticated ones, and must never touch
+		// the sealed password — resolving it here would let any visitor
+		// trigger decrypt work and, after a key rotation, an error-log line
+		// per request.
+		host := h.settings.String(settings.SMTPHost, h.cfg.SMTP.Host)
+		from := h.settings.String(settings.SMTPFrom, h.cfg.SMTP.From)
+		return h.settings.Bool(settings.FeatureSMTP, h.cfg.SMTP.Enabled) &&
+			h.mailer != nil && host != "" && from != ""
 	case "twofa":
 		return h.settings.Bool(settings.FeatureTwoFA, h.cfg.TwoFA.Enabled)
 	case "publishing":
@@ -362,6 +385,8 @@ func (h *Handler) routes() {
 	// Phase 11 admin platform: runtime settings, database health, audit log.
 	h.mux.HandleFunc("GET /admin/settings", h.adminOnly(h.handleAdminSettings))
 	h.mux.HandleFunc("POST /admin/settings/{key}", h.adminOnly(h.handleAdminSettingSet))
+	h.mux.HandleFunc("POST /admin/smtp", h.adminOnly(h.handleAdminSMTPSave))
+	h.mux.HandleFunc("POST /admin/smtp/test", h.adminOnly(h.handleAdminSMTPTest))
 	h.mux.HandleFunc("POST /admin/branding/{asset}", h.adminOnly(h.handleAdminBrandingUpload))
 	h.mux.HandleFunc("POST /admin/branding/{asset}/reset", h.adminOnly(h.handleAdminBrandingReset))
 	h.mux.HandleFunc("GET /admin/database", h.adminOnly(h.handleAdminDatabase))
