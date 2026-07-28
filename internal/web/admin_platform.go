@@ -174,8 +174,11 @@ type adminDatabaseData struct {
 	Reachable     bool
 	LatencyMillis int64
 	SchemaVersion int
-	Tables        []tableCount
-	Error         string
+	// PendingMigrations lists the migration files not yet applied; when it
+	// is empty the "run migrations" button renders disabled.
+	PendingMigrations []string
+	Tables            []tableCount
+	Error             string
 }
 
 func (h *Handler) handleAdminDatabase(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -202,6 +205,11 @@ func (h *Handler) handleAdminDatabase(w http.ResponseWriter, r *http.Request, us
 	if v, err := h.schemaVersion(ctx); err == nil {
 		data.SchemaVersion = v
 	}
+	if names, err := h.dbHandle.Pending(ctx); err != nil {
+		data.Error = "pending migrations: " + err.Error()
+	} else {
+		data.PendingMigrations = names
+	}
 	for _, tbl := range auditTables {
 		var n int64
 		// Table names are from a fixed internal allowlist, never user input.
@@ -221,6 +229,14 @@ func (h *Handler) schemaVersion(ctx context.Context) (int, error) {
 func (h *Handler) handleAdminDatabaseMigrate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	if h.dbHandle == nil {
 		h.notFound(w, r, "Database handle unavailable.")
+		return
+	}
+	// Defense in depth behind the disabled button: when nothing is pending,
+	// skip the migration machinery (and the audit record) entirely. A
+	// Pending error falls through to Migrate, which will surface it.
+	if names, err := h.dbHandle.Pending(r.Context()); err == nil && len(names) == 0 {
+		h.setFlash(w, "No pending migrations.")
+		http.Redirect(w, r, "/admin/database", http.StatusSeeOther)
 		return
 	}
 	if err := h.dbHandle.Migrate(r.Context()); err != nil {

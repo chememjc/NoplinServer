@@ -55,6 +55,7 @@ type testEnv struct {
 	t       *testing.T
 	srv     *httptest.Server
 	st      store.Store
+	db      *db.DB
 	items   *service.Items
 	shares  *service.Shares
 	client  *http.Client
@@ -107,12 +108,14 @@ func newTestEnvWith(t *testing.T, tweak func(*config.Config)) *testEnv {
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
+	shares.SetItems(items) // server-side share stamping, as production wires it
 	twoFA := newTestTwoFA(t, st)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	set := settings.NewService(st)
 	aud := audit.New(st, log)
 	backup := func(ctx context.Context) (string, error) { return "/backups/test.sqlite.gz", nil }
 	handler := New(cfg, st, auth, items, shares, twoFA, nil, set, aud, log, backup)
+	handler.(*Handler).SetDBHandle(d)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -123,7 +126,7 @@ func newTestEnvWith(t *testing.T, tweak func(*config.Config)) *testEnv {
 			return http.ErrUseLastResponse // never follow, so we can assert on 3xx + Location
 		},
 	}
-	return &testEnv{t: t, srv: srv, st: st, items: items, shares: shares, client: client, userID: user.ID, user: user, handler: handler.(*Handler)}
+	return &testEnv{t: t, srv: srv, st: st, db: d, items: items, shares: shares, client: client, userID: user.ID, user: user, handler: handler.(*Handler)}
 }
 
 func (e *testEnv) get(path string) (*http.Response, string) {

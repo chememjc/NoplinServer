@@ -68,6 +68,8 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 	// Delta-with-items defaults to the static config; SetSettings upgrades the
 	// toggle to the DB-backed runtime setting (the admin kill switch).
 	delta.SetWithItems(func() bool { return cfg.Features.DeltaWithItems })
+	shares := service.NewShares(st)
+	shares.SetItems(items)
 	s := &Server{
 		cfg: cfg, st: st, log: log, version: version,
 		mux:     http.NewServeMux(),
@@ -75,7 +77,7 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 		items:   items,
 		delta:   delta,
 		locks:   service.NewLocks(st, cfg.LockTTL()),
-		shares:  service.NewShares(st),
+		shares:  shares,
 		limiter: ratelimit.New(cfg.Security.LoginMaxAttempts, window),
 		trust:   trust,
 		audit:   audit.New(st, log),

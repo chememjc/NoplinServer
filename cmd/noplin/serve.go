@@ -261,6 +261,7 @@ func cmdServe(args []string) error {
 		items.SetShareSyncNudge(shareSync.Nudge())
 		items.SetDefaultQuota(quotaProvider)
 		shares := service.NewShares(st)
+		shares.SetItems(items)
 
 		// 2FA: build the manager/service from the resolved server key.
 		mgr, err := twofa.NewManager(key)

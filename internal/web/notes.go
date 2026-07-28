@@ -467,6 +467,13 @@ func (h *Handler) handleNoteCreate(w http.ResponseWriter, r *http.Request, user 
 	}
 	id := model.NewID()
 	doc := buildNoteDoc(id, folderID, r.PostFormValue("title"), normalizeBody(r.PostFormValue("body")), h.now())
+	// A note born inside a shared subtree carries the share's stamp, exactly
+	// as a desktop client would write it; Save's canCreateInShare gate turns
+	// this into a 403 for read-only recipients.
+	if folder.JopShareID != "" {
+		doc.SetProp("share_id", folder.JopShareID)
+		doc.SetProp("is_shared", "1")
+	}
 	if _, err := h.items.Save(r.Context(), user, id+".md", doc.Bytes(), ""); err != nil {
 		h.saveError(w, r, err)
 		return
@@ -505,7 +512,26 @@ func (h *Handler) handleNotebookCreate(w http.ResponseWriter, r *http.Request, u
 	id := model.NewID()
 	// parent is optional (empty => top-level notebook).
 	parent := r.PostFormValue("parent")
+	parentShareID := ""
+	if parent != "" {
+		pf, err := h.st.Read().ItemByJopID(r.Context(), user.ID, parent)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		if pf == nil || pf.JopType != model.JopFolder {
+			h.forbidden(w, r, "Select an existing notebook as the parent.")
+			return
+		}
+		parentShareID = pf.JopShareID
+	}
 	doc := buildFolderDoc(id, parent, title, h.now())
+	// Sub-notebooks created inside a shared subtree inherit its stamp (see
+	// handleNoteCreate); read-only recipients get a 403 from Save.
+	if parentShareID != "" {
+		doc.SetProp("share_id", parentShareID)
+		doc.SetProp("is_shared", "1")
+	}
 	if _, err := h.items.Save(r.Context(), user, id+".md", doc.Bytes(), ""); err != nil {
 		h.saveError(w, r, err)
 		return

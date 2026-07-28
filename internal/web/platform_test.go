@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -58,6 +59,7 @@ func buildProdEnv(t *testing.T, baseURL string) (*httptest.Server, *http.Client)
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
+	shares.SetItems(items) // server-side share stamping, as production wires it
 	twoFA := newTestTwoFA(t, st)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	handler := New(cfg, st, auth, items, shares, twoFA, nil, settings.NewService(st), audit.New(st, log), log, nil)
@@ -245,5 +247,62 @@ func TestWebJEXImportOverSizeLimit(t *testing.T) {
 	}
 	if !strings.Contains(string(page), strconv.Itoa(limit)) {
 		t.Fatalf("error page should name the %d-byte limit:\n%s", limit, page)
+	}
+}
+
+// TestAdminDatabaseMigrateButtonState: with every migration applied the
+// database page renders the migrate button disabled with a no-pending note;
+// once a migration is made pending it renders enabled with the count.
+func TestAdminDatabaseMigrateButtonState(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(adminEmail, adminPass)
+
+	_, body := e.get("/admin/database")
+	if !strings.Contains(body, `<button type="submit" disabled>Run pending migrations</button>`) {
+		t.Fatalf("fresh env: migrate button should render disabled:\n%s", body)
+	}
+	if !strings.Contains(body, "No pending migrations") {
+		t.Fatal("fresh env: missing the no-pending note")
+	}
+
+	// Simulate a pending migration cheaply by forgetting the newest applied
+	// version. The schema itself is untouched, so the page still renders.
+	if _, err := e.db.Writer.ExecContext(context.Background(),
+		`DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations)`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, body = e.get("/admin/database")
+	if !strings.Contains(body, "Run pending migrations (1)") {
+		t.Fatalf("pending env: expected enabled button with count:\n%s", body)
+	}
+	if strings.Contains(body, `disabled>Run pending migrations`) {
+		t.Fatal("pending env: button must not be disabled")
+	}
+}
+
+// TestAdminDatabaseMigrateNoop: POSTing the migrate form when nothing is
+// pending is a no-op — a friendly flash, no db.migration audit record.
+func TestAdminDatabaseMigrateNoop(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(adminEmail, adminPass)
+
+	resp := e.postForm("/admin/database/migrate", url.Values{"csrf": {e.csrf()}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("no-op migrate status = %d, want 303", resp.StatusCode)
+	}
+
+	rows, err := e.st.Read().AuditPage(context.Background(),
+		store.AuditFilter{Action: audit.MigrationRun, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("no-op migrate must not record an audit row, got %d", len(rows))
+	}
+
+	_, body := e.get("/admin/database")
+	if !strings.Contains(body, "No pending migrations.") {
+		t.Fatal("expected the no-pending flash on the next page load")
 	}
 }
