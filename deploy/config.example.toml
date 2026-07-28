@@ -112,10 +112,16 @@ issuer = ""
 
 
 [smtp]
-# Enable outbound email. Currently used for password-reset links only.
-# Also live-toggleable as feature.smtp from /admin/settings (informational —
-# actually sending still requires host/port/from below to be set).
-# Env: NOPLIN_SMTP_ENABLED
+# SEED-ONLY: this whole section is copied into the database's runtime
+# settings exactly once, on the first boot where the database has never
+# stored any SMTP setting (fresh install or first boot after upgrade). From
+# then on Settings > Email (SMTP) in the admin web UI is authoritative and
+# edits there apply live; changes to this file are ignored. The password is
+# stored sealed with the server key, never in the clear.
+
+# Enable outbound email (password-reset links, folder-share invitations).
+# Live-toggleable as feature.smtp from /admin/settings (sending also
+# requires a host and from address). Env: NOPLIN_SMTP_ENABLED
 enabled = false
 
 # SMTP server hostname and port. Required when smtp.enabled.

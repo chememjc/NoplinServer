@@ -20,7 +20,6 @@ import (
 	"curtisanalytical.com/noplin/internal/backup"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
-	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/service"
@@ -278,18 +277,19 @@ func cmdServe(args []string) error {
 		}
 		twoFA := service.NewTwoFA(st, mgr, issuer)
 
-		// Email sender (nil-safe: disabled config yields ErrDisabled on send;
-		// web reports email features unconfigured when SMTP is off).
-		var mailer email.Sender
-		if cfg.SMTP.Enabled {
-			mailer = email.NewSender(cfg.SMTP)
-			logger.Info("smtp enabled", "host", cfg.SMTP.Host, "tls_mode", cfg.SMTP.TLSMode)
-		}
-
-		webH := web.NewHandler(cfg, st, auth, items, shares, twoFA, mailer, set, auditLog, logger, backupNow)
+		// Email delivery reads the runtime SMTP settings on every send (nil
+		// mailer => the handler builds a dynamic settings-backed sender). The
+		// config file's [smtp] section is seeded into the settings exactly
+		// once, on a database that has never stored any smtp.* key; from
+		// then on the admin settings page is authoritative.
+		webH := web.NewHandler(cfg, st, auth, items, shares, twoFA, nil, set, auditLog, logger, backupNow)
 		webH.SetLoginLimiter(loginLimiter)
 		webH.SetDBHandle(d)
 		webH.SetMetrics(met)
+		webH.SetVersion(version)
+		if err := webH.SeedSMTPFromConfig(ctx); err != nil {
+			logger.Error("smtp settings seeding failed", "err", err)
+		}
 		root.Handle("/", webH)
 		logger.Info("web ui enabled", "twofa", cfg.TwoFA.Enabled)
 	} else {

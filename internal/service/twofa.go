@@ -36,6 +36,12 @@ func NewTwoFA(st store.Store, mgr *twofa.Manager, issuer string) *TwoFA {
 	return &TwoFA{st: st, mgr: mgr, issuer: issuer, now: func() int64 { return time.Now().UnixMilli() }}
 }
 
+// EncryptSecret and DecryptSecret expose the manager's AES-GCM sealing
+// (keyed by the server secret key) for other server-side secrets stored at
+// rest — e.g. the SMTP password runtime setting. They do not touch 2FA state.
+func (t *TwoFA) EncryptSecret(plaintext string) (string, error) { return t.mgr.Encrypt(plaintext) }
+func (t *TwoFA) DecryptSecret(enc string) (string, error)       { return t.mgr.Decrypt(enc) }
+
 // Setup generates a fresh secret for a user, persists it encrypted with
 // enrollment still pending (totp_enabled stays false), clears any stale
 // recovery codes, and returns the enrollment material to display.

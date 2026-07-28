@@ -583,10 +583,13 @@ func TestShareInviteNoEmailWhenDisabled(t *testing.T) {
 // with the folder title and /notebooks URL.
 func TestShareInviteEmailSentWhenSMTPEnabled(t *testing.T) {
 	e := newTestEnv(t)
-	// Enable SMTP by wiring a fake sender and enabling it in the config.
+	// Enable SMTP by wiring a fake sender and a deliverable config (the
+	// feature gate requires a host and From address, not just the toggle).
 	fake := &fakeSender{}
 	e.handler.mailer = fake
 	e.handler.cfg.SMTP.Enabled = true
+	e.handler.cfg.SMTP.Host = "smtp.test.local"
+	e.handler.cfg.SMTP.From = "noplin@test.local"
 
 	e.login(userEmail, userPass)
 	token := e.csrf()

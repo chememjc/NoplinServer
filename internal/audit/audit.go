@@ -37,6 +37,8 @@ const (
 	SettingsChange  = "settings.change"
 	BrandingChange  = "branding.change"
 	QuotaChange     = "quota.change"
+	SMTPChange      = "smtp.change"
+	SMTPTest        = "smtp.test"
 	MigrationRun    = "db.migration"
 	JEXImport       = "jex.import"
 	JEXExport       = "jex.export"

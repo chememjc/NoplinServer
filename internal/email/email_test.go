@@ -186,3 +186,89 @@ func TestSendPasswordResetUsesAppName(t *testing.T) {
 type senderFunc func(to, subject, body string) error
 
 func (f senderFunc) Send(to, subject, body string) error { return f(to, subject, body) }
+
+// TestSendRejectsLineBreaksBeforeDial: a CR or LF smuggled into the recipient
+// or subject would inject arbitrary headers into the RFC 5322 block, so Send
+// must refuse it before ever opening a connection. The host here is an
+// unroutable TEST-NET address: were the guard missing (or placed after the
+// dial), the error would be a dial failure, not the line-break refusal.
+func TestSendRejectsLineBreaksBeforeDial(t *testing.T) {
+	s := NewSender(Config{
+		Enabled: true, Host: "192.0.2.1", Port: 2525,
+		From: "noreply@noplin.test", TLSMode: "none",
+	})
+	cases := []struct {
+		name, to, subject string
+	}{
+		{"CRLF in recipient", "evil@x.y\r\nBcc: sneak@x.y", "hi"},
+		{"LF in recipient", "evil@x.y\ninjected", "hi"},
+		{"CR in subject", "ok@x.y", "hi\rX-Injected: 1"},
+		{"CRLF in subject", "ok@x.y", "hi\r\nX-Injected: 1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := s.Send(tc.to, tc.subject, "body")
+			if err == nil {
+				t.Fatal("Send accepted a header-injecting value")
+			}
+			if !strings.Contains(err.Error(), "line break") {
+				t.Fatalf("err = %v, want the line-break refusal", err)
+			}
+			if strings.Contains(err.Error(), "dial") {
+				t.Fatalf("guard ran after dialing: %v", err)
+			}
+		})
+	}
+}
+
+// TestNewDynamicResolvesConfigPerSend: the dynamic sender must re-evaluate
+// its config closure on every Send, so a runtime settings change (disabled ->
+// enabled) takes effect without rebuilding anything.
+func TestNewDynamicResolvesConfigPerSend(t *testing.T) {
+	f := startFakeSMTP(t)
+	host, portStr, err := net.SplitHostPort(f.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	cur := Config{Enabled: false}
+	s := NewDynamic(func() Config {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	})
+
+	if err := s.Send("user@example.com", "Dyn subject", "dyn body"); err != ErrDisabled {
+		t.Fatalf("disabled dynamic sender err = %v, want ErrDisabled", err)
+	}
+
+	mu.Lock()
+	cur = Config{Enabled: true, Host: host, Port: port,
+		From: "noreply@noplin.test", TLSMode: "none"}
+	mu.Unlock()
+
+	if err := s.Send("user@example.com", "Dyn subject", "dyn body"); err != nil {
+		t.Fatalf("enabled dynamic sender: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		done := f.data != ""
+		f.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(f.data, "Subject: Dyn subject") || !strings.Contains(f.data, "dyn body") {
+		t.Fatalf("flipped-on dynamic sender did not deliver:\n%s", f.data)
+	}
+}

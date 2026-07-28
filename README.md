@@ -264,9 +264,11 @@ sharing, web JEX import, web JEX export, and delta-with-items — plus
 `metrics.enabled`, `twofa.enabled`, and `quota.default_max_total_size`) are
 only *defaults*: an admin can override each one live from the web UI's [admin
 dashboard](#admin-dashboard), and a stored override wins over the config
-default without a restart. (`smtp.enabled` also has a live `feature.smtp`
-mirror, but it's informational — sending still needs a configured host.)
-Everything else is fixed at process start.
+default without a restart. The `[smtp]` section is different: it is a
+one-time *seed* — copied into the database on the first boot where no SMTP
+setting has ever been stored, after which the admin settings page is
+authoritative, edits apply live, and config-file changes are ignored (see
+[Email / SMTP](#email--smtp)). Everything else is fixed at process start.
 
 | Option | Env override | Default | Meaning |
 | --- | --- | --- | --- |
@@ -946,7 +948,18 @@ never in plaintext, and shown to the user only once at enrollment time.
 ## Email / SMTP
 
 Outbound email (**password-reset links** and **folder-share invitations**) is
-disabled by default. Configure it under `[smtp]`:
+disabled by default. Configure it live from **Settings > Email (SMTP)** in
+the admin web UI — server, port, TLS mode, credentials and From address —
+and verify it with **Send test email**, which delivers a diagnostic message
+that includes the running server version. The password is write-only: it is
+sealed with the server key before storage and is never displayed again or
+returned by any endpoint.
+
+The `[smtp]` config-file section below is a **one-time seed**: it is copied
+into the database on the first boot where no SMTP setting has ever been
+stored (fresh install, or first boot after upgrading to a version with this
+page). After that the admin page is authoritative and config-file changes
+are ignored:
 
 ```toml
 [smtp]
