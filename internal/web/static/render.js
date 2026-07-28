@@ -39,8 +39,15 @@
 		style: 1, srcset: 1, poster: 1, background: 1, formaction: 1,
 		srcdoc: 1, action: 1, 'attributename': 1, dynsrc: 1, lowsrc: 1
 	};
+	// A Joplin resource link/image destination: exactly ":/" + 32 lowercase hex.
+	var RESOURCE_URL_RE = /^:\/([0-9a-f]{32})$/;
+	// safeURL returns false to strip the attribute, true to keep it as-is, or a
+	// replacement string (a Joplin `:/<id>` resource URL rewritten to the authed
+	// streaming route — same rewrite for href and src).
 	function safeURL(u) {
 		if (!u) return false;
+		var m = RESOURCE_URL_RE.exec(u.trim());
+		if (m) return '/resources/' + m[1];
 		var s = u.trim().toLowerCase();
 		if (s.indexOf('javascript:') === 0 || s.indexOf('vbscript:') === 0) return false;
 		if (s.indexOf('data:') === 0 && s.indexOf('data:image/') !== 0) return false;
@@ -60,8 +67,13 @@
 					var attr = node.attributes[a];
 					var name = attr.name.toLowerCase();
 					if (name.indexOf('on') === 0 || BAD_ATTRS[name]) { node.removeAttribute(attr.name); continue; }
-					if ((name === 'href' || name === 'src' || name === 'xlink:href') && !safeURL(attr.value)) {
-						node.removeAttribute(attr.name);
+					if (name === 'href' || name === 'src' || name === 'xlink:href') {
+						var safe = safeURL(attr.value);
+						if (safe === false) {
+							node.removeAttribute(attr.name);
+						} else if (typeof safe === 'string') {
+							node.setAttribute(attr.name, safe);
+						}
 					}
 				}
 				if (node.tagName === 'A') { node.setAttribute('rel', 'noopener noreferrer nofollow'); }

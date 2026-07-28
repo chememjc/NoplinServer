@@ -1,10 +1,15 @@
 {{define "foldertree"}}
 <ul class="tree">
   {{range .Nodes}}
-    <li>
-      <a href="/notebooks?folder={{.JopID}}" {{if eq .JopID $.Selected}}class="active"{{end}}>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a>
-      {{if .Children}}{{template "foldertree" (dict "Nodes" .Children "Selected" $.Selected)}}{{end}}
-    </li>
+  <li>
+    <details class="treedir" data-folder-id="{{.JopID}}"{{if .Open}} open{{end}}>
+      <summary><span class="treelink{{if eq .JopID $.Selected}} active{{end}}{{if not .Owned}} foreign{{end}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</span>{{if .ShowRO}} <span class="ro-badge" title="Read-only share">(RO)</span>{{end}}<a class="treeopen" href="/notebooks?folder={{.JopID}}" title="Open notebook">&#8599;</a></summary>
+      {{if .Children}}{{template "foldertree" (dict "Nodes" .Children "Selected" $.Selected "SelectedNote" $.SelectedNote)}}{{end}}
+      <ul class="tree treenotes" data-notes-for="{{.JopID}}"{{if not .NotesLoaded}} data-unloaded="1"{{end}}>
+        {{range .Notes}}<li><a href="/notes/{{.JopID}}" class="notelink{{if eq .JopID $.SelectedNote}} active{{end}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a>{{if .Published}} <span class="badge-pub-mini" title="Published">&#127760;</span>{{end}}</li>{{end}}
+      </ul>
+    </details>
+  </li>
   {{end}}
 </ul>
 {{end}}
@@ -12,7 +17,7 @@
 {{define "sidebar"}}
 <h2>Notebooks</h2>
 {{if .Sidebar.Tree}}
-  {{template "foldertree" (dict "Nodes" .Sidebar.Tree "Selected" .Sidebar.SelectedID)}}
+  {{template "foldertree" (dict "Nodes" .Sidebar.Tree "Selected" .Sidebar.SelectedID "SelectedNote" .Sidebar.SelectedNoteID)}}
 {{else}}
   <p class="muted">No notebooks yet.</p>
 {{end}}

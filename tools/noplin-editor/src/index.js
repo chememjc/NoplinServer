@@ -16,7 +16,12 @@ export function attach(textarea, opts = {}) {
 
   const wrap = document.createElement("div");
   wrap.className = "np-editor";
-  textarea.insertAdjacentElement("beforebegin", wrap);
+  // Never build the editor inside a <label>: the injected toolbar's first
+  // button would become the label's labelable descendant, so any click in the
+  // editor would synthesize a toolbar click. If the textarea is nested in a
+  // label, mount the editor just before that label instead.
+  const enclosingLabel = textarea.closest("label");
+  (enclosingLabel || textarea).insertAdjacentElement("beforebegin", wrap);
 
   let view; // assigned below; toolbar closures resolve it lazily
   const toolbar = buildToolbar(() => view);

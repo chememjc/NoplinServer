@@ -1,4 +1,8 @@
 {{define "body"}}
+<div class="auth-hero">
+  <img class="auth-hero-logo" src="/branding/logo?v={{.LogoVersion}}" alt="">
+  <div class="auth-hero-name">{{.AppName}}</div>
+</div>
 <div class="card auth">
   <h1>Two-factor authentication</h1>
   {{if .Data}}<p class="error">{{.Data}}</p>{{end}}

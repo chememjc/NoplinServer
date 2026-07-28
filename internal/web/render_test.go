@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"curtisanalytical.com/noplin/internal/model"
 )
 
 // TestCappedWriterAbortsOversizeRender checks the render backstop: markdown can
@@ -148,6 +150,35 @@ func TestHostileMathIsInert(t *testing.T) {
 	}
 	if !strings.Contains(out, "math-fallback") {
 		t.Errorf("hostile math should fall back to escaped source:\n%s", out)
+	}
+}
+
+// TestNoteViewResolvesResourceLinks: the authenticated note view rewrites
+// Joplin `:/<resourceId>` image destinations to the authed /resources/ route,
+// and non-resource `:/` shapes are not misrewritten.
+func TestNoteViewResolvesResourceLinks(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Work", token)
+
+	resID := model.NewID()
+	seedResource(t, e, e.user, resID, "pic.png", "image/png", []byte("PNGBYTES"))
+	noteID := e.createNote(folderID, "With image",
+		"Before ![x](:/"+resID+") after, and a link [dl](:/"+resID+").", token)
+
+	resp, body := e.get("/notes/" + noteID)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("note view status %d", resp.StatusCode)
+	}
+	if !strings.Contains(body, `src="/resources/`+resID+`"`) {
+		t.Errorf("note view did not resolve the resource image:\n%s", body)
+	}
+	if !strings.Contains(body, `href="/resources/`+resID+`"`) {
+		t.Errorf("note view did not resolve the resource link:\n%s", body)
+	}
+	if strings.Contains(body, ":/"+resID) {
+		t.Errorf("raw :/ resource URL leaked into the rendered page:\n%s", body)
 	}
 }
 

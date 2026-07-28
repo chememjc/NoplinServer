@@ -307,6 +307,7 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /notebooks", h.authed(h.handleNotebooks))
 	h.mux.HandleFunc("POST /notebooks", h.authed(h.handleNotebookCreate))
+	h.mux.HandleFunc("GET /notebooks/{jopID}/notes", h.authed(h.handleNotebookNotes))
 
 	h.mux.HandleFunc("POST /notes", h.authed(h.handleNoteCreate))
 	h.mux.HandleFunc("GET /notes/{jopID}", h.authed(h.handleNoteView))
@@ -317,6 +318,9 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /notes/{jopID}/raw", h.authed(h.handleNoteRaw))
 	h.mux.HandleFunc("POST /notes/{jopID}/raw", h.authed(h.handleNoteSaveEncrypted))
 	h.mux.HandleFunc("POST /notes/{jopID}/delete", h.authed(h.handleNoteDelete))
+	// Note attachments: access-scoped resource streaming for the note view
+	// (server-rendered <img> tags) and the client-side E2EE renderer.
+	h.mux.HandleFunc("GET /resources/{resourceID}", h.authed(h.handleResource))
 	h.mux.HandleFunc("POST /notes/{jopID}/publish", h.authed(h.handleNotePublish))
 	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
 
@@ -593,6 +597,11 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 
 // --- rendering -------------------------------------------------------------
 
+// staticAssetVersion is the cache-buster for embedded /static assets,
+// referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
+// embedded static file changes behavior (e.g. render.js).
+const staticAssetVersion = "2"
+
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {
 	Title     string
@@ -611,6 +620,9 @@ type pageData struct {
 	AppName        string
 	LogoVersion    string
 	FaviconVersion string
+	// AssetVersion cache-busts embedded /static asset URLs (see
+	// staticAssetVersion).
+	AssetVersion string
 	// ImportMax is jex.max_import_bytes as a human-readable label, shown on
 	// the import form. A user who only learns the ceiling exists by uploading
 	// past it has already spent the upload.
@@ -709,7 +721,8 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		ImportMax: humanSize(h.cfg.JEX.MaxImportBytes), Sidebar: sidebar,
 		AppName:        h.appName(),
 		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
-		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0")}
+		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
+		AssetVersion:   staticAssetVersion}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

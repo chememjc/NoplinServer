@@ -20,7 +20,7 @@
       <input type="hidden" name="csrf" value="{{.CSRFToken}}">
       <input type="hidden" name="folder" value="{{.Data.SelectedID}}">
       <input type="text" name="title" placeholder="Title" required>
-      <textarea name="body" rows="6" placeholder="Write in Markdown…"></textarea>
+      <textarea name="body" id="new-note-body" rows="6" placeholder="Write in Markdown…"></textarea>
       <button type="submit">Create note</button>
     </form>
   </details>
@@ -147,4 +147,9 @@
 <script src="/static/vendor/e2ee/noplin-e2ee.js" defer></script>
 <script src="/static/vendor/rsa/noplin-rsa.js" defer></script>
 <script src="/static/app-share-e2ee.js" defer></script>
+<script src="/static/vendor/marked/marked.min.js" defer></script>
+<script src="/static/vendor/temml/temml.min.js" defer></script>
+<script src="/static/vendor/highlightjs/highlight.min.js" defer></script>
+<script src="/static/render.js" defer></script>
+<script src="/static/vendor/noplin-editor/noplin-editor.min.js?v={{.AssetVersion}}" defer></script>
 {{end}}

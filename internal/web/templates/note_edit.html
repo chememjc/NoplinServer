@@ -5,9 +5,8 @@
     <label>Title
       <input type="text" name="title" value="{{.Data.Title}}" required>
     </label>
-    <label>Body
-      <textarea name="body" id="editor" rows="20">{{.Data.Body}}</textarea>
-    </label>
+    <label for="editor">Body</label>
+    <textarea name="body" id="editor" rows="20">{{.Data.Body}}</textarea>
     <div class="actions">
       <button type="submit">Save</button>
       <a class="btn" href="/notes/{{.Data.JopID}}">Cancel</a>
@@ -18,5 +17,5 @@
 <script src="/static/vendor/temml/temml.min.js" defer></script>
 <script src="/static/vendor/highlightjs/highlight.min.js" defer></script>
 <script src="/static/render.js" defer></script>
-<script src="/static/vendor/noplin-editor/noplin-editor.min.js" defer></script>
+<script src="/static/vendor/noplin-editor/noplin-editor.min.js?v={{.AssetVersion}}" defer></script>
 {{end}}

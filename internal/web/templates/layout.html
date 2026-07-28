@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{if .Title}}{{.Title}} · {{end}}{{.AppName}}</title>
   <link rel="icon" href="/branding/favicon?v={{.FaviconVersion}}">
-  <link rel="stylesheet" href="/static/site.css">
-  <link rel="stylesheet" href="/static/vendor/noplin-editor/noplin-editor.css">
+  <link rel="stylesheet" href="/static/site.css?v={{.AssetVersion}}">
+  <link rel="stylesheet" href="/static/vendor/noplin-editor/noplin-editor.css?v={{.AssetVersion}}">
   <link rel="stylesheet" href="/css/chroma.css">
   <link rel="stylesheet" href="/static/vendor/temml/Temml-Local.css">
   <link rel="stylesheet" href="/static/vendor/highlightjs/github.min.css">
@@ -35,6 +35,7 @@
   <main{{if .Sidebar}} class="withside"{{end}}>
     {{if .Sidebar}}<div class="split"><aside class="sidebar">{{template "sidebar" .}}</aside><section class="content">{{template "body" .}}</section></div>{{else}}{{template "body" .}}{{end}}
   </main>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={{.AssetVersion}}" defer></script>
+  {{if .Sidebar}}<script src="/static/app-tree.js?v={{.AssetVersion}}" defer></script>{{end}}
 </body>
 </html>

@@ -35,9 +35,13 @@ function touchesLines(state, from, to) {
 // --- URL policy ---------------------------------------------------------------
 
 // Mirrors the server-side cleanURL policy (markdown.go): relative, http(s),
-// and raster data: images only. Anything else renders as no image.
+// and raster data: images only. Joplin resource references (:/32hexid) map to
+// the authenticated same-origin /resources route. Anything else renders as no
+// image.
 function safeImageURL(url) {
   const u = url.trim();
+  const res = /^:\/([0-9a-f]{32})$/.exec(u);
+  if (res) return "/resources/" + res[1];
   if (/^data:image\/(png|jpeg|gif|webp);/i.test(u)) return u;
   if (/^(https?:)?\/\//i.test(u) || /^[^:]*$/.test(u)) return u;
   return null;
@@ -76,8 +80,13 @@ class CodeBlockWidget extends WidgetType {
     });
     return pre;
   }
-  ignoreEvent() {
-    return false;
+  // The widget's own mousedown handler places the caret at the widget's start
+  // (inside the replaced range, so the reveal sticks). Returning true here
+  // stops CodeMirror from also running its own mouse selection against the
+  // DOM the dispatch just mutated, which could land the caret outside the
+  // range and instantly re-collapse the reveal.
+  ignoreEvent(e) {
+    return e.type === "mousedown" || e.type === "click";
   }
 }
 
@@ -111,8 +120,13 @@ class MathWidget extends WidgetType {
     });
     return el;
   }
-  ignoreEvent() {
-    return false;
+  // The widget's own mousedown handler places the caret at the widget's start
+  // (inside the replaced range, so the reveal sticks). Returning true here
+  // stops CodeMirror from also running its own mouse selection against the
+  // DOM the dispatch just mutated, which could land the caret outside the
+  // range and instantly re-collapse the reveal.
+  ignoreEvent(e) {
+    return e.type === "mousedown" || e.type === "click";
   }
 }
 
@@ -139,8 +153,13 @@ class TableWidget extends WidgetType {
     });
     return el;
   }
-  ignoreEvent() {
-    return false;
+  // The widget's own mousedown handler places the caret at the widget's start
+  // (inside the replaced range, so the reveal sticks). Returning true here
+  // stops CodeMirror from also running its own mouse selection against the
+  // DOM the dispatch just mutated, which could land the caret outside the
+  // range and instantly re-collapse the reveal.
+  ignoreEvent(e) {
+    return e.type === "mousedown" || e.type === "click";
   }
 }
 
@@ -174,8 +193,13 @@ class ImageWidget extends WidgetType {
     });
     return wrap;
   }
-  ignoreEvent() {
-    return false;
+  // The widget's own mousedown handler places the caret at the widget's start
+  // (inside the replaced range, so the reveal sticks). Returning true here
+  // stops CodeMirror from also running its own mouse selection against the
+  // DOM the dispatch just mutated, which could land the caret outside the
+  // range and instantly re-collapse the reveal.
+  ignoreEvent(e) {
+    return e.type === "mousedown" || e.type === "click";
   }
 }
 

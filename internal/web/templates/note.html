@@ -42,9 +42,8 @@
         <label>Title
           <input type="text" id="e2ee-title">
         </label>
-        <label>Body (Markdown)
-          <textarea id="e2ee-body" rows="20"></textarea>
-        </label>
+        <label for="e2ee-body">Body (Markdown)</label>
+        <textarea id="e2ee-body" rows="20"></textarea>
         <div class="actions">
           <button type="button" id="e2ee-save">Save (re-encrypt)</button>
           <button type="button" id="e2ee-cancel" class="btn">Cancel</button>
@@ -58,7 +57,7 @@
     <script src="/static/vendor/temml/temml.min.js" defer></script>
     <script src="/static/vendor/highlightjs/highlight.min.js" defer></script>
     <script src="/static/render.js" defer></script>
-    <script src="/static/vendor/noplin-editor/noplin-editor.min.js" defer></script>
+    <script src="/static/vendor/noplin-editor/noplin-editor.min.js?v={{.AssetVersion}}" defer></script>
     <script src="/static/app-e2ee.js" defer></script>
   {{else}}
     <div class="rendered">{{.Data.Body}}</div>

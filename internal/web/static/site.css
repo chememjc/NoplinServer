@@ -7,6 +7,7 @@
   --accent: #2f6fed;
   --accent-ink: #ffffff;
   --danger: #c23b3b;
+  --shared-ink: #1f7a3d;
 }
 
 * { box-sizing: border-box; }
@@ -53,6 +54,12 @@ main.withside { max-width: 1200px; }
   padding: 1.25rem;
 }
 .card.auth { max-width: 360px; margin: 3rem auto; }
+
+/* login/2FA hero branding */
+.auth-hero { max-width: 360px; margin: 3rem auto 0; text-align: center; }
+.auth-hero-logo { display: block; width: 128px; height: 128px; margin: 0 auto; }
+.auth-hero-name { font-size: 2rem; font-weight: 700; margin-top: 0.5rem; color: var(--ink); }
+.auth-hero + .card.auth { margin-top: 1.25rem; }
 
 h1 { margin-top: 0; }
 .muted { color: var(--muted); }
@@ -122,6 +129,16 @@ button:hover, .btn:hover { text-decoration: none; opacity: 0.92; }
 .tree { list-style: none; padding-left: 1rem; margin: 0.25rem 0; }
 .sidebar > .tree { padding-left: 0; }
 .tree a.active { font-weight: 700; }
+.tree li { margin: 0.1rem 0; }
+.tree summary { cursor: pointer; }
+.tree summary::marker { color: var(--muted); font-size: 0.8em; }
+.tree .treelink { color: var(--ink); }
+.tree .treelink.active, .tree a.active { font-weight: 700; }
+.tree .treelink.foreign { color: var(--shared-ink); }
+.treeopen { margin-left: 0.35rem; color: var(--muted); font-size: 0.85em; text-decoration: none; }
+.treenotes a { color: var(--accent); font-size: 0.95em; }
+.ro-badge { color: var(--muted); font-size: 0.8em; }
+.badge-pub-mini { font-size: 0.8em; }
 .notelist { list-style: none; padding: 0; }
 .notelist li { padding: 0.35rem 0; border-bottom: 1px solid var(--line); }
 

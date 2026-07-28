@@ -20,4 +20,29 @@
   if (textarea && window.NoplinEditor) {
     NoplinEditor.attach(textarea, { render: window.NoplinRender || null });
   }
+
+  // Upgrade the new-note textarea on the notebooks page. Attach on first open
+  // of the <details>, not at parse time: CodeMirror mis-measures itself inside
+  // a closed (display:none) details element. attach() already no-ops on a
+  // second call via dataset.npEditor, but keep a local guard too.
+  var newNoteBody = document.getElementById("new-note-body");
+  var newNoteDetails = newNoteBody && newNoteBody.closest("details.newnote");
+  if (newNoteDetails) {
+    var newNoteAttached = false;
+    var attachNewNote = function () {
+      if (newNoteAttached || !window.NoplinEditor) {
+        return;
+      }
+      newNoteAttached = true;
+      NoplinEditor.attach(newNoteBody, { render: window.NoplinRender || null });
+    };
+    if (newNoteDetails.open) {
+      attachNewNote();
+    }
+    newNoteDetails.addEventListener("toggle", function () {
+      if (newNoteDetails.open) {
+        attachNewNote();
+      }
+    });
+  }
 })();

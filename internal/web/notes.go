@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"html/template"
 	"net/http"
@@ -19,6 +20,23 @@ type folderNode struct {
 	Title    string
 	ParentID string
 	Children []*folderNode
+	// Owned is true when this folder row belongs to the viewing user (a
+	// non-owned row is an incoming folder-share grant).
+	Owned bool
+	// ReadOnly marks a non-owned folder reached through a share the viewer
+	// cannot write to. ShowRO renders the "(RO)" badge — set only on the
+	// share's root so the badge isn't repeated on every descendant.
+	ReadOnly bool
+	ShowRO   bool
+	// Open pre-expands this node's <details> server-side (the chain from a
+	// selected folder up to its root).
+	Open    bool
+	ShareID string
+	// Notes is this folder's note list when it was rendered server-side;
+	// NotesLoaded distinguishes "loaded and empty" from "not loaded yet"
+	// (the sidebar JS lazy-loads the latter).
+	Notes       []noteRef
+	NotesLoaded bool
 }
 
 // noteRef is a note entry in a notebook's note list.
@@ -44,7 +62,8 @@ func (h *Handler) loadFolders(ctx context.Context, userID string) ([]*folderNode
 				title = doc.Title
 			}
 		}
-		nodes = append(nodes, &folderNode{JopID: m.JopID, Title: title, ParentID: m.JopParentID})
+		nodes = append(nodes, &folderNode{JopID: m.JopID, Title: title, ParentID: m.JopParentID,
+			Owned: m.UserID == userID, ShareID: m.JopShareID})
 	}
 	sort.Slice(nodes, func(i, j int) bool {
 		return strings.ToLower(nodes[i].Title) < strings.ToLower(nodes[j].Title)
@@ -53,13 +72,13 @@ func (h *Handler) loadFolders(ctx context.Context, userID string) ([]*folderNode
 }
 
 // buildTree assembles a parent/child forest from flat folder nodes. Folders
-// whose parent is missing (or empty) become roots.
-func buildTree(nodes []*folderNode) []*folderNode {
-	byID := make(map[string]*folderNode, len(nodes))
+// whose parent is missing (or empty) become roots. The byID index covers
+// every node, roots and descendants alike.
+func buildTree(nodes []*folderNode) (roots []*folderNode, byID map[string]*folderNode) {
+	byID = make(map[string]*folderNode, len(nodes))
 	for _, n := range nodes {
 		byID[n.JopID] = n
 	}
-	var roots []*folderNode
 	for _, n := range nodes {
 		if parent, ok := byID[n.ParentID]; ok && n.ParentID != "" {
 			parent.Children = append(parent.Children, n)
@@ -67,20 +86,72 @@ func buildTree(nodes []*folderNode) []*folderNode {
 			roots = append(roots, n)
 		}
 	}
-	return roots
+	return roots, byID
+}
+
+// readOnlyShares maps share id -> read-only for every folder share the user
+// has accepted. One ShareUsersByUser query; deliberately not the heavier
+// service.Shares.IncomingInvitations (which does per-row folder lookups).
+func (h *Handler) readOnlyShares(ctx context.Context, userID string) (map[string]bool, error) {
+	sus, err := h.st.Read().ShareUsersByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	ro := make(map[string]bool, len(sus))
+	for _, su := range sus {
+		if su.Status == model.ShareAccepted {
+			ro[su.ShareID] = !su.CanWrite
+		}
+	}
+	return ro, nil
+}
+
+// buildSidebarTree loads the viewer's folder forest and annotates share
+// state: non-owned folders reached via a read-only share get ReadOnly, and
+// their roots get the visible "(RO)" badge.
+func (h *Handler) buildSidebarTree(ctx context.Context, userID string) ([]*folderNode, map[string]*folderNode, error) {
+	folders, err := h.loadFolders(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	roots, byID := buildTree(folders)
+	roMap, err := h.readOnlyShares(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, n := range folders {
+		n.ReadOnly = !n.Owned && n.ShareID != "" && roMap[n.ShareID]
+	}
+	for _, r := range roots {
+		if !r.Owned && r.ReadOnly {
+			r.ShowRO = true
+		}
+	}
+	return roots, byID, nil
+}
+
+// markOpenChain pre-expands the selected folder and every ancestor so the
+// server-rendered tree already shows the current location. The visited set
+// guards against parent cycles (buildTree does not reject them).
+func markOpenChain(byID map[string]*folderNode, selected string) {
+	visited := make(map[string]bool)
+	for n := byID[selected]; n != nil && !visited[n.JopID]; n = byID[n.ParentID] {
+		visited[n.JopID] = true
+		n.Open = true
+	}
 }
 
 // notesInFolder lists notes whose parent is folderJopID, with titles.
 func (h *Handler) notesInFolder(ctx context.Context, userID, folderJopID string) ([]noteRef, error) {
-	metas, err := h.st.Read().ItemMetasByJopType(ctx, userID, model.JopNote)
+	metas, err := h.st.Read().ItemMetasByJopParent(ctx, userID, folderJopID)
 	if err != nil {
 		return nil, err
 	}
 	var refs []noteRef
 	for i := range metas {
 		m := &metas[i]
-		if m.JopParentID != folderJopID {
-			continue
+		if m.JopType != model.JopNote {
+			continue // the parent query also returns sub-folders
 		}
 		title := m.JopID
 		if it, err := h.st.Read().ItemByName(ctx, userID, m.Name); err == nil && it != nil {
@@ -103,6 +174,42 @@ func (h *Handler) notesInFolder(ctx context.Context, userID, folderJopID string)
 		return strings.ToLower(refs[i].Title) < strings.ToLower(refs[j].Title)
 	})
 	return refs, nil
+}
+
+// handleNotebookNotes (GET /notebooks/{jopID}/notes) returns one notebook's
+// note list as JSON for the sidebar tree's lazy expansion. Identity comes
+// only from the session (h.authed); the folder lookup is access-scoped by
+// user.ID, and a folder the caller cannot access answers exactly like one
+// that does not exist.
+func (h *Handler) handleNotebookNotes(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if it == nil || it.JopType != model.JopFolder {
+		http.NotFound(w, r)
+		return
+	}
+	notes, err := h.notesInFolder(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	type noteJSON struct {
+		ID        string `json:"id"`
+		Title     string `json:"title"`
+		Published bool   `json:"published"`
+	}
+	// Non-nil slice: an empty folder serializes as [], never null.
+	out := make([]noteJSON, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, noteJSON{ID: n.JopID, Title: n.Title, Published: n.Published})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"notes": out})
 }
 
 // folderShareView is a root notebook plus its (optional) folder-share state,
@@ -133,28 +240,42 @@ type notebooksData struct {
 // sidebarData drives the persistent notebooks sidebar rendered by
 // templates/foldertree.html's "sidebar" block on every note-centric page.
 type sidebarData struct {
-	Tree       []*folderNode
-	SelectedID string
+	Tree           []*folderNode
+	SelectedID     string
+	SelectedNoteID string
 }
 
-// sidebarFor loads the folder tree for the sidebar. On error it logs and
-// returns nil so the page still renders (without a sidebar) instead of 500ing.
-func (h *Handler) sidebarFor(ctx context.Context, userID, selected string) *sidebarData {
-	folders, err := h.loadFolders(ctx, userID)
+// sidebarFor loads the folder tree for the sidebar, pre-expands the chain to
+// the selected folder and pre-renders that folder's notes (every other
+// folder's notes load lazily via GET /notebooks/{jopID}/notes). On error it
+// logs and returns nil so the page still renders (without a sidebar) instead
+// of 500ing.
+func (h *Handler) sidebarFor(ctx context.Context, userID, selectedFolder, selectedNote string) *sidebarData {
+	roots, byID, err := h.buildSidebarTree(ctx, userID)
 	if err != nil {
 		h.log.Error("web: sidebar folder load failed", "userID", userID, "err", err)
 		return nil
 	}
-	return &sidebarData{Tree: buildTree(folders), SelectedID: selected}
+	markOpenChain(byID, selectedFolder)
+	if n := byID[selectedFolder]; n != nil {
+		notes, err := h.notesInFolder(ctx, userID, selectedFolder)
+		if err != nil {
+			// Leave the folder unloaded: the sidebar JS can retry lazily.
+			h.log.Error("web: sidebar notes load failed", "userID", userID, "folder", selectedFolder, "err", err)
+		} else {
+			n.Notes, n.NotesLoaded = notes, true
+		}
+	}
+	return &sidebarData{Tree: roots, SelectedID: selectedFolder, SelectedNoteID: selectedNote}
 }
 
 func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
-	folders, err := h.loadFolders(r.Context(), user.ID)
+	tree, byID, err := h.buildSidebarTree(r.Context(), user.ID)
 	if err != nil {
 		h.serverError(w, r, err)
 		return
 	}
-	data := notebooksData{Tree: buildTree(folders)}
+	data := notebooksData{Tree: tree}
 
 	// Folder-share status for each root notebook (only roots can be shared).
 	for _, root := range data.Tree {
@@ -184,12 +305,9 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 	data.SharingOpen = r.URL.Query().Get("sharing") == "1"
 
 	if sel := r.URL.Query().Get("folder"); sel != "" {
-		for _, f := range folders {
-			if f.JopID == sel {
-				data.SelectedID = f.JopID
-				data.SelectedTitle = f.Title
-				break
-			}
+		if f, ok := byID[sel]; ok {
+			data.SelectedID = f.JopID
+			data.SelectedTitle = f.Title
 		}
 		if data.SelectedID != "" {
 			notes, err := h.notesInFolder(r.Context(), user.ID, data.SelectedID)
@@ -198,8 +316,12 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 				return
 			}
 			data.Notes = notes
+			// Reuse the fetched list for the sidebar's copy of this folder.
+			node := byID[data.SelectedID]
+			node.Notes, node.NotesLoaded = notes, true
 		}
 	}
+	markOpenChain(byID, data.SelectedID)
 	sidebar := &sidebarData{Tree: data.Tree, SelectedID: data.SelectedID}
 	h.renderWithSidebar(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, sidebar, data)
 }
@@ -251,7 +373,7 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		}
 	}
 
-	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID)
+	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID, jopID)
 	if it.JopEncryptionApplied {
 		h.renderWithSidebar(w, r, http.StatusOK, "note.html", "Note", user, sess, sidebar, data)
 		return
@@ -262,7 +384,9 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		return
 	}
 	data.Title = doc.Title
-	data.Body = h.renderMarkdown(doc.Body)
+	// Resolve Joplin `:/<resourceId>` attachment links to the authed
+	// access-scoped streaming route so embedded images render inline.
+	data.Body = h.renderMarkdownWithResources(doc.Body, func(id string) string { return "/resources/" + id })
 	h.renderWithSidebar(w, r, http.StatusOK, "note.html", data.Title, user, sess, sidebar, data)
 }
 
@@ -293,7 +417,7 @@ func (h *Handler) handleNoteEdit(w http.ResponseWriter, r *http.Request, user *m
 		h.serverError(w, r, err)
 		return
 	}
-	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID)
+	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID, jopID)
 	h.renderWithSidebar(w, r, http.StatusOK, "note_edit.html", "Edit note", user, sess, sidebar,
 		noteEditData{JopID: jopID, Title: doc.Title, Body: doc.Body, FolderID: it.JopParentID})
 }

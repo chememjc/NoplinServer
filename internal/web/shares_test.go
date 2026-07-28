@@ -13,6 +13,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/serial"
 )
 
 // createNote posts a new note into folderID and returns its jop id.
@@ -396,6 +397,120 @@ func TestFolderShareInviteAndAccept(t *testing.T) {
 	su, _ := e.st.Read().ShareUserByID(context.Background(), suID)
 	if su == nil || su.Status != model.ShareAccepted {
 		t.Fatalf("invitation not accepted: %+v", su)
+	}
+}
+
+// shareFolderWithAccepted shares folderID, invites email (read-only unless
+// canWrite), has the recipient accept, and returns a logged-in env for the
+// recipient's browser.
+func (e *testEnv) shareFolderWithAccepted(folderID, email, pass, ownerCSRF string, canWrite bool) *testEnv {
+	e.t.Helper()
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {ownerCSRF}})
+	if resp.StatusCode != http.StatusSeeOther {
+		e.t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		e.t.Fatalf("folder share not created: %v", err)
+	}
+
+	// Mimic the Joplin client's post-share step: stamp share_id onto the
+	// folder and its contents (the server fans out user_items grants from
+	// jop_share_id when the recipient accepts).
+	ctx := context.Background()
+	stamp := func(jopID string) {
+		e.t.Helper()
+		it, err := e.st.Read().ItemByJopID(ctx, e.userID, jopID)
+		if err != nil || it == nil {
+			e.t.Fatalf("stamp %s: item not found: %v", jopID, err)
+		}
+		doc, err := serial.ParseDoc(it.Content)
+		if err != nil {
+			e.t.Fatalf("stamp %s: parse: %v", jopID, err)
+		}
+		doc.SetProp("share_id", share.ID)
+		if _, err := e.items.Save(ctx, e.user, jopID+".md", doc.Bytes(), ""); err != nil {
+			e.t.Fatalf("stamp %s: save: %v", jopID, err)
+		}
+	}
+	stamp(folderID)
+	metas, err := e.st.Read().ItemMetasByJopParent(ctx, e.userID, folderID)
+	if err != nil {
+		e.t.Fatalf("list folder contents: %v", err)
+	}
+	for i := range metas {
+		stamp(metas[i].JopID)
+	}
+
+	form := url.Values{"csrf": {ownerCSRF}, "email": {email}}
+	if canWrite {
+		form.Set("can_write", "1")
+	}
+	resp = e.postForm("/shares/"+share.ID+"/invite", form)
+	if resp.StatusCode != http.StatusSeeOther {
+		e.t.Fatalf("invite status %d", resp.StatusCode)
+	}
+
+	recip, err := e.st.Read().UserByEmail(context.Background(), email)
+	if err != nil || recip == nil {
+		e.t.Fatalf("recipient %s not found: %v", email, err)
+	}
+	invs, err := e.shares.IncomingInvitations(context.Background(), recip)
+	if err != nil || len(invs) != 1 {
+		e.t.Fatalf("expected 1 incoming invitation, got %d (%v)", len(invs), err)
+	}
+	e2 := &testEnv{t: e.t, srv: e.srv, st: e.st, items: e.items, shares: e.shares,
+		client: e.freshClient(), userID: recip.ID, user: recip, handler: e.handler}
+	e2.login(email, pass)
+	resp = e2.postForm("/share_users/"+invs[0].ShareUser.ID+"/accept", url.Values{"csrf": {e2.csrf()}})
+	if resp.StatusCode != http.StatusSeeOther {
+		e.t.Fatalf("accept status %d", resp.StatusCode)
+	}
+	return e2
+}
+
+// TestSidebarReadOnlyShareBadge: a folder shared to B without write access
+// shows up in B's sidebar with the foreign (shared-in) styling and the (RO)
+// badge; the owner's own sidebar shows neither marker.
+func TestSidebarReadOnlyShareBadge(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("TeamRO", token)
+	e2 := e.shareFolderWithAccepted(folderID, adminEmail, adminPass, token, false)
+
+	_, body := e2.get("/notebooks")
+	if !strings.Contains(body, `<span class="treelink foreign">TeamRO</span>`) {
+		t.Fatalf("recipient sidebar missing foreign shared-folder styling:\n%s", body)
+	}
+	if !strings.Contains(body, `<span class="ro-badge" title="Read-only share">(RO)</span>`) {
+		t.Fatalf("recipient sidebar missing (RO) badge:\n%s", body)
+	}
+
+	_, body = e.get("/notebooks")
+	if strings.Contains(body, "treelink foreign") {
+		t.Fatalf("owner sidebar must not mark own folder foreign:\n%s", body)
+	}
+	if strings.Contains(body, "ro-badge") {
+		t.Fatalf("owner sidebar must not show the (RO) badge:\n%s", body)
+	}
+}
+
+// TestSidebarReadWriteShareNoROBadge: a read/write share is still foreign in
+// the recipient's sidebar but carries no (RO) badge.
+func TestSidebarReadWriteShareNoROBadge(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("TeamRW", token)
+	e2 := e.shareFolderWithAccepted(folderID, adminEmail, adminPass, token, true)
+
+	_, body := e2.get("/notebooks")
+	if !strings.Contains(body, `<span class="treelink foreign">TeamRW</span>`) {
+		t.Fatalf("recipient sidebar missing foreign shared-folder styling:\n%s", body)
+	}
+	if strings.Contains(body, "ro-badge") {
+		t.Fatalf("read/write share must not show the (RO) badge:\n%s", body)
 	}
 }
 
