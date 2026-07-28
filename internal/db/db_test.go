@@ -36,3 +36,47 @@ func TestOpenMigrateIdempotent(t *testing.T) {
 		t.Errorf("journal_mode = %q err=%v, want wal", mode, err)
 	}
 }
+
+// TestPending: on a fresh database every migration is pending (without the
+// bootstrap table existing); after Migrate none are; forgetting an applied
+// version makes exactly that migration pending again.
+func TestPending(t *testing.T) {
+	d, err := OpenSQLite(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+
+	all, err := loadMigrations(d.Dialect.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := d.Pending(ctx)
+	if err != nil {
+		t.Fatalf("Pending on fresh db: %v", err)
+	}
+	if len(names) != len(all) || len(all) == 0 {
+		t.Fatalf("fresh db: %d pending, want all %d", len(names), len(all))
+	}
+
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if names, err = d.Pending(ctx); err != nil || len(names) != 0 {
+		t.Fatalf("after Migrate: pending = %v err=%v, want none", names, err)
+	}
+
+	last := all[len(all)-1]
+	if _, err := d.Writer.ExecContext(ctx,
+		`DELETE FROM schema_migrations WHERE version = ?`, last.version); err != nil {
+		t.Fatal(err)
+	}
+	names, err = d.Pending(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names[0] != last.name {
+		t.Fatalf("pending = %v, want [%s]", names, last.name)
+	}
+}

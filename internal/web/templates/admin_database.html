@@ -7,8 +7,16 @@
   <p><strong>Schema version:</strong> {{.Data.SchemaVersion}}</p>
   <form class="inline" method="post" action="/admin/database/migrate">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <button type="submit">Run pending migrations</button>
+    {{if .Data.PendingMigrations}}
+    <button type="submit">Run pending migrations ({{len .Data.PendingMigrations}})</button>
+    {{else}}
+    <button type="submit" disabled>Run pending migrations</button>
+    <span class="muted">No pending migrations</span>
+    {{end}}
   </form>
+  {{if .Data.PendingMigrations}}
+  <p class="muted">Pending: {{range $i, $n := .Data.PendingMigrations}}{{if $i}}, {{end}}{{$n}}{{end}}</p>
+  {{end}}
 </div>
 
 {{if .Data.Tables}}

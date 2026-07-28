@@ -214,6 +214,7 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	auth := service.NewAuth(st, cfg.SessionTTL())
 	items := service.NewItems(st, 0)
 	shares := service.NewShares(st)
+	shares.SetItems(items) // server-side share stamping, as production wires it
 	twoFA := newTestTwoFA(t, st)
 	sender := &captureSender{}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

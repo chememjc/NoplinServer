@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +27,14 @@ import (
 // `joplin` CLI used by this harness has no share commands of its own (its
 // sharing support is wired for Joplin Cloud's own flow), so these tests
 // drive the /api/shares and /api/share_users endpoints directly over HTTP
-// as userA/userB, and simulate the client's share_id cascade step with a
-// direct write to the server's SQLite database — see
-// simulateShareIDCascade below for exactly what that does and why it's
-// sufficient (and faithful) without needing a full client re-implementation.
+// as userA/userB. The server now performs the client's share_id cascade
+// step ITSELF at share creation (internal/service/sharestamp.go, wired via
+// Shares.SetItems): POST /api/shares stamps the folder subtree and its
+// referenced resources server-side, so by the time the recipient accepts,
+// Shares.Respond's synchronous grantShareItems sees items already carrying
+// items.jop_share_id — no client (or simulated client) stamping needed.
+// The content the tests share is created and synced by the real CLI BEFORE
+// the share is created, so the items exist when the server stamps them.
 
 // shareJSON mirrors internal/api/shares.go's shareJSON wire type.
 type shareJSON struct {
@@ -121,53 +126,6 @@ func findItemByTitle(t *testing.T, d *db.DB, userID string, jopType int, titleSu
 		t.Fatalf("find item titled %q (user=%s type=%d): %v", titleSubstring, userID, jopType, err)
 	}
 	return row
-}
-
-// simulateShareIDCascade simulates what a real Joplin desktop client does
-// immediately after creating a folder share: it stamps share_id onto every
-// item in the shared folder (the folder itself and every note/resource in
-// it) and re-uploads them, which is what makes those items visible to
-// Shares.Respond's synchronous accept-time grant (it only grants access to
-// items that already carry items.jop_share_id = shareID at the moment the
-// invitee accepts - see internal/service/shares.go's grantShareItems, which
-// reads via ItemMetasByShareID directly against the live items table).
-//
-// Since this test drives the share API directly instead of a real client,
-// it performs the equivalent of that re-upload with two direct writes per
-// item against the server's SQLite database:
-//
-//  1. UPDATE items SET jop_share_id = <shareID> WHERE id = <item>
-//     This is the actual state change a client's re-upload would produce.
-//     grantShareItems (called synchronously from the accept endpoint) reads
-//     this column directly, so this write alone is enough for acceptance to
-//     grant userB access with no reconciler wait.
-//
-//  2. INSERT INTO changes (..., type=ChangeUpdate, previous_share_id=”, ...)
-//     attributed to the owner. A real client re-upload goes through
-//     Items.Save, which records exactly this kind of change row (and nudges
-//     the reconciler) as a side effect of the content PUT. This bypass
-//     doesn't affect the accept-time grant (which never reads the changes
-//     table), but it keeps the owner's own delta/change history consistent
-//     with the mutation, and gives the reconciler's periodic
-//     checkForMissingUserItems repair pass and ChangesAfterGlobal walk a
-//     row to see, exactly as they would after a real client write.
-func simulateShareIDCascade(t *testing.T, d *db.DB, ownerID, shareID string, items ...itemRow) {
-	t.Helper()
-	ctx := context.Background()
-	now := time.Now().UnixMilli()
-	for _, it := range items {
-		if _, err := d.Writer.ExecContext(ctx,
-			`UPDATE items SET jop_share_id = ?, updated_time = ? WHERE id = ?`,
-			shareID, now, it.ID); err != nil {
-			t.Fatalf("cascade jop_share_id onto item %s (%s): %v", it.ID, it.Name, err)
-		}
-		if _, err := d.Writer.ExecContext(ctx,
-			`INSERT INTO changes (id, user_id, item_id, item_name, type, previous_share_id, created_time)
-			 VALUES (?,?,?,?,?,?,?)`,
-			model.NewID(), ownerID, it.ID, it.Name, model.ChangeUpdate, "", now); err != nil {
-			t.Fatalf("record cascade change row for item %s (%s): %v", it.ID, it.Name, err)
-		}
-	}
 }
 
 // findIncomingInvitation polls GET /api/share_users as the recipient
@@ -271,10 +229,10 @@ func findItemByName(t *testing.T, d *db.DB, userID, name string) itemRow {
 
 // syncAndAssertVisible runs exactly one sync on c and asserts notebook/note
 // both show up with the given body. It is deliberately not a retry/poll
-// loop: accepting an invitation grants access synchronously (see
-// simulateShareIDCascade's doc comment - Shares.Respond's grantShareItems
-// runs inside the accept call itself, reading items.jop_share_id directly),
-// so a freshly-accepted recipient's very next sync is expected to see the
+// loop: accepting an invitation grants access synchronously (Shares.Respond's
+// grantShareItems runs inside the accept call itself, reading the
+// items.jop_share_id column the server stamped at share creation), so a
+// freshly-accepted recipient's very next sync is expected to see the
 // shared items on the first attempt. Retrying here would also be
 // counterproductive: the server's login rate limiter (internal/api/limiter.go)
 // caps POST /api/sessions to 10 attempts per IP per 15 minutes, and every
@@ -323,10 +281,10 @@ func TestFolderShareTwoUsers(t *testing.T) {
 
 	sessionA := apiSession(t, h, "sharer-a@test.local", passwordA)
 
-	// Step 4: userA creates the folder share, then simulates the client's
-	// share_id cascade onto the folder and its note (see
-	// simulateShareIDCascade's doc comment for exactly what a real client
-	// would have done here and why this substitutes for it faithfully).
+	// Step 4: userA creates the folder share. The SERVER performs the
+	// share_id cascade onto the folder and its note itself at share creation
+	// (internal/service/sharestamp.go); the notebook and note were created
+	// and synced by the real CLI in step 2, so they exist to be stamped.
 	status, body := apiCall(t, h, sessionA, "POST", "/api/shares", map[string]any{"folder_id": folder.JopID})
 	if status != 200 {
 		t.Fatalf("POST /api/shares: %d %s", status, body)
@@ -338,7 +296,6 @@ func TestFolderShareTwoUsers(t *testing.T) {
 	if share.Type != model.ShareFolder {
 		t.Fatalf("expected folder share type %d, got %d", model.ShareFolder, share.Type)
 	}
-	simulateShareIDCascade(t, d, userAID, share.ID, folder, note)
 
 	// Step 5: userA invites userB, read-write.
 	status, body = apiCall(t, h, sessionA, "POST", "/api/shares/"+share.ID+"/users",
@@ -392,13 +349,14 @@ func TestFolderShareTwoUsers(t *testing.T) {
 	// already-authenticated sessionA).
 	mustRun(t, b, "use", "Shared")
 	mustRun(t, b, "set", "Shared Note 1", "body", "edited by userB")
-	mustSync(t, b, "userB push edit")
+	syncOut := mustSync(t, b, "userB push edit")
 	status, body = apiCallRaw(t, h, sessionA, "GET", "/api/items/root:/"+note.JopID+".md:/content", nil)
 	if status != 200 {
 		t.Fatalf("GET note content as userA after userB's edit: %d %s", status, body)
 	}
 	if !strings.Contains(string(body), "edited by userB") {
-		t.Fatalf("userA did not converge to userB's edit; server-side content:\n%s", body)
+		srvLog, _ := os.ReadFile(h.StderrPath)
+		t.Fatalf("userA did not converge to userB's edit; server-side content:\n%s\n--- userB sync output:\n%s\n--- server log:\n%s", body, syncOut, srvLog)
 	}
 
 	// Step 9: read-only share of a second notebook. Its folder + note are
@@ -423,7 +381,8 @@ func TestFolderShareTwoUsers(t *testing.T) {
 	if err := json.Unmarshal(body, &share2); err != nil {
 		t.Fatalf("decode RO share: %v\n%s", err, body)
 	}
-	simulateShareIDCascade(t, d, userAID, share2.ID, folder2, note2)
+	// As in step 4, the server stamps share_id onto folder2 + note2 itself
+	// when the share is created; both were uploaded before the POST above.
 
 	status, body = apiCall(t, h, sessionA, "POST", "/api/shares/"+share2.ID+"/users",
 		map[string]any{"email": "sharer-b@test.local", "can_write": false})

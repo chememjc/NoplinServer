@@ -13,7 +13,6 @@ import (
 
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/model"
-	"curtisanalytical.com/noplin/internal/serial"
 )
 
 // createNote posts a new note into folderID and returns its jop id.
@@ -414,33 +413,10 @@ func (e *testEnv) shareFolderWithAccepted(folderID, email, pass, ownerCSRF strin
 		e.t.Fatalf("folder share not created: %v", err)
 	}
 
-	// Mimic the Joplin client's post-share step: stamp share_id onto the
-	// folder and its contents (the server fans out user_items grants from
-	// jop_share_id when the recipient accepts).
-	ctx := context.Background()
-	stamp := func(jopID string) {
-		e.t.Helper()
-		it, err := e.st.Read().ItemByJopID(ctx, e.userID, jopID)
-		if err != nil || it == nil {
-			e.t.Fatalf("stamp %s: item not found: %v", jopID, err)
-		}
-		doc, err := serial.ParseDoc(it.Content)
-		if err != nil {
-			e.t.Fatalf("stamp %s: parse: %v", jopID, err)
-		}
-		doc.SetProp("share_id", share.ID)
-		if _, err := e.items.Save(ctx, e.user, jopID+".md", doc.Bytes(), ""); err != nil {
-			e.t.Fatalf("stamp %s: save: %v", jopID, err)
-		}
-	}
-	stamp(folderID)
-	metas, err := e.st.Read().ItemMetasByJopParent(ctx, e.userID, folderID)
-	if err != nil {
-		e.t.Fatalf("list folder contents: %v", err)
-	}
-	for i := range metas {
-		stamp(metas[i].JopID)
-	}
+	// No client-side stamping simulation here: the server itself stamps
+	// share_id onto the folder subtree when the share is created (see
+	// internal/service/sharestamp.go), so accepting the invitation grants the
+	// recipient access with no desktop client in the loop.
 
 	form := url.Values{"csrf": {ownerCSRF}, "email": {email}}
 	if canWrite {

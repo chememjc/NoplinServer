@@ -121,6 +121,41 @@ func schemaMigrationsDDL(dialectName string) string {
 	}
 }
 
+// Pending reports the file names of migrations for d.Dialect that have not
+// been applied yet, in the order Migrate would run them. It performs no
+// writes: if the schema_migrations bootstrap table does not exist yet (a
+// fresh database), every migration is pending.
+func (d *DB) Pending(ctx context.Context) ([]string, error) {
+	ms, err := loadMigrations(d.Dialect.Name())
+	if err != nil {
+		return nil, err
+	}
+	applied := map[int]bool{}
+	rows, err := d.Reader.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var v int
+			if err := rows.Scan(&v); err != nil {
+				return nil, err
+			}
+			applied[v] = true
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	// A query error here means the bootstrap table is missing (Migrate has
+	// never run), so nothing is applied and all migrations are pending.
+	var names []string
+	for _, m := range ms {
+		if !applied[m.version] {
+			names = append(names, m.name)
+		}
+	}
+	return names, nil
+}
+
 // Migrate applies all pending migrations for d.Dialect, each in its own
 // transaction.
 func (d *DB) Migrate(ctx context.Context) error {

@@ -24,13 +24,20 @@ const bcryptCost = 12
 // access rows those operations imply (the reconciler handles the rest as items
 // change over time).
 type Shares struct {
-	st  store.Store
-	now func() int64
+	st    store.Store
+	now   func() int64
+	items *Items
 }
 
 func NewShares(st store.Store) *Shares {
 	return &Shares{st: st, now: func() int64 { return time.Now().UnixMilli() }}
 }
+
+// SetItems wires the Items service so share create/delete can stamp/unstamp
+// jop_share_id on the folder subtree server-side (the step a desktop client
+// performs in the real protocol). Without it, folder shares only become
+// visible to recipients once a real client syncs and stamps the items.
+func (s *Shares) SetItems(items *Items) { s.items = items }
 
 // ShareUserView pairs a membership with its recipient's email for API output.
 type ShareUserView struct {
@@ -113,6 +120,16 @@ func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folde
 	if err != nil {
 		return nil, err
 	}
+	// Perform the client's stamping step ourselves so a web-only share is
+	// self-sufficient. Runs on the idempotent re-share path too: stamping
+	// skips items already carrying the id, so re-sharing repairs a partial
+	// earlier run. The share row exists either way; a stamping error is
+	// surfaced so the caller can retry (by re-sharing).
+	if s.items != nil {
+		if err := s.items.StampFolderShare(ctx, owner, folderJopID, out.ID); err != nil {
+			return out, fmt.Errorf("share created, but stamping its items failed (re-share to retry): %w", err)
+		}
+	}
 	return out, nil
 }
 
@@ -188,7 +205,8 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 // it just deletes the row.
 func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID string) error {
 	now := s.now()
-	return s.st.WriteTx(ctx, func(q store.Q) error {
+	var wasFolderShare bool
+	err := s.st.WriteTx(ctx, func(q store.Q) error {
 		share, err := q.ShareByID(ctx, shareID)
 		if err != nil {
 			return err
@@ -199,6 +217,7 @@ func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID str
 		if share.OwnerID != owner.ID {
 			return fmt.Errorf("%w: not the share owner", ErrForbidden)
 		}
+		wasFolderShare = share.Type == model.ShareFolder
 		if share.Type == model.ShareFolder {
 			accepted, err := q.AcceptedShareUserIDs(ctx, share.ID)
 			if err != nil {
@@ -221,6 +240,20 @@ func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID str
 		}
 		return q.DeleteShare(ctx, share.ID)
 	})
+	if err != nil {
+		return err
+	}
+	// Mirror the stamping done at share creation: clear share_id from the
+	// items so their serialized form matches what a client-driven unshare
+	// would produce. Access revocation already happened above (and the
+	// reconciler's deleted-share branch would collapse any stragglers), so a
+	// failure here degrades cosmetics, not access control — but surface it.
+	if wasFolderShare && s.items != nil {
+		if err := s.items.UnstampShare(ctx, shareID); err != nil {
+			return fmt.Errorf("share removed, but clearing item stamps failed: %w", err)
+		}
+	}
+	return nil
 }
 
 // AddRecipient invites a user (by email) to a folder share. Owner-only; the

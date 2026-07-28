@@ -163,10 +163,14 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 	}
 
 	now := s.now()
+	var prevShareID string
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
 		existing, err := q.ItemMetaByNameLocked(ctx, user.ID, name)
 		if err != nil {
 			return err
+		}
+		if existing != nil {
+			prevShareID = existing.JopShareID
 		}
 		if cas {
 			// Optimistic-concurrency check under the row lock: the item must
@@ -283,7 +287,10 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 	if err != nil {
 		return nil, err
 	}
-	if s.nudge != nil && (it.JopShareID != "") {
+	// Nudge on leaving a share too (prevShareID set, new id empty): the
+	// reconciler must promptly revoke the old audience's access rows, not
+	// wait for the next tick.
+	if s.nudge != nil && (it.JopShareID != "" || prevShareID != "") {
 		s.notifyShareSync()
 	}
 	return it, nil

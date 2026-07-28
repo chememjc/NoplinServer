@@ -76,8 +76,13 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, user 
 	writeJSON(w, http.StatusOK, toShareJSON(share))
 }
 
-// handleSharesList: GET /api/shares. Lists the requester's owned shares, each
-// carrying the owner as its user object.
+// handleSharesList: GET /api/shares. Lists the requester's owned shares plus
+// the folder shares they participate in (accepted memberships), each share
+// carrying its OWNER as the user object. The participated half is
+// load-bearing wire compatibility: the client's share-consistency check
+// treats a local shared folder whose share is absent from this list as
+// orphaned and "leaves" it — deleting the folder locally AND remotely. Real
+// Joplin Server returns owned + participated; so must we.
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request, user *model.User) {
 	shares, err := s.shares.SharesFor(r.Context(), user)
 	if err != nil {
@@ -89,6 +94,19 @@ func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request, user *
 	for i := range shares {
 		sj := toShareJSON(&shares[i])
 		sj.User = owner
+		items = append(items, sj)
+	}
+	invites, err := s.shares.IncomingInvitations(r.Context(), user)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	for i := range invites {
+		if invites[i].ShareUser.Status != model.ShareAccepted {
+			continue
+		}
+		sj := toShareJSON(&invites[i].Share)
+		sj.User = &userJSON{ID: invites[i].Share.OwnerID, Email: invites[i].OwnerEmail}
 		items = append(items, sj)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "has_more": false})

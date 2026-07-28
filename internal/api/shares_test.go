@@ -8,6 +8,7 @@ import (
 
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // shareRespJSON mirrors shareJSON, the wire type toShareJSON produces.
@@ -176,5 +177,121 @@ func TestUserPublicKey(t *testing.T) {
 	status, _, _ := e.request(t, "GET", "/api/users/nobody@nowhere.invalid/public_key", "", nil, nil)
 	if status != 404 {
 		t.Fatalf("unknown email status = %d, want 404", status)
+	}
+}
+
+// TestSharesListIncludesParticipated pins the participated half of
+// GET /api/shares: real clients run a share-consistency check that treats a
+// local shared folder whose share is missing from this list as orphaned and
+// "leaves" it — deleting the folder locally AND remotely. The list must
+// therefore contain, besides the requester's owned shares, every folder share
+// the requester has ACCEPTED (with the share's owner as its user object), and
+// must not contain merely-invited (waiting) ones.
+func TestSharesListIncludesParticipated(t *testing.T) {
+	e := newTestEnv(t)
+
+	// Owner (the env's default user) shares a folder.
+	folderID := strings.Repeat("a2", 16)
+	if status, body, _ := e.request(t, "PUT", "/api/items/root:/"+folderID+".md:/content",
+		"application/octet-stream", serializedFolder(folderID, "Team", time.Now()), nil); status != 200 {
+		t.Fatalf("create folder: %d %s", status, body)
+	}
+	var share shareRespJSON
+	if status := e.requestJSON(t, "POST", "/api/shares",
+		map[string]string{"folder_id": folderID}, &share); status != 200 {
+		t.Fatalf("share create status %d", status)
+	}
+
+	// Second account, logged in over the same API.
+	hash, _ := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)
+	now := time.Now().UnixMilli()
+	recipient := &model.User{ID: model.NewID(), Email: "recipient@test.local",
+		PasswordHash: string(hash), Enabled: true, CreatedTime: now, UpdatedTime: now}
+	if err := e.st.WriteTx(context.Background(), func(q store.Q) error {
+		return q.CreateUser(context.Background(), recipient)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ownerSession := e.session
+	e.session = ""
+	var sess struct {
+		ID string `json:"id"`
+	}
+	if status := e.requestJSON(t, "POST", "/api/sessions",
+		map[string]string{"email": recipient.Email, "password": testPassword}, &sess); status != 200 || sess.ID == "" {
+		t.Fatalf("recipient login failed: %d %+v", status, sess)
+	}
+	recipientSession := sess.ID
+	e.session = ownerSession
+
+	// Invite the recipient.
+	var invite struct {
+		ID string `json:"id"`
+	}
+	if status := e.requestJSON(t, "POST", "/api/shares/"+share.ID+"/users",
+		map[string]string{"email": recipient.Email}, &invite); status != 200 || invite.ID == "" {
+		t.Fatalf("invite failed: %d %+v", status, invite)
+	}
+
+	type listShareJSON struct {
+		shareRespJSON
+		User *struct {
+			ID    string `json:"id"`
+			Email string `json:"email"`
+		} `json:"user"`
+	}
+	listShares := func() []listShareJSON {
+		t.Helper()
+		var list struct {
+			Items []listShareJSON `json:"items"`
+		}
+		if status := e.requestJSON(t, "GET", "/api/shares", nil, &list); status != 200 {
+			t.Fatalf("list status %d", status)
+		}
+		return list.Items
+	}
+	find := func(items []listShareJSON, id string) *listShareJSON {
+		for i := range items {
+			if items[i].ID == id {
+				return &items[i]
+			}
+		}
+		return nil
+	}
+
+	// Waiting invitation: NOT listed for the recipient yet.
+	e.session = recipientSession
+	if got := find(listShares(), share.ID); got != nil {
+		t.Fatalf("waiting share must not be listed for the recipient, got %+v", got)
+	}
+
+	// Accept, then the share must be listed — attributed to the OWNER.
+	if status := e.requestJSON(t, "PATCH", "/api/share_users/"+invite.ID,
+		map[string]int{"status": int(model.ShareAccepted)}, nil); status != 200 {
+		t.Fatalf("accept failed: %d", status)
+	}
+	got := find(listShares(), share.ID)
+	if got == nil {
+		t.Fatal("accepted share missing from recipient's GET /api/shares — clients would leave and remote-delete the folder")
+	}
+	if got.FolderID != folderID {
+		t.Fatalf("listed folder_id = %q, want %q", got.FolderID, folderID)
+	}
+	if got.User == nil || got.User.ID != e.userID || got.User.Email != testEmail {
+		t.Fatalf("listed share's user must be the owner, got %+v", got.User)
+	}
+
+	// Owner still sees exactly one entry for the share (no duplicate from the
+	// participated half).
+	e.session = ownerSession
+	items := listShares()
+	count := 0
+	for i := range items {
+		if items[i].ID == share.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("owner's list has %d entries for the share, want 1", count)
 	}
 }
