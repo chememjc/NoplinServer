@@ -235,6 +235,59 @@ type notebooksData struct {
 	// HasPendingInvites forces the invitations panel open even without
 	// ?sharing=1: a pending invitation must never hide behind a closed panel.
 	HasPendingInvites bool
+	// Virtual, when set, replaces the folder listing with a phantom-notebook
+	// listing (?virtual=shared-with-me|shared-by-me|published).
+	Virtual *virtualPageData
+}
+
+// virtualNode is one phantom (virtual) notebook entry in the sidebar:
+// a web-UI-only construct with no DB row and no jop id, shown only while
+// its count is non-zero.
+type virtualNode struct {
+	Slug  string
+	Title string
+	Count int64
+}
+
+// virtualPageDefs is the closed set of phantom-notebook pages, in sidebar
+// order. Any ?virtual= slug outside this set falls back to the plain
+// notebooks page.
+var virtualPageDefs = []struct{ Slug, Title string }{
+	{"shared-with-me", "Shared with me"},
+	{"shared-by-me", "Shared with others"},
+	{"published", "Published notes"},
+}
+
+// virtualTitle resolves a phantom-page slug to its display title.
+func virtualTitle(slug string) (string, bool) {
+	for _, d := range virtualPageDefs {
+		if d.Slug == slug {
+			return d.Title, true
+		}
+	}
+	return "", false
+}
+
+// virtualNodesFor runs the three phantom-notebook COUNT queries for the
+// viewer and returns a node per non-zero count, in fixed order. Fail-soft
+// like the rest of the sidebar: a failed count logs and omits its node.
+func (h *Handler) virtualNodesFor(ctx context.Context, userID string) []virtualNode {
+	q := h.st.Read()
+	counts := []func(context.Context, string) (int64, error){
+		q.CountNoteSharesToViewer, q.CountNoteSharesByOwner, q.CountPublishedSharesByOwner,
+	}
+	var nodes []virtualNode
+	for i, d := range virtualPageDefs {
+		n, err := counts[i](ctx, userID)
+		if err != nil {
+			h.log.Error("web: sidebar virtual count failed", "userID", userID, "slug", d.Slug, "err", err)
+			continue
+		}
+		if n > 0 {
+			nodes = append(nodes, virtualNode{Slug: d.Slug, Title: d.Title, Count: n})
+		}
+	}
+	return nodes
 }
 
 // sidebarData drives the persistent notebooks sidebar rendered by
@@ -243,6 +296,11 @@ type sidebarData struct {
 	Tree           []*folderNode
 	SelectedID     string
 	SelectedNoteID string
+	// Virtual lists the phantom notebooks (shared with me / with others /
+	// published) that currently have content; SelectedVirtual highlights the
+	// active one on /notebooks?virtual= pages.
+	Virtual         []virtualNode
+	SelectedVirtual string
 }
 
 // sidebarFor loads the folder tree for the sidebar, pre-expands the chain to
@@ -266,7 +324,106 @@ func (h *Handler) sidebarFor(ctx context.Context, userID, selectedFolder, select
 			n.Notes, n.NotesLoaded = notes, true
 		}
 	}
-	return &sidebarData{Tree: roots, SelectedID: selectedFolder, SelectedNoteID: selectedNote}
+	return &sidebarData{Tree: roots, SelectedID: selectedFolder, SelectedNoteID: selectedNote,
+		Virtual: h.virtualNodesFor(ctx, userID)}
+}
+
+// virtualRow is one note row on a phantom-notebook page. NoteJopID and Title
+// are always set; the remaining fields are per-slug extras.
+type virtualRow struct {
+	NoteJopID string
+	Title     string
+	// shared-with-me extras.
+	OwnerEmail string
+	CanWrite   bool
+	// shared-by-me extra.
+	RecipientCount int
+	// published extra.
+	PublicURL string
+}
+
+// virtualPageData is the main-pane listing for one phantom notebook.
+type virtualPageData struct {
+	Slug  string
+	Title string
+	Rows  []virtualRow
+}
+
+// noteTitle loads a note's title under ownerID's scope. ok=false when the
+// item cannot be loaded or parsed — phantom listings skip such rows.
+func (h *Handler) noteTitle(ctx context.Context, ownerID, jopID string) (title string, ok bool) {
+	it, err := h.st.Read().ItemByJopID(ctx, ownerID, jopID)
+	if err != nil || it == nil {
+		return "", false
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		return "", false
+	}
+	return doc.Title, true
+}
+
+// virtualPage builds the full listing for one phantom-notebook page. Only the
+// active page pays for its list (the sidebar shows counts only). Titles are
+// resolved per row via ItemByJopID + ParseDoc — a bounded N+1, same pattern
+// as notesInFolder; rows whose note fails to load are skipped.
+func (h *Handler) virtualPage(ctx context.Context, user *model.User, slug, title string) (*virtualPageData, error) {
+	vp := &virtualPageData{Slug: slug, Title: title}
+	q := h.st.Read()
+	switch slug {
+	case "shared-with-me":
+		grants, err := q.NoteUserSharesForViewer(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		for i := range grants {
+			g := &grants[i]
+			noteTitle, ok := h.noteTitle(ctx, g.Share.OwnerID, g.Share.NoteID)
+			if !ok {
+				continue
+			}
+			ownerEmail := ""
+			if owner, err := q.UserByID(ctx, g.Share.OwnerID); err == nil && owner != nil {
+				ownerEmail = owner.Email
+			}
+			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: g.Share.NoteID, Title: noteTitle,
+				OwnerEmail: ownerEmail, CanWrite: g.CanWrite})
+		}
+	case "shared-by-me":
+		shares, err := q.NoteUserSharesByOwner(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		for i := range shares {
+			s := &shares[i]
+			noteTitle, ok := h.noteTitle(ctx, user.ID, s.NoteID)
+			if !ok {
+				continue
+			}
+			count := 0
+			if recips, err := h.shares.Recipients(ctx, user, s.ID); err == nil {
+				count = len(recips)
+			}
+			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: s.NoteID, Title: noteTitle, RecipientCount: count})
+		}
+	case "published":
+		shares, err := q.PublishedSharesByOwner(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		for i := range shares {
+			s := &shares[i]
+			noteTitle, ok := h.noteTitle(ctx, user.ID, s.NoteID)
+			if !ok {
+				continue
+			}
+			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: s.NoteID, Title: noteTitle, PublicURL: h.publicURL(s.ID)})
+		}
+	}
+	sort.Slice(vp.Rows, func(i, j int) bool {
+		return strings.ToLower(vp.Rows[i].Title) < strings.ToLower(vp.Rows[j].Title)
+	})
+	return vp, nil
 }
 
 func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -276,6 +433,24 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 		return
 	}
 	data := notebooksData{Tree: tree}
+
+	// Phantom-notebook pages. The slug is validated against the closed set;
+	// any other value (a jop id, a path fragment, an empty string) simply
+	// falls through to the plain notebooks page — no error, no leak.
+	if slug := r.URL.Query().Get("virtual"); slug != "" {
+		if title, ok := virtualTitle(slug); ok {
+			vp, err := h.virtualPage(r.Context(), user, slug, title)
+			if err != nil {
+				h.serverError(w, r, err)
+				return
+			}
+			data.Virtual = vp
+			sidebar := &sidebarData{Tree: tree, Virtual: h.virtualNodesFor(r.Context(), user.ID),
+				SelectedVirtual: slug}
+			h.renderWithSidebar(w, r, http.StatusOK, "notebooks.html", title, user, sess, sidebar, data)
+			return
+		}
+	}
 
 	// Folder-share status for each root notebook (only roots can be shared).
 	for _, root := range data.Tree {
@@ -322,7 +497,8 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 		}
 	}
 	markOpenChain(byID, data.SelectedID)
-	sidebar := &sidebarData{Tree: data.Tree, SelectedID: data.SelectedID}
+	sidebar := &sidebarData{Tree: data.Tree, SelectedID: data.SelectedID,
+		Virtual: h.virtualNodesFor(r.Context(), user.ID)}
 	h.renderWithSidebar(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, sidebar, data)
 }
 
