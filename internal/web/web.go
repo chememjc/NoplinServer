@@ -367,6 +367,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))
 	h.mux.HandleFunc("POST /share_users/{id}/remove", h.authed(h.handleShareUserRemove))
 	h.mux.HandleFunc("POST /share_users/{id}/master_key", h.authed(h.handleShareUserSetMasterKey))
+	h.mux.HandleFunc("POST /share_users/{id}/access", h.authed(h.handleShareUserAccess))
 
 	// E2EE key material for browser-side folder-share sealing. The server
 	// stays key-blind: private keys and master keys only ever travel in their

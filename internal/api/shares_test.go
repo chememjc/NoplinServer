@@ -295,3 +295,27 @@ func TestSharesListIncludesParticipated(t *testing.T) {
 		t.Fatalf("owner's list has %d entries for the share, want 1", count)
 	}
 }
+
+// TestShareUserAddUnknownEmail404: inviting an email with no account must keep
+// answering 404 on the sync API (wire invariant) even though the service now
+// reports the more specific unknown-recipient error for the web UI.
+func TestShareUserAddUnknownEmail404(t *testing.T) {
+	e := newTestEnv(t)
+	folderID := strings.Repeat("a1", 16)
+	status, body, _ := e.request(t, "PUT", "/api/items/root:/"+folderID+".md:/content",
+		"application/octet-stream", serializedFolder(folderID, "Team", time.Now()), nil)
+	if status != 200 {
+		t.Fatalf("create folder: %d %s", status, body)
+	}
+
+	var share shareRespJSON
+	if status := e.requestJSON(t, "POST", "/api/shares",
+		map[string]string{"folder_id": folderID}, &share); status != 200 {
+		t.Fatalf("share create status %d", status)
+	}
+
+	if status := e.requestJSON(t, "POST", "/api/shares/"+share.ID+"/users",
+		map[string]string{"email": "ghost@nowhere.example"}, nil); status != 404 {
+		t.Fatalf("unknown-email invite status = %d, want 404", status)
+	}
+}

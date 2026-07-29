@@ -279,7 +279,7 @@ func (s *Shares) AddRecipient(ctx context.Context, owner *model.User, shareID, e
 			return err
 		}
 		if recipient == nil {
-			return fmt.Errorf("%w: no user with email %q", ErrNotFound, email)
+			return fmt.Errorf("%w: no user with email %q", ErrUnknownRecipient, email)
 		}
 		if recipient.ID == owner.ID {
 			return fmt.Errorf("%w: cannot invite yourself", ErrShareNotAllowed)
@@ -453,6 +453,33 @@ func (s *Shares) SetRecipientMasterKey(ctx context.Context, owner *model.User, s
 			return fmt.Errorf("%w: not the share owner", ErrForbidden)
 		}
 		su.MasterKey = masterKey
+		su.UpdatedTime = s.now()
+		return q.UpdateShareUser(ctx, su)
+	})
+}
+
+// SetRecipientCanWrite flips a membership's write capability (owner-only).
+// It is share-type-agnostic (folder shares today; note-user shares reuse
+// it). No change-log row or user_items mutation is needed: write access is
+// enforced at write time by canWriteItem (service/access.go), and sync
+// clients observe the flag via GET /api/share_users on their next sync.
+func (s *Shares) SetRecipientCanWrite(ctx context.Context, owner *model.User, shareUserID string, canWrite bool) error {
+	return s.st.WriteTx(ctx, func(q store.Q) error {
+		su, err := q.ShareUserByID(ctx, shareUserID)
+		if err != nil {
+			return err
+		}
+		if su == nil {
+			return fmt.Errorf("%w: membership %q", ErrNotFound, shareUserID)
+		}
+		share, err := q.ShareByID(ctx, su.ShareID)
+		if err != nil {
+			return err
+		}
+		if share == nil || share.OwnerID != owner.ID {
+			return fmt.Errorf("%w: not the share owner", ErrForbidden)
+		}
+		su.CanWrite = canWrite
 		su.UpdatedTime = s.now()
 		return q.UpdateShareUser(ctx, su)
 	})

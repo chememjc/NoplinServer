@@ -3,7 +3,10 @@
 // lock arbitration; and authentication.
 package service
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	// ErrMalformed: uploaded Joplin item content failed validation (422).
@@ -24,6 +27,10 @@ var (
 	ErrBadCredentials = errors.New("invalid email or password")
 	// ErrNotFound: a referenced share, recipient or item does not exist (404).
 	ErrNotFound = errors.New("not found")
+	// ErrUnknownRecipient reports a share invite naming an email with no
+	// account. It wraps ErrNotFound so the sync API keeps answering 404
+	// (wire invariant).
+	ErrUnknownRecipient = fmt.Errorf("%w: unknown recipient", ErrNotFound)
 	// ErrForbidden: the requester is not permitted to perform the action (403).
 	ErrForbidden = errors.New("forbidden")
 	// ErrShareNotAllowed: the item cannot be shared/published as requested,

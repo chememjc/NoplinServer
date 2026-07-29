@@ -58,6 +58,11 @@
                         <button type="submit" class="linkbtn" title="This recipient does not have the notebook's encryption key yet">🔑 Send key</button>
                       </form>
                     {{end}}
+                    <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/access">
+                      <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                      {{if not .ShareUser.CanWrite}}<input type="hidden" name="can_write" value="1">{{end}}
+                      <button type="submit" class="linkbtn">{{if .ShareUser.CanWrite}}Make read-only{{else}}Allow editing{{end}}</button>
+                    </form>
                     <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/remove" data-confirm="Remove this recipient?">
                       <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
                       <button type="submit" class="linkbtn danger">Remove</button>
