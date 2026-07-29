@@ -325,12 +325,63 @@ func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	// Note-share recipients leave from the note page; `back` returns there
+	// (same-site absolute paths only — open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
 	if err := h.shares.Leave(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+		h.shareError(w, r, err, back)
 		return
 	}
-	h.setFlash(w, "You left the shared notebook.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	h.setFlash(w, "You left the share.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+// handleNoteShareUser (POST /notes/{jopID}/share_user) shares a single note
+// with another account (web-only; see Shares.ShareNoteWithUser). Gated on the
+// folder-sharing feature — both hand other accounts note content — and
+// throttled per inviter like folder invites (same account-oracle reasoning).
+func (h *Handler) handleNoteShareUser(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	back := "/notes/" + jopID + "?sharing=1"
+	if !h.featureEnabled("folder_sharing") {
+		h.setFlash(w, "Sharing is disabled on this server.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if !h.limiter.Allow(ratelimit.InviteActorKey(user.ID)) {
+		h.setFlash(w, "Too many share invitations; please try again later.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	recipient := strings.TrimSpace(r.PostFormValue("email"))
+	canWrite := r.PostFormValue("can_write") != ""
+	if _, err := h.shares.ShareNoteWithUser(r.Context(), user, jopID, recipient, canWrite); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareNoteUserAdd, jopID,
+		"to="+recipient+" can_write="+boolStr(canWrite), h.clientIP(r))
+	if h.featureEnabled("smtp") {
+		title := ""
+		if it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID); err == nil && it != nil {
+			if doc, err := serial.ParseDoc(it.Content); err == nil {
+				title = doc.Title
+			}
+		}
+		openURL := strings.TrimRight(h.cfg.BaseURL, "/") + "/notes/" + jopID
+		ownerEmail := user.Email
+		h.background(r, "note-share", func(ctx context.Context) error {
+			if err := email.SendNoteShareNotice(h.mailer, recipient, ownerEmail, title, openURL, h.appName()); err != nil {
+				h.log.Warn("web: note-share notice email failed", "err", err)
+			}
+			return nil
+		})
+	}
+	h.setFlash(w, "Note shared with "+recipient+".")
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // handleShareUserSetMasterKey (POST /share_users/{id}/master_key) lets a share
@@ -375,12 +426,31 @@ func (h *Handler) handleShareUserAccess(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
-	if err := h.shares.RemoveShareUser(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+	// The note page's person-sharing table reuses this route; `back` returns
+	// there (same-site absolute paths only — open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
+	// Identify note-user-share removals for the audit trail before the row
+	// disappears (the route also serves folder-share recipient removal,
+	// which keeps its historical no-audit behavior).
+	id := r.PathValue("id")
+	wasNoteShare := false
+	if su, err := h.st.Read().ShareUserByID(r.Context(), id); err == nil && su != nil {
+		if sh, err := h.st.Read().ShareByID(r.Context(), su.ShareID); err == nil && sh != nil {
+			wasNoteShare = sh.Type == model.ShareNoteUser
+		}
+	}
+	if err := h.shares.RemoveShareUser(r.Context(), user, id); err != nil {
+		h.shareError(w, r, err, back)
 		return
 	}
+	if wasNoteShare {
+		h.audit.Record(r.Context(), user, "", audit.ShareNoteUserRemove, id, "", h.clientIP(r))
+	}
 	h.setFlash(w, "Recipient removed.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // shareError maps a Shares service error to a user-facing status. Known

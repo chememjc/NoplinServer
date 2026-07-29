@@ -326,6 +326,58 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 	h.renderWithSidebar(w, r, http.StatusOK, "notebooks.html", "Notebooks", user, sess, sidebar, data)
 }
 
+// resolvedNote is the outcome of resolveNoteForViewer: the note item plus,
+// when reached through a web-only note-user share, the granting share, the
+// note's owner (the actor for writes) and the viewer's write capability.
+type resolvedNote struct {
+	Item         *model.Item
+	Owner        *model.User
+	ViaShare     *model.Share
+	MembershipID string
+	CanWrite     bool
+}
+
+// resolveNoteForViewer resolves a note for the web note pages: first the
+// normal access-scoped path (user_items join — owner or folder-share
+// recipient; behavior unchanged), then the note-user-share fallback. The
+// fallback is the ONLY widening beyond user_items anywhere, and it is
+// self-contained: an accepted type-100 membership naming this exact note,
+// then the item loaded under the OWNER's scope — so the instant the owner
+// loses or deletes the note, stale grants confer nothing. Encrypted notes
+// never resolve through the fallback (the web cannot render them for a
+// recipient). Returns (nil, nil) for "not found / not yours".
+func (h *Handler) resolveNoteForViewer(ctx context.Context, viewer *model.User, jopID string) (*resolvedNote, error) {
+	it, err := h.st.Read().ItemByJopID(ctx, viewer.ID, jopID)
+	if err != nil {
+		return nil, err
+	}
+	if it != nil {
+		if it.JopType != model.JopNote {
+			return nil, nil
+		}
+		return &resolvedNote{Item: it}, nil
+	}
+	share, su, err := h.shares.NoteShareForViewer(ctx, viewer.ID, jopID)
+	if err != nil || share == nil {
+		return nil, err
+	}
+	it, err = h.st.Read().ItemByJopID(ctx, share.OwnerID, share.NoteID)
+	if err != nil {
+		return nil, err
+	}
+	if it == nil || it.JopType != model.JopNote || it.JopEncryptionApplied {
+		return nil, nil
+	}
+	owner, err := h.st.Read().UserByID(ctx, share.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	if owner == nil {
+		return nil, nil
+	}
+	return &resolvedNote{Item: it, Owner: owner, ViaShare: share, MembershipID: su.ID, CanWrite: su.CanWrite}, nil
+}
+
 type noteViewData struct {
 	JopID     string
 	Title     string
@@ -342,6 +394,14 @@ type noteViewData struct {
 	CanPublish       bool
 	FolderShared     bool // the note's parent notebook is shared
 	FolderRecipients int  // number of recipients on that folder share
+	// SharedView: the viewer reaches this note only through a note-user
+	// share; owner-only panels are hidden and editing follows SharedCanWrite.
+	SharedView         bool
+	SharedOwnerEmail   string
+	SharedCanWrite     bool
+	SharedMembershipID string // for the recipient's "remove me" control
+	// NoteUserRecipients lists who this (owned) note is directly shared with.
+	NoteUserRecipients []service.ShareUserView
 	// ShareOpen reopens the sharing <details> panel right after a publish or
 	// unpublish redirects back here (see shares.go's ?sharing=1 query).
 	ShareOpen bool
@@ -349,17 +409,39 @@ type noteViewData struct {
 
 func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	rn, err := h.resolveNoteForViewer(r.Context(), user, jopID)
 	if err != nil {
 		h.serverError(w, r, err)
 		return
 	}
-	if it == nil || it.JopType != model.JopNote {
+	if rn == nil {
 		h.notFound(w, r, "Note not found.")
 		return
 	}
+	it := rn.Item
 	data := noteViewData{JopID: jopID, FolderID: it.JopParentID, Encrypted: it.JopEncryptionApplied,
 		ShareOpen: r.URL.Query().Get("sharing") == "1"}
+
+	// A note reached only through a note-user share: render it with the
+	// shared-view chrome and none of the owner-only panels, then stop — the
+	// publish/share status lookups below are all owner-scoped.
+	if rn.ViaShare != nil {
+		data.SharedView = true
+		data.SharedOwnerEmail = rn.Owner.Email
+		data.SharedCanWrite = rn.CanWrite
+		data.SharedMembershipID = rn.MembershipID
+		data.FolderID = "" // the owner's folder means nothing in this sidebar
+		doc, err := serial.ParseDoc(it.Content)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		data.Title = doc.Title
+		data.Body = h.renderMarkdownWithResources(doc.Body, func(id string) string { return "/resources/" + id })
+		sidebar := h.sidebarFor(r.Context(), user.ID, "", "")
+		h.renderWithSidebar(w, r, http.StatusOK, "note.html", data.Title, user, sess, sidebar, data)
+		return
+	}
 
 	// Publish status for this note.
 	if info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID); err != nil {
@@ -399,6 +481,15 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 	} else {
 		data.CanPublish = can
 	}
+	// Direct person-to-person shares of this (owned) note.
+	if it.UserID == user.ID {
+		if _, recips, err := h.shares.NoteUserShare(r.Context(), user, jopID); err != nil {
+			h.serverError(w, r, err)
+			return
+		} else {
+			data.NoteUserRecipients = recips
+		}
+	}
 	// Shared-with-users status inherited from the (root) parent notebook.
 	if it.JopParentID != "" {
 		if pinfo, err := h.shares.ShareInfoByJopID(r.Context(), user, it.JopParentID); err != nil {
@@ -436,15 +527,18 @@ type noteEditData struct {
 
 func (h *Handler) handleNoteEdit(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	rn, err := h.resolveNoteForViewer(r.Context(), user, jopID)
 	if err != nil {
 		h.serverError(w, r, err)
 		return
 	}
-	if it == nil || it.JopType != model.JopNote {
+	// A read-only note-share grant gets the same 404 as no grant: the edit
+	// surface simply does not exist for that viewer.
+	if rn == nil || (rn.ViaShare != nil && !rn.CanWrite) {
 		h.notFound(w, r, "Note not found.")
 		return
 	}
+	it := rn.Item
 	if it.JopEncryptionApplied {
 		h.forbidden(w, r, "This note is end-to-end encrypted; view or edit it in a Joplin app.")
 		return
@@ -454,22 +548,27 @@ func (h *Handler) handleNoteEdit(w http.ResponseWriter, r *http.Request, user *m
 		h.serverError(w, r, err)
 		return
 	}
-	sidebar := h.sidebarFor(r.Context(), user.ID, it.JopParentID, jopID)
+	folderID := it.JopParentID
+	if rn.ViaShare != nil {
+		folderID = ""
+	}
+	sidebar := h.sidebarFor(r.Context(), user.ID, folderID, jopID)
 	h.renderWithSidebar(w, r, http.StatusOK, "note_edit.html", "Edit note", user, sess, sidebar,
-		noteEditData{JopID: jopID, Title: doc.Title, Body: doc.Body, FolderID: it.JopParentID})
+		noteEditData{JopID: jopID, Title: doc.Title, Body: doc.Body, FolderID: folderID})
 }
 
 func (h *Handler) handleNoteSave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID)
+	rn, err := h.resolveNoteForViewer(r.Context(), user, jopID)
 	if err != nil {
 		h.serverError(w, r, err)
 		return
 	}
-	if it == nil || it.JopType != model.JopNote {
+	if rn == nil || (rn.ViaShare != nil && !rn.CanWrite) {
 		h.notFound(w, r, "Note not found.")
 		return
 	}
+	it := rn.Item
 	if it.JopEncryptionApplied {
 		h.forbidden(w, r, "This note is end-to-end encrypted; view or edit it in a Joplin app.")
 		return
@@ -484,8 +583,16 @@ func (h *Handler) handleNoteSave(w http.ResponseWriter, r *http.Request, user *m
 	doc.Body = normalizeBody(r.PostFormValue("body"))
 	doc.SetProp("updated_time", serial.FormatTime(h.now()))
 
+	// A note-share write is applied AS THE OWNER: the CanWrite check above is
+	// the authorization (the grant carries no user_items row for canWriteItem
+	// to see), the owner-actor save records change rows for the owner's
+	// audience so the edit syncs normally, and quota is charged to the owner.
+	actor := user
+	if rn.ViaShare != nil {
+		actor = rn.Owner
+	}
 	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
-	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
+	if _, err := h.items.Save(r.Context(), actor, jopID+".md", doc.Bytes(), ""); err != nil {
 		if wantsJSON {
 			h.saveErrorJSON(w, r, err)
 		} else {

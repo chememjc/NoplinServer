@@ -32,6 +32,9 @@ const (
 	// ShareRecipientPublish records the owner toggling whether accepted
 	// recipients may publish notes inside a folder share.
 	ShareRecipientPublish = "share.recipient_publish"
+	// ShareNoteUserAdd/Remove record web-only single-note sharing (type 100).
+	ShareNoteUserAdd    = "share.note_user.invite"
+	ShareNoteUserRemove = "share.note_user.remove"
 	Publish   = "publish"
 	Unpublish = "unpublish"
 	// PublishAnonEdit records an anonymous edit through a public link (nil

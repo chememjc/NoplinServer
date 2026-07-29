@@ -309,6 +309,11 @@ func (s *Items) canCreateInShare(ctx context.Context, q store.Q, userID, shareID
 	if share == nil || share.OwnerID == userID {
 		return true, nil
 	}
+	// Only folder shares accept member-contributed items; a membership on any
+	// other share type (web-only note-user shares) is not a write grant.
+	if share.Type != model.ShareFolder {
+		return false, nil
+	}
 	su, err := q.ShareUserByShareAndUser(ctx, shareID, userID)
 	if err != nil {
 		return false, err

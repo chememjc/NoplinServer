@@ -4,13 +4,22 @@
     <h1 id="notetitle">{{if .Data.Title}}{{.Data.Title}}{{else if .Data.Encrypted}}🔒 Encrypted note{{else}}(untitled){{end}}</h1>
     {{if .Data.Share}}<span class="badge badge-pub" title="Published: this note has a public link">🌐 Published</span>{{end}}
     {{if .Data.FolderShared}}<span class="badge badge-shared" title="In a shared notebook with {{.Data.FolderRecipients}} recipient(s)">👥 Shared · {{.Data.FolderRecipients}}</span>{{end}}
+    {{if .Data.SharedView}}<span class="badge badge-shared" title="{{.Data.SharedOwnerEmail}} shared this note with you{{if .Data.SharedCanWrite}} (you can edit it){{else}} (read-only){{end}}">👥 Shared with you by {{.Data.SharedOwnerEmail}}</span>{{end}}
     <div class="actions">
-      {{if not .Data.Encrypted}}<a class="btn" href="/notes/{{.Data.JopID}}/edit">Edit</a>{{end}}
+      {{if and (not .Data.Encrypted) (or (not .Data.SharedView) .Data.SharedCanWrite)}}<a class="btn" href="/notes/{{.Data.JopID}}/edit">Edit</a>{{end}}
       <a class="btn" href="/notebooks{{if .Data.FolderID}}?folder={{.Data.FolderID}}{{end}}">Back</a>
+      {{if not .Data.SharedView}}
       <form class="inline" method="post" action="/notes/{{.Data.JopID}}/delete" data-confirm="Delete this note?">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <button type="submit" class="btn danger">Delete</button>
       </form>
+      {{else}}
+      <form class="inline" method="post" action="/share_users/{{.Data.SharedMembershipID}}/leave" data-confirm="Remove this shared note from your account? The owner keeps it.">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <input type="hidden" name="back" value="/notebooks">
+        <button type="submit" class="btn danger">Remove me</button>
+      </form>
+      {{end}}
     </div>
   </div>
 
@@ -63,6 +72,7 @@
     <div class="rendered">{{.Data.Body}}</div>
   {{end}}
 
+  {{if not .Data.SharedView}}
   <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
     <summary>Sharing{{if .Data.Share}} <span class="badge badge-pub">🌐 published</span>{{end}}</summary>
     {{if .Data.Share}}
@@ -148,5 +158,51 @@
       </div>
     {{end}}
   </details>
+
+  {{if not .Data.Encrypted}}
+  <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
+    <summary>Share with a person{{if .Data.NoteUserRecipients}} <span class="badge badge-shared">👥 {{len .Data.NoteUserRecipients}}</span>{{end}}</summary>
+    <p class="muted">Give another account on this server access to just this note (in their web
+    interface only — it does not sync to their Joplin apps). They can always read it; tick
+    "can edit" to let them change it too.</p>
+    {{if .Data.NoteUserRecipients}}
+      <table class="grid recipients">
+        <thead><tr><th>Person</th><th>Access</th><th></th></tr></thead>
+        <tbody>
+        {{range .Data.NoteUserRecipients}}
+          <tr>
+            <td>{{.UserEmail}}</td>
+            <td>{{accessLabel .ShareUser.CanWrite}}</td>
+            <td>
+              <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/access">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <input type="hidden" name="back" value="/notes/{{$.Data.JopID}}?sharing=1">
+                {{if .ShareUser.CanWrite}}
+                  <button type="submit" class="linkbtn">Make read-only</button>
+                {{else}}
+                  <input type="hidden" name="can_write" value="1">
+                  <button type="submit" class="linkbtn">Allow editing</button>
+                {{end}}
+              </form>
+              <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/remove" data-confirm="Stop sharing this note with {{.UserEmail}}?">
+                <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                <input type="hidden" name="back" value="/notes/{{$.Data.JopID}}?sharing=1">
+                <button type="submit" class="linkbtn danger">Remove</button>
+              </form>
+            </td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    {{end}}
+    <form class="rowform" method="post" action="/notes/{{.Data.JopID}}/share_user">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <input type="email" name="email" placeholder="person@example.com" required>
+      <label class="inline"><input type="checkbox" name="can_write" value="1"> can edit</label>
+      <button type="submit">Share note</button>
+    </form>
+  </details>
+  {{end}}
+  {{end}}
 </article>
 {{end}}

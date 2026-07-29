@@ -72,6 +72,23 @@ Sign in here:
 	return s.Send(to, fmt.Sprintf("You have been invited to %s", appName), body)
 }
 
+// SendNoteShareNotice mails a recipient that a single note was shared with
+// them (web-only note sharing — the note appears directly, no accept step).
+// The subject is fixed; the note title (user-controlled) stays in the body.
+func SendNoteShareNotice(s Sender, to, ownerEmail, noteTitle, openURL, appName string) error {
+	title := strings.TrimSpace(noteTitle)
+	if title == "" {
+		title = "a note"
+	}
+	body := fmt.Sprintf(`%s has shared "%s" with you on %s.
+
+Open it here (sign in with your %s account):
+
+%s
+`, ownerEmail, title, appName, appName, openURL)
+	return s.Send(to, fmt.Sprintf("A note was shared with you on %s", appName), body)
+}
+
 // SendShareInvite mails a folder-share invitation. appName is the
 // branding-overridable product name shown in the subject and body.
 func SendShareInvite(s Sender, to, inviterEmail, folderName, acceptURL, appName string) error {

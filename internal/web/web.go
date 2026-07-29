@@ -365,6 +365,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
 	h.mux.HandleFunc("POST /notes/{jopID}/restore_backup", h.authed(h.handleNoteRestoreBackup))
 	h.mux.HandleFunc("POST /notes/{jopID}/send_link", h.authed(h.handleNoteSendLink))
+	h.mux.HandleFunc("POST /notes/{jopID}/share_user", h.authed(h.handleNoteShareUser))
 
 	// Folder sharing + invitation controls (all authed + CSRF-protected).
 	h.mux.HandleFunc("POST /notebooks/{jopID}/share", h.authed(h.handleNotebookShare))

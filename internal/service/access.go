@@ -33,7 +33,12 @@ func canWriteItem(ctx context.Context, q store.Q, requesterID string, it *model.
 	if err != nil {
 		return false, err
 	}
-	if share == nil {
+	// Only FOLDER shares are collaborative containers. An item stamped with
+	// any other share id (a publish link, a web-only note-user share) grants
+	// no one but the owner write access, no matter what memberships exist —
+	// otherwise a malicious client could stamp items with a type it was never
+	// meant to write through.
+	if share == nil || share.Type != model.ShareFolder {
 		return false, nil
 	}
 	if share.OwnerID == requesterID {
