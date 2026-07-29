@@ -55,6 +55,17 @@ type publicShareData struct {
 	Expired     bool
 	Encrypted   bool
 	NotFound    bool
+	// Anonymous editing (allow_anonymous_edit shares). CanEdit shows the Edit
+	// link on the view state; EditMode renders the textarea form with the raw
+	// EditBody and the CAS token BaseUpdatedTime; Conflict flags a save that
+	// lost a race with a newer write (the visitor's text is preserved in
+	// EditBody); EditError carries a save-refusal notice (e.g. too large).
+	CanEdit         bool
+	EditMode        bool
+	EditBody        string
+	BaseUpdatedTime int64
+	Conflict        bool
+	EditError       string
 }
 
 // unlockToken is the HMAC binding a share id to its current password hash. It
@@ -134,8 +145,10 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 		return "/shares/" + share.ID + "/resource/" + resID
 	}
 	h.renderPublic(w, http.StatusOK, publicShareData{
-		Title: doc.Title,
-		Body:  h.renderMarkdownWithResources(doc.Body, resolve),
+		Title:   doc.Title,
+		Body:    h.renderMarkdownWithResources(doc.Body, resolve),
+		ShareID: share.ID,
+		CanEdit: share.AllowAnonymousEdit,
 	})
 }
 

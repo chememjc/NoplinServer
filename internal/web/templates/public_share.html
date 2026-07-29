@@ -35,6 +35,10 @@
     .notice { color: #6b7684; }
     .err { color: #c23b3b; }
     form.unlock { display: flex; flex-direction: column; gap: 0.75rem; max-width: 320px; }
+    form.publicedit { display: flex; flex-direction: column; gap: 0.75rem; align-items: flex-start; }
+    form.publicedit textarea { width: 100%; box-sizing: border-box; min-height: 24rem; padding: 0.5rem;
+      border: 1px solid #dde1e6; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 0.95rem; }
+    .editline { margin-top: 1.5rem; border-top: 1px solid #dde1e6; padding-top: 0.75rem; }
     input[type=password] { padding: 0.5rem; border: 1px solid #dde1e6; border-radius: 6px; }
     button { padding: 0.5rem 1rem; border: 0; border-radius: 6px; background: #2f6fed; color: #fff; cursor: pointer; }
     footer { max-width: {{.NoteWidthPx}}px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
@@ -64,9 +68,21 @@
         </label>
         <button type="submit">Unlock</button>
       </form>
+    {{else if .EditMode}}
+      <h1>Editing: {{if .Title}}{{.Title}}{{else}}(untitled){{end}}</h1>
+      {{if .Conflict}}<p class="err">The note changed while you were editing. Your text is preserved below; saving again will overwrite the newer version.</p>{{end}}
+      {{if .EditError}}<p class="err">{{.EditError}}</p>{{end}}
+      <form class="publicedit" method="post" action="/shares/{{.ShareID}}/save">
+        <input type="hidden" name="base_updated_time" value="{{.BaseUpdatedTime}}">
+        <textarea name="body" rows="24">{{.EditBody}}</textarea>
+        <p class="notice">Only the note's text can be edited; the title stays as it is. Your change is visible to everyone with the link and syncs to the author's devices.</p>
+        <button type="submit">Save</button>
+        <a href="/shares/{{.ShareID}}">Cancel</a>
+      </form>
     {{else}}
       <h1>{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</h1>
       <div class="rendered">{{.Body}}</div>
+      {{if .CanEdit}}<p class="editline"><a href="/shares/{{.ShareID}}/edit">✏️ Edit this note</a></p>{{end}}
     {{end}}
   </main>
   <footer>Published with {{.AppName}}</footer>

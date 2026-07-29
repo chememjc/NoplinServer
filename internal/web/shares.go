@@ -13,6 +13,7 @@ import (
 	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/store"
 )
 
 // publicURL builds the shareable public link for a published note.
@@ -34,6 +35,10 @@ type shareView struct {
 	HasExpiry    bool
 	ExpiresLabel string
 	Expired      bool
+	// Anonymous editing: the link's holder may edit the note body; HasBackup
+	// offers the owner the pre-anonymous restore control.
+	AllowAnonymousEdit bool
+	HasBackup          bool
 }
 
 // newShareView renders a Share model into the note-view panel state.
@@ -42,10 +47,11 @@ func (h *Handler) newShareView(s *model.Share) *shareView {
 		return nil
 	}
 	v := &shareView{
-		ID:                s.ID,
-		PublicURL:         h.publicURL(s.ID),
-		PasswordProtected: s.PasswordHash != "",
-		PasswordAvailable: s.PasswordPlain != "",
+		ID:                 s.ID,
+		PublicURL:          h.publicURL(s.ID),
+		PasswordProtected:  s.PasswordHash != "",
+		PasswordAvailable:  s.PasswordPlain != "",
+		AllowAnonymousEdit: s.AllowAnonymousEdit,
 	}
 	if s.ExpiresTime > 0 {
 		v.HasExpiry = true
@@ -137,6 +143,53 @@ func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, us
 	}
 	h.setFlash(w, "Notebook shared.")
 	http.Redirect(w, r, "/notebooks?folder="+jopID+"&sharing=1", http.StatusSeeOther)
+}
+
+// handleNoteRestoreBackup (POST /notes/{jopID}/restore_backup) restores the
+// pre-anonymous-edit snapshot of a published note. Only the publish link's
+// owner reaches it (viewer-scoped ShareByNote); the write itself goes through
+// Items.Save under the session user, so normal write authorization applies.
+func (h *Handler) handleNoteRestoreBackup(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	back := "/notes/" + jopID + "?sharing=1"
+	share, err := h.st.Read().ShareByNote(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if share == nil {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	backup, err := h.st.Read().ShareEditBackupGet(r.Context(), share.ID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if backup == nil {
+		h.setFlash(w, "There is no pre-anonymous version to restore.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	doc, err := serial.ParseDoc(backup.Body)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	doc.SetProp("updated_time", serial.FormatTime(h.now()))
+	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	if err := h.st.WriteTx(r.Context(), func(q store.Q) error {
+		return q.ShareEditBackupDelete(r.Context(), share.ID)
+	}); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.PublishRestore, share.ID, "", h.clientIP(r))
+	h.setFlash(w, "Restored the version from before the anonymous edits.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // handleShareRecipientPublish (POST /shares/{shareID}/recipient_publish) lets

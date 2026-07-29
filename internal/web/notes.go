@@ -384,6 +384,14 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 			data.Share.Password = info.NoteShare.PasswordPlain
 			data.ShareOpen = true
 		}
+		if data.Share != nil {
+			if b, err := h.st.Read().ShareEditBackupGet(r.Context(), info.NoteShare.ID); err != nil {
+				h.serverError(w, r, err)
+				return
+			} else {
+				data.Share.HasBackup = b != nil
+			}
+		}
 	}
 	if can, err := h.shares.MayPublish(r.Context(), user, jopID); err != nil {
 		h.serverError(w, r, err)

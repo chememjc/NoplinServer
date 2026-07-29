@@ -363,6 +363,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /resources/{resourceID}", h.authed(h.handleResource))
 	h.mux.HandleFunc("POST /notes/{jopID}/publish", h.authed(h.handleNotePublish))
 	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
+	h.mux.HandleFunc("POST /notes/{jopID}/restore_backup", h.authed(h.handleNoteRestoreBackup))
 
 	// Folder sharing + invitation controls (all authed + CSRF-protected).
 	h.mux.HandleFunc("POST /notebooks/{jopID}/share", h.authed(h.handleNotebookShare))
@@ -387,6 +388,8 @@ func (h *Handler) routes() {
 	// consulted; the share row is the sole authorization.
 	h.mux.HandleFunc("GET /shares/{id}", h.handlePublicShare)
 	h.mux.HandleFunc("POST /shares/{id}/unlock", h.handlePublicUnlock)
+	h.mux.HandleFunc("GET /shares/{id}/edit", h.handlePublicEdit)
+	h.mux.HandleFunc("POST /shares/{id}/save", h.handlePublicSave)
 	h.mux.HandleFunc("GET /shares/{id}/resource/{resourceID}", h.handlePublicResource)
 
 	h.mux.HandleFunc("GET /admin/users", h.adminOnly(h.handleAdminUsers))

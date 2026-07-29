@@ -215,6 +215,11 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		if item.JopType != model.JopNote {
 			return fmt.Errorf("%w: item is not a note", ErrShareNotAllowed)
 		}
+		// The anonymous-edit page needs server-readable plaintext to render
+		// the textarea; an encrypted note could only ever be corrupted by it.
+		if allowAnonymousEdit && item.JopEncryptionApplied {
+			return fmt.Errorf("%w: encrypted notes cannot be opened for anonymous editing", ErrShareNotAllowed)
+		}
 		now := s.now()
 		existing, err := q.ShareByNote(ctx, owner.ID, noteJopID)
 		if err != nil {

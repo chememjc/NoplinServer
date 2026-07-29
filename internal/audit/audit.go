@@ -34,6 +34,11 @@ const (
 	ShareRecipientPublish = "share.recipient_publish"
 	Publish           = "publish"
 	Unpublish         = "unpublish"
+	// PublishAnonEdit records an anonymous edit through a public link (nil
+	// actor; the share id is the target). PublishRestore records the owner
+	// restoring the pre-anonymous undo snapshot.
+	PublishAnonEdit = "publish.anon_edit"
+	PublishRestore  = "publish.restore_backup"
 	UserCreate        = "admin.user.create"
 	UserDisable       = "admin.user.disable"
 	UserEnable        = "admin.user.enable"

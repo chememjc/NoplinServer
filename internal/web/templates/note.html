@@ -66,7 +66,7 @@
   <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
     <summary>Sharing{{if .Data.Share}} <span class="badge badge-pub">🌐 published</span>{{end}}</summary>
     {{if .Data.Share}}
-      <p>This note is <strong>published</strong>. Anyone with the link can view it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
+      <p>This note is <strong>published</strong>. Anyone with the link can {{if .Data.Share.AllowAnonymousEdit}}<strong>view and edit</strong>{{else}}view{{end}} it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
       <p class="publiclink">
         <label>Public link
           <input type="text" readonly value="{{.Data.Share.PublicURL}}" onclick="this.select()" size="60">
@@ -81,6 +81,12 @@
           {{- end}}{{else}}off{{end}}</li>
         <li>Expiry: {{if .Data.Share.HasExpiry}}{{.Data.Share.ExpiresLabel}}{{if .Data.Share.Expired}} <strong class="danger">(expired)</strong>{{end}}{{else}}never{{end}}</li>
       </ul>
+      {{if .Data.Share.HasBackup}}
+        <form class="inline" method="post" action="/notes/{{.Data.JopID}}/restore_backup" data-confirm="Replace the note's current content with the version from before the anonymous edits?">
+          <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+          <button type="submit" class="linkbtn">Restore pre-anonymous version</button>
+        </form>
+      {{end}}
       <form class="inline" method="post" action="/notes/{{.Data.JopID}}/unpublish" data-confirm="Unpublish this note? The public link will stop working.">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <button type="submit" class="btn danger">Unpublish</button>
@@ -98,6 +104,9 @@
         </label>
         <p class="muted">You can reveal this password here later, so it is stored readably on the
         server — do not reuse a password you use anywhere else.</p>
+        <label class="check"><input type="checkbox" name="allow_edit" value="1"> Allow anyone with the link to edit this note</label>
+        <p class="muted">Editable links work best with a password set (recommended, not required):
+        without one, anyone who obtains the link can change the note's content.</p>
         <label>Expires
           <select name="expiry">
             <option value="never">Never</option>
