@@ -7,9 +7,11 @@
     </label>
     <label for="editor">Body</label>
     <textarea name="body" id="editor" rows="20">{{.Data.Body}}</textarea>
-    <div class="actions">
-      <button type="submit">Save</button>
-      <a class="btn" href="/notes/{{.Data.JopID}}">Cancel</a>
+    <div class="actions editor-actions">
+      <button type="submit" name="stay" value="1" id="save-btn">Save</button>
+      <button type="submit">Save &amp; close</button>
+      <a class="btn danger" href="/notes/{{.Data.JopID}}">Cancel</a>
+      <span id="save-status" class="muted" aria-live="polite"></span>
     </div>
   </form>
 </div>

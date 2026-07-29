@@ -2,17 +2,40 @@ package web
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"testing"
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/config"
+	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 )
+
+// postFormJSON posts a form with Accept: application/json (the admin page's
+// fetch shape) and returns the response plus its body.
+func (e *testEnv) postFormJSON(path string, form url.Values) (*http.Response, string) {
+	e.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, e.srv.URL+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp, string(b)
+}
 
 // seedableSMTPConfig fills the [smtp] config section with the fixture used by
 // the seeding tests.
@@ -489,6 +512,115 @@ func TestAdminSMTPTestRateLimited(t *testing.T) {
 	}
 	if n := len(fake.getSends()); n != sent {
 		t.Fatalf("rate-limited requests still sent email: %d -> %d", sent, n)
+	}
+}
+
+// TestAdminSMTPTestJSONSuccess: the admin page's fetch (Accept: json, no
+// override fields) gets a 200 JSON ok verdict instead of a redirect.
+func TestAdminSMTPTestJSONSuccess(t *testing.T) {
+	e, fake, token := smtpTestEnv(t)
+
+	resp, body := e.postFormJSON("/admin/smtp/test", url.Values{"csrf": {token}, "to": {"admin@somewhere.test"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	var res struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		t.Fatalf("bad JSON %q: %v", body, err)
+	}
+	if !res.OK || !strings.Contains(res.Message, "Test email sent to admin@somewhere.test") {
+		t.Fatalf("verdict = %+v", res)
+	}
+	if n := len(fake.getSends()); n != 1 {
+		t.Fatalf("captured %d sends, want 1", n)
+	}
+}
+
+// TestAdminSMTPTestJSONFailureDiagnosis: a staged SMTP failure comes back as
+// a friendly classified message plus the raw detail and the failing stage.
+func TestAdminSMTPTestJSONFailureDiagnosis(t *testing.T) {
+	e, fake, token := smtpTestEnv(t)
+	fake.err = &email.SendError{Stage: email.StageAuth, Err: &textproto.Error{Code: 535, Msg: "5.7.8 authentication failed"}}
+
+	resp, body := e.postFormJSON("/admin/smtp/test", url.Values{"csrf": {token}, "to": {"admin@somewhere.test"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	var res struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+		Stage   string `json:"stage"`
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		t.Fatalf("bad JSON %q: %v", body, err)
+	}
+	if res.OK {
+		t.Fatal("verdict ok despite failure")
+	}
+	if !strings.Contains(res.Message, "Authentication failed") {
+		t.Fatalf("message = %q, want the auth diagnosis", res.Message)
+	}
+	if res.Stage != "auth" || !strings.Contains(res.Detail, "535") {
+		t.Fatalf("stage = %q detail = %q", res.Stage, res.Detail)
+	}
+}
+
+// TestAdminSMTPTestOverrideUsesFormValues: when the fetch posts the settings
+// form's fields alongside the recipient, the test uses THOSE values (not the
+// saved settings), and a blank password falls back to the stored one.
+func TestAdminSMTPTestOverrideUsesFormValues(t *testing.T) {
+	e, _, token := smtpTestEnv(t)
+
+	// Save a password so the blank-password fallback has something stored.
+	resp := e.postForm("/admin/smtp", url.Values{
+		"csrf": {token}, "host": {"smtp.test.local"}, "port": {"587"},
+		"tls_mode": {"starttls"}, "username": {"saveduser"},
+		"password": {"stored-secret"}, "from": {"noplin@test.local"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("save status %d", resp.StatusCode)
+	}
+
+	var got email.Config
+	e.handler.smtpTestSend = func(cfg email.Config, to, appName, version string) error {
+		got = cfg
+		return nil
+	}
+
+	_, body := e.postFormJSON("/admin/smtp/test", url.Values{
+		"csrf": {token}, "to": {"admin@somewhere.test"},
+		"host": {"other.host.local"}, "port": {"465"}, "tls_mode": {"tls"},
+		"username": {"formuser"}, "password": {""}, "from": {"form@test.local"},
+	})
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil || !res.OK {
+		t.Fatalf("verdict = %q (err %v)", body, err)
+	}
+	if got.Host != "other.host.local" || got.Port != 465 || got.TLSMode != "tls" ||
+		got.Username != "formuser" || got.From != "form@test.local" {
+		t.Fatalf("override config = %+v, want the posted form values", got)
+	}
+	if got.Password != "stored-secret" {
+		t.Fatalf("blank posted password used %q, want the stored one", got.Password)
+	}
+
+	// A posted password wins over the stored one.
+	_, _ = e.postFormJSON("/admin/smtp/test", url.Values{
+		"csrf": {token}, "to": {"admin@somewhere.test"},
+		"host": {"other.host.local"}, "port": {"465"}, "tls_mode": {"tls"},
+		"username": {"formuser"}, "password": {"typed-secret"}, "from": {"form@test.local"},
+	})
+	if got.Password != "typed-secret" {
+		t.Fatalf("typed password ignored, got %q", got.Password)
 	}
 }
 

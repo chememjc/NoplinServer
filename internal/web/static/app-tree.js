@@ -124,4 +124,26 @@
   dirs.forEach(function (d) {
     if (d.open) loadNotes(d, d.getAttribute("data-folder-id"));
   });
+
+  // "Collapse all": close every notebook except the chain containing the
+  // current selection. Closing via d.open fires the toggle handler above,
+  // which prunes each folder from the stored set — no extra bookkeeping.
+  // Hidden without JS; unhide now that it works.
+  var collapseBtn = document.getElementById("tree-collapse-all");
+  if (collapseBtn) {
+    collapseBtn.hidden = false;
+    collapseBtn.addEventListener("click", function () {
+      var keep = [];
+      sidebar.querySelectorAll(".treelink.active, .notelink.active").forEach(function (el) {
+        var d = el.closest("details[data-folder-id]");
+        while (d) {
+          keep.push(d);
+          d = d.parentElement && d.parentElement.closest("details[data-folder-id]");
+        }
+      });
+      dirs.forEach(function (d) {
+        if (keep.indexOf(d) === -1) d.open = false;
+      });
+    });
+  }
 })();

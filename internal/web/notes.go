@@ -447,11 +447,28 @@ func (h *Handler) handleNoteSave(w http.ResponseWriter, r *http.Request, user *m
 	doc.Body = normalizeBody(r.PostFormValue("body"))
 	doc.SetProp("updated_time", serial.FormatTime(h.now()))
 
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
 	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
-		h.saveError(w, r, err)
+		if wantsJSON {
+			h.saveErrorJSON(w, r, err)
+		} else {
+			h.saveError(w, r, err)
+		}
 		return
 	}
-	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+	switch {
+	case wantsJSON:
+		// The editor's in-place "Save": the page stays put, so answer with a
+		// verdict instead of a redirect.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	case r.PostFormValue("stay") == "1":
+		// No-JS fallback for the same button: back into the editor.
+		h.setFlash(w, "Saved.")
+		http.Redirect(w, r, "/notes/"+jopID+"/edit", http.StatusSeeOther)
+	default:
+		http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+	}
 }
 
 func (h *Handler) handleNoteCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -553,22 +570,49 @@ func normalizeBody(s string) string {
 // reach a client — so it falls through to the generic 500 path, which logs the
 // detail server-side instead.
 func (h *Handler) saveError(w http.ResponseWriter, r *http.Request, err error) {
+	status, msg, known := saveErrorStatus(err)
+	if !known {
+		h.serverError(w, r, err)
+		return
+	}
+	h.renderError(w, r, status, msg)
+}
+
+// saveErrorJSON is saveError for the editor's fetch-based save: same mapping,
+// JSON body instead of an error page.
+func (h *Handler) saveErrorJSON(w http.ResponseWriter, r *http.Request, err error) {
+	status, msg, known := saveErrorStatus(err)
+	if !known {
+		h.log.Error("web: server error", "path", r.URL.Path, "err", err)
+		status, msg = http.StatusInternalServerError, "Something went wrong."
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "message": msg})
+}
+
+// saveErrorStatus maps a service.Items write failure to a status and message.
+// known is false for anything but recognized domain errors: those messages
+// can carry SQL text, table and column names, or the on-disk database path —
+// none of which should reach a client — so callers log them and answer with
+// a generic 500 instead.
+func saveErrorStatus(err error) (status int, msg string, known bool) {
 	switch {
 	case errors.Is(err, service.ErrMalformed):
-		h.renderError(w, r, http.StatusBadRequest, "That note could not be saved: its content is not valid.")
+		return http.StatusBadRequest, "That note could not be saved: its content is not valid.", true
 	case errors.Is(err, service.ErrTooLarge):
-		h.renderError(w, r, http.StatusRequestEntityTooLarge, "That note is too large to save.")
+		return http.StatusRequestEntityTooLarge, "That note is too large to save.", true
 	case errors.Is(err, service.ErrQuotaExceeded):
-		h.renderError(w, r, http.StatusRequestEntityTooLarge, "Saving this would exceed your storage quota.")
+		return http.StatusRequestEntityTooLarge, "Saving this would exceed your storage quota.", true
 	case errors.Is(err, service.ErrReadOnlyItem):
-		h.renderError(w, r, http.StatusForbidden, "You have read-only access to this item.")
+		return http.StatusForbidden, "You have read-only access to this item.", true
 	case errors.Is(err, service.ErrConflict):
-		h.renderError(w, r, http.StatusConflict, "This note changed while you were editing it. Reload and try again.")
+		return http.StatusConflict, "This note changed while you were editing it. Reload and try again.", true
 	case errors.Is(err, service.ErrNotFound):
-		h.renderError(w, r, http.StatusNotFound, "That item could not be found.")
+		return http.StatusNotFound, "That item could not be found.", true
 	case errors.Is(err, service.ErrForbidden):
-		h.renderError(w, r, http.StatusForbidden, "You are not permitted to do that.")
+		return http.StatusForbidden, "You are not permitted to do that.", true
 	default:
-		h.serverError(w, r, err)
+		return 0, "", false
 	}
 }

@@ -89,26 +89,29 @@ const csp = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-
 
 // Handler serves the web UI.
 type Handler struct {
-	cfg       config.Config
-	st        store.Store
-	auth      *service.Auth
-	items     *service.Items
-	shares    *service.Shares
-	twofa     *service.TwoFA
-	mailer    email.Sender
-	log       *slog.Logger
-	mux       *http.ServeMux
-	templates map[string]*template.Template
-	md        goldmark.Markdown
-	limiter   *ratelimit.Limiter
-	baseHost  string
-	backupNow func(ctx context.Context) (string, error)
-	now       func() int64
-	trust     clientip.Trust
-	settings  *settings.Service
-	audit     *audit.Logger
-	metrics   *metrics.Metrics
-	dbHandle  *db.DB
+	cfg    config.Config
+	st     store.Store
+	auth   *service.Auth
+	items  *service.Items
+	shares *service.Shares
+	twofa  *service.TwoFA
+	mailer email.Sender
+	// smtpTestSend, when non-nil, replaces the ad-hoc-config test delivery
+	// used by the admin page's "test current form values" mode (tests).
+	smtpTestSend func(cfg email.Config, to, appName, version string) error
+	log          *slog.Logger
+	mux          *http.ServeMux
+	templates    map[string]*template.Template
+	md           goldmark.Markdown
+	limiter      *ratelimit.Limiter
+	baseHost     string
+	backupNow    func(ctx context.Context) (string, error)
+	now          func() int64
+	trust        clientip.Trust
+	settings     *settings.Service
+	audit        *audit.Logger
+	metrics      *metrics.Metrics
+	dbHandle     *db.DB
 	// version is the server build version (SetVersion); shown in diagnostics
 	// such as the admin SMTP test email.
 	version string
@@ -625,7 +628,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "2"
+const staticAssetVersion = "3"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {

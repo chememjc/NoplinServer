@@ -13,7 +13,7 @@
         <form class="inline" method="post" action="/admin/settings/{{.Key}}">
           <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
           <input type="hidden" name="value" value="{{if .Effective}}false{{else}}true{{end}}">
-          <button type="submit">Turn {{if .Effective}}off{{else}}on{{end}}</button>
+          <button type="submit"{{if not .Effective}} class="danger"{{end}}>Turn {{if .Effective}}off{{else}}on{{end}}</button>
         </form>
         <form class="inline" method="post" action="/admin/settings/{{.Key}}">
           <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
@@ -83,15 +83,17 @@
     </label>
     <button type="submit">Save SMTP settings</button>
   </form>
-  <form class="rowform" method="post" action="/admin/smtp/test">
+  <form class="rowform" id="smtp-test-form" method="post" action="/admin/smtp/test">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
     <label class="inline">Send test email to
       <input type="email" name="to" placeholder="you@example.com" required>
     </label>
-    <button type="submit"{{if not .Data.SMTP.Enabled}} disabled{{end}}>Send test email</button>
-    {{if not .Data.SMTP.Enabled}}<span class="muted">Enable the Email (SMTP) feature first.</span>{{end}}
+    <button type="submit">Send test email</button>
   </form>
-  <p class="muted">The test email reports the server version, so you can also use it to verify which build is running.</p>
+  <div id="smtp-test-result" hidden></div>
+  <p class="muted">The test uses the values currently in the form above (a blank password means the stored one),
+    so you can try settings before saving them. The test email reports the server version, so you can also use
+    it to verify which build is running.</p>
 </div>
 
 <h2>Branding</h2>
@@ -140,4 +142,5 @@
     <button type="submit" class="linkbtn">Reset to default favicon</button>
   </form>
 </div>
+<script src="/static/app-admin-smtp.js?v={{.AssetVersion}}" defer></script>
 {{end}}

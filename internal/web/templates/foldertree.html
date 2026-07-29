@@ -15,7 +15,10 @@
 {{end}}
 
 {{define "sidebar"}}
-<h2>Notebooks</h2>
+<div class="sidebar-head">
+  <h2>Notebooks</h2>
+  {{if .Sidebar.Tree}}<button type="button" id="tree-collapse-all" class="linkbtn" title="Collapse all notebooks except the current one" hidden>Collapse all</button>{{end}}
+</div>
 {{if .Sidebar.Tree}}
   {{template "foldertree" (dict "Nodes" .Sidebar.Tree "Selected" .Sidebar.SelectedID "SelectedNote" .Sidebar.SelectedNoteID)}}
 {{else}}
