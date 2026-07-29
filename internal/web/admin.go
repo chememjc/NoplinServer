@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +12,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"curtisanalytical.com/noplin/internal/audit"
+	// Aliased: several handlers here bind "email" as a local variable.
+	mail "curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
 )
@@ -86,7 +90,28 @@ func (h *Handler) handleAdminUser2FARequire(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	password := r.PostFormValue("password")
-	if email == "" || password == "" {
+	forceReset := r.PostFormValue("force_reset") != ""
+	if email == "" {
+		h.setFlash(w, "Email is required.")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	if forceReset {
+		// Temporary-password mode: the server generates the credential. An
+		// admin-typed password combined with the checkbox would be ambiguous
+		// (is it meant to be temporary or not?), so refuse it outright.
+		if password != "" {
+			h.setFlash(w, "Leave the password empty when requiring a change at first login — the server generates a temporary one.")
+			http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+			return
+		}
+		var err error
+		password, err = randomPassword(tempPasswordLen)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+	} else if password == "" {
 		h.setFlash(w, "Email and password are required.")
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
@@ -106,13 +131,14 @@ func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, 
 	}
 	now := h.now()
 	u := &model.User{
-		ID:           model.NewID(),
-		Email:        email,
-		PasswordHash: string(hash),
-		IsAdmin:      r.PostFormValue("admin") != "",
-		Enabled:      true,
-		CreatedTime:  now,
-		UpdatedTime:  now,
+		ID:                 model.NewID(),
+		Email:              email,
+		PasswordHash:       string(hash),
+		IsAdmin:            r.PostFormValue("admin") != "",
+		Enabled:            true,
+		MustChangePassword: forceReset,
+		CreatedTime:        now,
+		UpdatedTime:        now,
 	}
 	err = h.st.WriteTx(r.Context(), func(q store.Q) error { return q.CreateUser(r.Context(), u) })
 	if errors.Is(err, store.ErrDuplicate) {
@@ -124,9 +150,63 @@ func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, 
 		h.serverError(w, r, err)
 		return
 	}
-	h.audit.Record(r.Context(), user, "", audit.UserCreate, email, "admin="+boolStr(u.IsAdmin), h.clientIP(r))
-	h.setFlash(w, "Created user "+email+".")
+	h.audit.Record(r.Context(), user, "", audit.UserCreate, email,
+		"admin="+boolStr(u.IsAdmin)+" force_reset="+boolStr(forceReset), h.clientIP(r))
+
+	// Invite email. The temporary password may be emailed (it dies at first
+	// login); a permanent one is NEVER emailed — the no-password variant tells
+	// the user their administrator provides it out of band. With SMTP off in
+	// temporary mode the credential still has to reach the admin somehow: show
+	// it exactly once via the self-clearing flash.
+	switch {
+	case h.featureEnabled("smtp") && forceReset:
+		temp := password
+		h.background(r, "user-invite", func(ctx context.Context) error {
+			return mail.SendUserInvite(h.mailer, u.Email, h.appName(), h.loginURL(), temp)
+		})
+		h.audit.Record(r.Context(), user, "", audit.UserInviteSent, email, "mode=temp_password", h.clientIP(r))
+		h.setFlash(w, "Created user "+email+". A temporary password has been emailed to them.")
+	case h.featureEnabled("smtp"):
+		h.background(r, "user-invite", func(ctx context.Context) error {
+			return mail.SendUserInviteNoPassword(h.mailer, u.Email, h.appName(), h.loginURL())
+		})
+		h.audit.Record(r.Context(), user, "", audit.UserInviteSent, email, "mode=no_password", h.clientIP(r))
+		h.setFlash(w, "Created user "+email+". They have been emailed a sign-in link; give them the password directly.")
+	case forceReset:
+		h.setFlash(w, "Created user "+email+". Email is not configured, so their temporary password is shown once, only to you — deliver it securely: "+password)
+	default:
+		h.setFlash(w, "Created user "+email+".")
+	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// tempPasswordLen is the length of server-generated temporary passwords:
+// 16 alphanumerics ≈ 95 bits of entropy, far beyond online-guessing reach.
+const tempPasswordLen = 16
+
+// randomPassword generates an alphanumeric password with crypto/rand,
+// using rejection sampling so every character is uniformly distributed.
+func randomPassword(n int) (string, error) {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	out := make([]byte, 0, n)
+	buf := make([]byte, 1)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		// 62*4 = 248: accept only bytes below the largest multiple of 62 so
+		// the modulo cannot bias toward the alphabet's start.
+		if buf[0] >= 248 {
+			continue
+		}
+		out = append(out, alphabet[buf[0]%62])
+	}
+	return string(out), nil
+}
+
+// loginURL is the absolute web sign-in link used in invite emails.
+func (h *Handler) loginURL() string {
+	return strings.TrimRight(h.cfg.BaseURL, "/") + "/login"
 }
 
 // boolStr renders a bool as "true"/"false" for audit detail strings.
@@ -178,6 +258,7 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	id := r.PathValue("id")
 	password := r.PostFormValue("password")
+	forceReset := r.PostFormValue("force_reset") != ""
 	if len(password) < MinPasswordLen {
 		h.setFlash(w, fmt.Sprintf("New password must be at least %d characters.", MinPasswordLen))
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -199,6 +280,7 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 		}
 		email = target.Email
 		target.PasswordHash = string(hash)
+		target.MustChangePassword = forceReset
 		target.UpdatedTime = h.now()
 		if err := q.UpdateUser(r.Context(), target); err != nil {
 			return err
@@ -222,8 +304,13 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	h.audit.Record(r.Context(), user, "", audit.UserPassword, email, "", h.clientIP(r))
-	h.setFlash(w, "Password reset.")
+	h.audit.Record(r.Context(), user, "", audit.UserPassword, email, "force_reset="+boolStr(forceReset), h.clientIP(r))
+	if forceReset {
+		h.audit.Record(r.Context(), user, "", audit.UserForceReset, email, "set=true", h.clientIP(r))
+		h.setFlash(w, "Password reset. The user must choose a new one at their next sign-in.")
+	} else {
+		h.setFlash(w, "Password reset.")
+	}
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 

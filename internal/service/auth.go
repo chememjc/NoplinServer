@@ -45,6 +45,13 @@ func (a *Auth) Login(ctx context.Context, email, password string, kind model.Ses
 	if err != nil {
 		return nil, nil, err
 	}
+	// A must-change (temporary) password is valid only for the web login,
+	// which immediately forces the reset. Letting it mint sync-API sessions
+	// would turn an emailed temporary credential into a long-lived one.
+	// The web UI calls VerifyPassword directly and is unaffected.
+	if user.MustChangePassword {
+		return nil, nil, ErrPasswordChangeRequired
+	}
 	sess, err := a.CreateSession(ctx, user, kind)
 	if err != nil {
 		return nil, nil, err

@@ -1,10 +1,17 @@
 package web
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/ratelimit"
+	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/twofa"
 )
 
@@ -35,6 +42,88 @@ func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *mo
 		data.Enrollment = enr
 	}
 	h.render(w, r, http.StatusOK, "account.html", "Account", user, sess, data)
+}
+
+// accountPasswordData drives the /account/password page.
+type accountPasswordData struct {
+	// Forced marks a must-change (temporary) password: the authed middleware
+	// confines the user here until they set a new one.
+	Forced bool
+}
+
+func (h *Handler) handleAccountPasswordForm(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	h.render(w, r, http.StatusOK, "account_password.html", "Change password", user, sess,
+		accountPasswordData{Forced: user.MustChangePassword})
+}
+
+// handleAccountPassword is the self-service password change. It re-verifies
+// the current password, and on success clears any must-change flag, revokes
+// every other session (a changed credential must evict outstanding logins,
+// matching the admin and emailed-token reset paths) and re-issues this one.
+func (h *Handler) handleAccountPassword(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	back := func(msg string) {
+		h.setFlash(w, msg)
+		http.Redirect(w, r, "/account/password", http.StatusSeeOther)
+	}
+	// Failed current-password attempts draw on the same per-account budget as
+	// login: a stolen session must not be a free brute-force oracle for the
+	// one credential its thief is missing.
+	acctKey := ratelimit.LoginAccountKey(user.Email)
+	if !h.limiter.Allowed(acctKey) {
+		back("Too many attempts. Please try again later.")
+		return
+	}
+	if _, err := h.auth.VerifyPassword(r.Context(), user.Email, r.PostFormValue("current")); err != nil {
+		if errors.Is(err, service.ErrBadCredentials) {
+			h.limiter.Record(acctKey)
+			back("Current password is incorrect.")
+			return
+		}
+		h.serverError(w, r, err)
+		return
+	}
+	h.limiter.Reset(acctKey)
+	password := r.PostFormValue("password")
+	if len(password) < MinPasswordLen {
+		back(fmt.Sprintf("Choose a new password of at least %d characters.", MinPasswordLen))
+		return
+	}
+	if password != r.PostFormValue("confirm") {
+		back("The new passwords do not match.")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	err = h.st.WriteTx(r.Context(), func(q store.Q) error {
+		u, err := q.UserByID(r.Context(), user.ID)
+		if err != nil || u == nil {
+			return err
+		}
+		u.PasswordHash = string(hash)
+		u.MustChangePassword = false
+		u.UpdatedTime = h.now()
+		if err := q.UpdateUser(r.Context(), u); err != nil {
+			return err
+		}
+		return q.DeleteSessionsByUser(r.Context(), u.ID)
+	})
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	// Keep the in-memory user in step so the redirect below isn't bounced by
+	// the must-change gate, and re-issue the session the revocation killed.
+	user.MustChangePassword = false
+	if err := h.reissueSession(w, r, user); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.audit.Record(r.Context(), user, user.Email, audit.UserPasswordChange, "", "", h.clientIP(r))
+	h.setFlash(w, "Password changed.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
 // handleAccount2FASetup starts (or restarts) enrollment: generate a secret,

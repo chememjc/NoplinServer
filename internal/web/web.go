@@ -331,6 +331,8 @@ func (h *Handler) routes() {
 
 	// Self-service account + 2FA enrollment.
 	h.mux.HandleFunc("GET /account", h.authed(h.handleAccount))
+	h.mux.HandleFunc("GET /account/password", h.authed(h.handleAccountPasswordForm))
+	h.mux.HandleFunc("POST /account/password", h.authed(h.handleAccountPassword))
 	h.mux.HandleFunc("POST /account/2fa/setup", h.authed(h.handleAccount2FASetup))
 	h.mux.HandleFunc("POST /account/2fa/enable", h.authed(h.handleAccount2FAEnable))
 	h.mux.HandleFunc("POST /account/2fa/disable", h.authed(h.handleAccount2FADisable))
@@ -535,6 +537,17 @@ func (h *Handler) authed(next webHandler) http.HandlerFunc {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
+		// Forced password change: a user on an admin-issued temporary password
+		// is confined to the change form (and logout) until they set their
+		// own. This runs BEFORE the 2FA-enrollment gate so a user under both
+		// flags lands here first; /account/password is enrollment-exempt for
+		// the same reason (no redirect loop). Ordering note: the login-time
+		// TOTP challenge is pre-session, so this post-session gate can never
+		// bypass it.
+		if user.MustChangePassword && !passwordChangeExempt(r.URL.Path) {
+			http.Redirect(w, r, "/account/password", http.StatusSeeOther)
+			return
+		}
 		// Forced enrollment: an admin-required user who hasn't enabled 2FA is
 		// confined to the account/logout pages until they finish setup.
 		if h.featureEnabled("twofa") && user.TOTPRequired && !user.TOTPEnabled && !enrollmentExempt(r.URL.Path) {
@@ -720,7 +733,7 @@ func parseTemplates() map[string]*template.Template {
 	pages := []string{
 		"login.html", "login_2fa.html", "notebooks.html", "note.html", "note_edit.html",
 		"admin_users.html", "admin_backup.html", "error.html",
-		"account.html", "twofa_codes.html", "forgot.html", "reset.html",
+		"account.html", "account_password.html", "twofa_codes.html", "forgot.html", "reset.html",
 		"admin_settings.html", "admin_database.html", "admin_audit.html", "import.html",
 		"export.html",
 	}
@@ -834,7 +847,18 @@ func (h *Handler) takeFlash(w http.ResponseWriter, r *http.Request) string {
 // forced-enrollment user completes 2FA setup.
 func enrollmentExempt(path string) bool {
 	switch path {
-	case "/account", "/account/2fa/setup", "/account/2fa/enable", "/account/2fa/disable", "/logout":
+	case "/account", "/account/2fa/setup", "/account/2fa/enable", "/account/2fa/disable",
+		"/account/password", "/logout":
+		return true
+	}
+	return false
+}
+
+// passwordChangeExempt reports whether a path stays reachable while a
+// must-change-password user completes their forced reset.
+func passwordChangeExempt(path string) bool {
+	switch path {
+	case "/account/password", "/logout":
 		return true
 	}
 	return false

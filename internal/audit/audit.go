@@ -34,6 +34,11 @@ const (
 	UserDisable     = "admin.user.disable"
 	UserEnable      = "admin.user.enable"
 	UserPassword    = "admin.user.password_reset"
+	UserInviteSent  = "admin.user.invite_sent"
+	UserForceReset  = "admin.user.force_reset"
+	// UserPasswordChange is the self-service change on /account/password
+	// (distinct from an admin reset and from the emailed-token reset).
+	UserPasswordChange = "user.password_change"
 	SettingsChange  = "settings.change"
 	BrandingChange  = "branding.change"
 	QuotaChange     = "quota.change"

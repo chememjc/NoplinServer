@@ -186,6 +186,9 @@ func (h *Handler) handleReset(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		u.PasswordHash = string(hash)
+		// The user just proved mailbox control and chose their own password:
+		// any admin-issued must-change flag is satisfied.
+		u.MustChangePassword = false
 		u.UpdatedTime = h.now()
 		if err := q.UpdateUser(r.Context(), u); err != nil {
 			return err

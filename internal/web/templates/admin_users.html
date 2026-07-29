@@ -35,6 +35,7 @@
           <form class="inline" method="post" action="/admin/users/{{.ID}}/password">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
             <input type="password" name="password" placeholder="new password" required>
+            <label class="check"><input type="checkbox" name="force_reset" value="1"> must change at next login</label>
             <button type="submit" class="linkbtn">Reset</button>
           </form>
           {{if $.Data.TwoFA}}
@@ -64,7 +65,11 @@
 <form class="stack narrow" method="post" action="/admin/users">
   <input type="hidden" name="csrf" value="{{.CSRFToken}}">
   <label>Email <input type="email" name="email" required></label>
-  <label>Password <input type="password" name="password" required></label>
+  <label class="check"><input type="checkbox" name="force_reset" value="1" checked> Require password change at first login</label>
+  <p class="muted">When checked, the server generates a temporary password and emails it to the user
+  (leave the password field empty). Uncheck to set a permanent password yourself — permanent
+  passwords are never emailed; give it to the user directly.</p>
+  <label>Password <input type="password" name="password"></label>
   <label class="check"><input type="checkbox" name="admin" value="1"> Administrator</label>
   <button type="submit">Create user</button>
 </form>
