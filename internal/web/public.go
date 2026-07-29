@@ -38,12 +38,13 @@ type publicShareData struct {
 	// verbatim; the content is generated from a fixed chroma style, never from
 	// user input.
 	ChromaCSS template.CSS
-	// AppName and FaviconVersion drive the footer credit and the favicon
-	// link; populated centrally in renderPublic like ChromaCSS is. The
-	// public page's CSP (img-src 'self' data:) already permits the favicon
-	// fetch, so no CSP change is needed here.
+	// AppName, FaviconVersion and LogoVersion drive the footer credit, the
+	// favicon link and the header logo; populated centrally in renderPublic
+	// like ChromaCSS is. The public page's CSP (img-src 'self' data:) already
+	// permits the favicon and logo fetches, so no CSP change is needed here.
 	AppName        string
 	FaviconVersion string
+	LogoVersion    string
 	ShareID        string
 	Locked         bool // password required, not yet unlocked
 	BadPass        bool // last unlock attempt was wrong
@@ -345,6 +346,7 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 	data.ChromaCSS = chromaCSS
 	data.AppName = h.appName()
 	data.FaviconVersion = h.settings.String(settings.BrandingFaviconVersion, "0")
+	data.LogoVersion = h.settings.String(settings.BrandingLogoVersion, "0")
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)

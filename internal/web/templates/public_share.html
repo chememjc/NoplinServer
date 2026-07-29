@@ -36,10 +36,13 @@
     input[type=password] { padding: 0.5rem; border: 1px solid #dde1e6; border-radius: 6px; }
     button { padding: 0.5rem 1rem; border: 0; border-radius: 6px; background: #2f6fed; color: #fff; cursor: pointer; }
     footer { max-width: 760px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
+    .brandbar { max-width: 760px; margin: 0 auto 1rem; }
+    .brandbar .brandlogo { height: 2rem; width: auto; display: block; }
   </style>
   <style>{{.ChromaCSS}}</style>
 </head>
 <body>
+  <header class="brandbar"><a href="/login" title="Sign in"><img class="brandlogo" src="/branding/logo?v={{.LogoVersion}}" alt="{{.AppName}}"></a></header>
   <main>
     {{if .NotFound}}
       <h1>Not found</h1>

@@ -194,6 +194,10 @@ func TestPublishAndUnpublish(t *testing.T) {
 	if strings.Contains(pbody, "Log out") || strings.Contains(pbody, userEmail) {
 		t.Fatalf("public page leaked authenticated chrome:\n%s", pbody)
 	}
+	// The branding header renders the logo as a link back to the login page.
+	if !strings.Contains(pbody, `src="/branding/logo?v=`) || !strings.Contains(pbody, `href="/login"`) {
+		t.Fatalf("public page missing logo/login header:\n%s", pbody)
+	}
 	if got := presp.Header.Get("Content-Security-Policy"); got != publicCSP {
 		t.Fatalf("public CSP = %q, want %q", got, publicCSP)
 	}
@@ -232,6 +236,10 @@ func TestPublishPasswordProtected(t *testing.T) {
 	}
 	if !strings.Contains(pbody, "Password required") || strings.Contains(pbody, "top secret body") {
 		t.Fatalf("locked page should hide body:\n%s", pbody)
+	}
+	// The branding header renders on the locked state too.
+	if !strings.Contains(pbody, `src="/branding/logo?v=`) || !strings.Contains(pbody, `href="/login"`) {
+		t.Fatalf("locked page missing logo/login header:\n%s", pbody)
 	}
 
 	// Wrong password: stays locked.
@@ -375,6 +383,9 @@ func TestFolderShareInviteAndAccept(t *testing.T) {
 	}
 	if !strings.Contains(body, "pending") || !strings.Contains(body, "read-only") {
 		t.Fatalf("recipient status/access missing:\n%s", body)
+	}
+	if !strings.Contains(body, "Stop sharing this notebook") {
+		t.Fatalf("unshare button label missing on owner page:\n%s", body)
 	}
 
 	// The invitee accepts via the handler.
