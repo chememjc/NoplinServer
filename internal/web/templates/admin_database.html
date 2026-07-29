@@ -1,6 +1,7 @@
 {{define "body"}}
 <h1>Database</h1>
 <div class="card">
+  <p><strong>Server version:</strong> <code>{{.Data.Version}}</code></p>
   <p><strong>Driver:</strong> {{.Data.Driver}}</p>
   <p><strong>Reachable:</strong> {{if .Data.Reachable}}yes ({{.Data.LatencyMillis}} ms ping){{else}}no{{end}}</p>
   {{if .Data.Error}}<p class="muted">Error: {{.Data.Error}}</p>{{end}}

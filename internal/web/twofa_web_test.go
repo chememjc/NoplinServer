@@ -99,6 +99,82 @@ func TestLogin2FAChallengeFlow(t *testing.T) {
 	}
 }
 
+// TestLogin2FAFieldAutofillSignals pins the markup password managers key on
+// to offer TOTP autofill on the challenge page. Bitwarden qualifies a field
+// via autocomplete="one-time-code" or strong keywords ("totp",
+// "verification code") in its id/name/labels — but DISQUALIFIES it when
+// "recovery" or "backup" appears in any of those signals, including text to
+// the left of / above the field. So: the positive signals must be present,
+// the account email must ride along for multi-step association, and the
+// recovery-code hint may only appear AFTER the form closes.
+func TestLogin2FAFieldAutofillSignals(t *testing.T) {
+	e := newTestEnv(t)
+	e.enroll2FA(t)
+
+	resp := e.postForm("/login", url.Values{"email": {userEmail}, "password": {userPass}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login status %d", resp.StatusCode)
+	}
+	resp, body := e.get("/login/2fa")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("challenge page status %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("Cache-Control = %q, want no-store (page embeds the account email)", cc)
+	}
+
+	for _, want := range []string{
+		`id="totp"`,
+		`autocomplete="one-time-code"`,
+		`inputmode="numeric"`,
+		`Verification code`,
+		`autocomplete="username"`,
+		`value="` + userEmail + `"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("challenge page missing autofill signal %q", want)
+		}
+	}
+
+	lower := strings.ToLower(body)
+	formEnd := strings.Index(lower, "</form>")
+	if formEnd < 0 {
+		t.Fatal("no form on the challenge page")
+	}
+	for _, banned := range []string{"recovery", "backup"} {
+		if i := strings.Index(lower, banned); i >= 0 && i < formEnd {
+			t.Errorf("%q appears before the form closes (index %d < %d) — poisons password-manager OTP detection", banned, i, formEnd)
+		}
+	}
+
+	// The failure re-render must stay clean too: its error wording renders
+	// above the field, where a "recovery" would disqualify autofill on retry.
+	resp = e.postForm("/login/2fa", url.Values{"code": {"000000"}})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong code status %d", resp.StatusCode)
+	}
+	req, err := http.NewRequest(http.MethodPost, e.srv.URL+"/login/2fa", strings.NewReader(url.Values{"code": {"000000"}}.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(rr.Body)
+	rr.Body.Close()
+	lower = strings.ToLower(string(b))
+	if formEnd = strings.Index(lower, "</form>"); formEnd < 0 {
+		t.Fatal("no form on the failure re-render")
+	}
+	for _, banned := range []string{"recovery", "backup"} {
+		if i := strings.Index(lower, banned); i >= 0 && i < formEnd {
+			t.Errorf("failure re-render: %q before the form closes — poisons autofill on retry", banned)
+		}
+	}
+}
+
 // TestLogin2FAEnforcedWhenFeatureDisabled asserts that turning feature.twofa
 // off does NOT downgrade an already-enrolled user to password-only login
 // (Fix 2): the second-factor challenge still runs and no full session is issued

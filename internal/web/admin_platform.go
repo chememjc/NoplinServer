@@ -58,6 +58,9 @@ type adminSettingsData struct {
 	AppNameSrc     string
 	LogoVersion    string
 	FaviconVersion string
+	// Version is the server build version, so an admin can tell what is
+	// actually running without shell access.
+	Version string
 }
 
 func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -95,6 +98,7 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 		AppNameSrc:     appNameSrc,
 		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
 		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
+		Version:        h.versionString(),
 	})
 }
 
@@ -207,6 +211,8 @@ type tableCount struct {
 }
 
 type adminDatabaseData struct {
+	// Version is the server build version (see adminSettingsData.Version).
+	Version       string
 	Driver        string
 	Reachable     bool
 	LatencyMillis int64
@@ -219,7 +225,7 @@ type adminDatabaseData struct {
 }
 
 func (h *Handler) handleAdminDatabase(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
-	data := adminDatabaseData{Driver: h.cfg.DB.Driver}
+	data := adminDatabaseData{Version: h.versionString(), Driver: h.cfg.DB.Driver}
 	if data.Driver == "" {
 		data.Driver = "sqlite"
 	}
@@ -341,9 +347,9 @@ func (h *Handler) handleAdminAudit(w http.ResponseWriter, r *http.Request, user 
 
 func (h *Handler) handleAdminUserQuota(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	id := r.PathValue("id")
-	n, err := strconv.ParseInt(r.PostFormValue("max_total_size"), 10, 64)
-	if err != nil || n < 0 {
-		h.setFlash(w, "Quota must be a non-negative integer (bytes; 0 = unlimited).")
+	n, err := parseMB(r.PostFormValue("max_total_size_mb"))
+	if err != nil {
+		h.setFlash(w, "Quota must be a non-negative number of MB (0 = unlimited).")
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}

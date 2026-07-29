@@ -17,10 +17,10 @@
           </td>
         {{end}}
         <td>
-          {{.TotalSize}} / {{if .MaxTotalSize}}{{.MaxTotalSize}}{{else}}&infin;{{end}} bytes
+          {{.TotalSizeMB}} / {{if .MaxTotalSize}}{{.MaxTotalSizeMB}}{{else}}&infin;{{end}} MB
           <form class="inline" method="post" action="/admin/users/{{.ID}}/quota">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
-            <input type="number" name="max_total_size" min="0" value="{{.MaxTotalSize}}" style="width:8rem">
+            <input type="number" name="max_total_size_mb" min="0" step="any" value="{{.MaxTotalSizeMB}}" style="width:8rem" title="Quota in MB (0 = unlimited)">
             <button type="submit" class="linkbtn">Set</button>
           </form>
         </td>
