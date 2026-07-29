@@ -231,6 +231,14 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	// share id could be used to read ANY of the owner's resources by guessing or
 	// enumerating ids. A resource is referenced when its Joplin link form
 	// (`:/<resID>`) appears in the note body.
+	//
+	// Both reads here are access-scoped AS THE PUBLISHER (share.OwnerID, who
+	// for a recipient-created publish is the recipient, not the note's
+	// owner). That is the fail-closed property: the moment the publisher
+	// loses access to the note or the resource, this 404s — and a
+	// write-capable recipient cannot exfiltrate arbitrary owner resources by
+	// editing `:/<id>` references into a shared note, because the resource
+	// itself must also be granted to them.
 	note, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
 	if err != nil {
 		h.publicServerError(w, err)
@@ -240,7 +248,19 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), share.OwnerID, ".resource/"+resID)
+	meta, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, resID)
+	if err != nil {
+		h.publicServerError(w, err)
+		return
+	}
+	if meta == nil {
+		http.NotFound(w, r)
+		return
+	}
+	// The blob is stored under the resource OWNER's namespace (meta.UserID),
+	// which for shared-notebook resources is the uploader, not necessarily
+	// the publisher.
+	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), meta.UserID, ".resource/"+resID)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
@@ -253,11 +273,9 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	// served with their real Content-Type and inline; everything else is an
 	// opaque octet-stream attachment (with nosniff, so no MIME confusion).
 	mime := ""
-	if meta, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, resID); err == nil && meta != nil {
-		if doc, err := serial.ParseDoc(meta.Content); err == nil {
-			if m, ok := doc.GetProp("mime"); ok {
-				mime = m
-			}
+	if doc, err := serial.ParseDoc(meta.Content); err == nil {
+		if m, ok := doc.GetProp("mime"); ok {
+			mime = m
 		}
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")

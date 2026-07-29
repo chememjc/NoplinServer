@@ -132,15 +132,12 @@ func TestPublicResourceReferencedOnly(t *testing.T) {
 	otherID := model.NewID()
 	noteID := e.createNote(folderID, "With image", "See ![pic](:/"+resID+") here", token)
 
-	// Two resource blobs owned by the same user: one referenced by the note's
-	// body, one not.
+	// Two full resources (meta + blob) owned by the same user: one referenced
+	// by the note's body, one not. The public route resolves the meta item
+	// publisher-access-scoped, so both halves must exist like real sync data.
 	ctx := context.Background()
-	if _, err := e.items.Save(ctx, e.user, ".resource/"+resID, []byte("REFERENCED-BLOB"), ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.items.Save(ctx, e.user, ".resource/"+otherID, []byte("SECRET-BLOB"), ""); err != nil {
-		t.Fatal(err)
-	}
+	seedResource(t, e, e.user, resID, "ref.png", "image/png", []byte("REFERENCED-BLOB"))
+	seedResource(t, e, e.user, otherID, "other.png", "image/png", []byte("SECRET-BLOB"))
 
 	resp := e.postForm("/notes/"+noteID+"/publish", url.Values{"csrf": {token}, "expiry": {"never"}})
 	if resp.StatusCode != http.StatusSeeOther {

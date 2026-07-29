@@ -333,9 +333,15 @@ type noteViewData struct {
 	Encrypted bool
 	Body      template.HTML
 	// Sharing status (deliverable 3 & 5).
-	Share            *shareView // non-nil when this note is published
-	FolderShared     bool       // the note's parent notebook is shared
-	FolderRecipients int        // number of recipients on that folder share
+	Share *shareView // non-nil when the VIEWER published this note
+	// OtherShares are publish links other users created over this note (the
+	// note's owner sees recipient-created links here and can remove them).
+	OtherShares []otherShareView
+	// CanPublish: the publish form renders (owner always; an accepted
+	// folder-share recipient when the share allows recipient publishing).
+	CanPublish       bool
+	FolderShared     bool // the note's parent notebook is shared
+	FolderRecipients int  // number of recipients on that folder share
 	// ShareOpen reopens the sharing <details> panel right after a publish or
 	// unpublish redirects back here (see shares.go's ?sharing=1 query).
 	ShareOpen bool
@@ -361,6 +367,15 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		return
 	} else {
 		data.Share = h.newShareView(info.NoteShare)
+		for i := range info.NoteShares {
+			if info.NoteShares[i].Own {
+				continue
+			}
+			data.OtherShares = append(data.OtherShares, otherShareView{
+				View:           h.newShareView(&info.NoteShares[i].Share),
+				PublisherEmail: info.NoteShares[i].PublisherEmail,
+			})
+		}
 		// Owner-only password reveal: ShareByNote is viewer-scoped, so only
 		// the publish creator ever gets a non-nil NoteShare here. A plain GET
 		// is safe — no state changes, the page is no-store, and the global
@@ -369,6 +384,12 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 			data.Share.Password = info.NoteShare.PasswordPlain
 			data.ShareOpen = true
 		}
+	}
+	if can, err := h.shares.MayPublish(r.Context(), user, jopID); err != nil {
+		h.serverError(w, r, err)
+		return
+	} else {
+		data.CanPublish = can
 	}
 	// Shared-with-users status inherited from the (root) parent notebook.
 	if it.JopParentID != "" {

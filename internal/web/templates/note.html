@@ -87,6 +87,8 @@
       </form>
     {{else if .Data.Encrypted}}
       <p class="muted">Encrypted notes cannot be published from the web UI.</p>
+    {{else if not .Data.CanPublish}}
+      <p class="muted">This note is not published. Publishing shared notes is not enabled for you on this notebook.</p>
     {{else}}
       <p class="muted">This note is not published.</p>
       <form class="stack" method="post" action="/notes/{{.Data.JopID}}/publish">
@@ -107,6 +109,19 @@
         </label>
         <button type="submit">Publish note</button>
       </form>
+    {{end}}
+    {{range .Data.OtherShares}}
+      <div class="othershare">
+        <p>Published by <strong>{{.PublisherEmail}}</strong>{{if .View.PasswordProtected}} (password protected){{end}}{{if .View.Expired}} <strong class="danger">(expired)</strong>{{end}}:</p>
+        <p class="publiclink">
+          <input type="text" readonly value="{{.View.PublicURL}}" onclick="this.select()" size="60">
+        </p>
+        <form class="inline" method="post" action="/shares/{{.View.ID}}/unshare" data-confirm="Remove this public link created by {{.PublisherEmail}}?">
+          <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+          <input type="hidden" name="back" value="/notes/{{$.Data.JopID}}?sharing=1">
+          <button type="submit" class="btn danger">Remove this link</button>
+        </form>
+      </div>
     {{end}}
   </details>
 </article>

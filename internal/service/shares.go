@@ -53,9 +53,21 @@ type InvitationView struct {
 	OwnerEmail string
 }
 
+// NoteShareView is one publish link on a note as seen by a viewer: the share,
+// who created it, and whether the viewer is that publisher.
+type NoteShareView struct {
+	Share          model.Share
+	PublisherEmail string
+	Own            bool
+}
+
 // ShareInfo summarizes an item's sharing status for status indicators.
 type ShareInfo struct {
-	NoteShare   *model.Share // non-nil if the note is published
+	NoteShare *model.Share // non-nil if the VIEWER published the note
+	// NoteShares lists every publish link visible to the viewer: for the
+	// note's owner, all of them (including recipient-created links, so the
+	// owner can see and tear them down); for anyone else, just their own.
+	NoteShares  []NoteShareView
 	FolderShare *model.Share // non-nil if the folder is shared
 	Recipients  []ShareUserView
 }
@@ -157,12 +169,38 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		}
 		// ItemByJopID is ACCESS-scoped, so it also resolves notes this caller
 		// only receives through a folder share. Publishing makes a note
-		// world-readable at an anonymous URL; only the owner may do that.
-		// Without this check a read-only recipient could expose the owner's
-		// note publicly, and the owner would see neither a badge nor an
-		// unpublish control (ShareByNote is scoped to the owner's id).
+		// world-readable at an anonymous URL, so a non-owner may do it ONLY
+		// when the folder share covering the note explicitly opts in
+		// (allow_recipient_publish) and the caller is an accepted recipient.
+		// The publish row is then OWNED BY THE RECIPIENT (idempotency via
+		// ShareByNote is per-publisher, so an owner link and a recipient link
+		// may coexist for the same note); revocation hooks tear recipient
+		// links down when their access ends, and the public page fails closed
+		// regardless because its note read is access-scoped as the publisher.
 		if item.UserID != owner.ID {
-			return fmt.Errorf("%w: only the owner may publish this note", ErrForbidden)
+			if item.JopEncryptionApplied {
+				return fmt.Errorf("%w: encrypted notes cannot be published", ErrShareNotAllowed)
+			}
+			if item.JopShareID == "" {
+				return fmt.Errorf("%w: only the owner may publish this note", ErrForbidden)
+			}
+			fs, err := q.ShareByID(ctx, item.JopShareID)
+			if err != nil {
+				return err
+			}
+			if fs == nil || fs.Type != model.ShareFolder {
+				return fmt.Errorf("%w: only the owner may publish this note", ErrForbidden)
+			}
+			if !fs.AllowRecipientPublish {
+				return fmt.Errorf("%w: the notebook owner has not allowed recipients to publish", ErrForbidden)
+			}
+			su, err := q.ShareUserByShareAndUser(ctx, fs.ID, owner.ID)
+			if err != nil {
+				return err
+			}
+			if su == nil || su.Status != model.ShareAccepted {
+				return fmt.Errorf("%w: only accepted recipients may publish", ErrForbidden)
+			}
 		}
 		if item.JopType != model.JopNote {
 			return fmt.Errorf("%w: item is not a note", ErrShareNotAllowed)
@@ -205,10 +243,13 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 	return out, nil
 }
 
-// DeleteShare (unshare) removes a share. Owner-only. For a folder share it
-// revokes every accepted recipient's access (recording a delete per item),
-// removes all memberships, then deletes the share row. For a note-publish link
-// it just deletes the row.
+// DeleteShare (unshare) removes a share. For a folder share (strictly
+// owner-only) it revokes every accepted recipient's access (recording a
+// delete per item), tears down any publish links recipients created inside
+// it, removes all memberships, then deletes the share row. For a note-publish
+// link it deletes the row (and its anonymous-edit backup); the NOTE's owner
+// may always do this too, so an owner can kill a recipient-created public
+// link over their own note.
 func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID string) error {
 	now := s.now()
 	var wasFolderShare bool
@@ -221,15 +262,36 @@ func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID str
 			return fmt.Errorf("%w: share %q", ErrNotFound, shareID)
 		}
 		if share.OwnerID != owner.ID {
-			return fmt.Errorf("%w: not the share owner", ErrForbidden)
+			ok := false
+			if share.Type == model.ShareNote {
+				it, err := q.ItemMetaByID(ctx, share.ItemID)
+				if err != nil {
+					return err
+				}
+				ok = it != nil && it.UserID == owner.ID
+			}
+			if !ok {
+				return fmt.Errorf("%w: not the share owner", ErrForbidden)
+			}
 		}
 		wasFolderShare = share.Type == model.ShareFolder
+		if share.Type == model.ShareNote {
+			if err := q.ShareEditBackupDelete(ctx, share.ID); err != nil {
+				return err
+			}
+		}
 		if share.Type == model.ShareFolder {
 			accepted, err := q.AcceptedShareUserIDs(ctx, share.ID)
 			if err != nil {
 				return err
 			}
 			for _, uid := range accepted {
+				// Order matters: recipient publish links are found via the
+				// items' share stamps, which UnstampShare clears after this
+				// transaction commits.
+				if err := revokeRecipientPublishes(ctx, q, share.ID, uid); err != nil {
+					return err
+				}
 				if err := revokeUserFromShare(ctx, q, share.ID, uid, now); err != nil {
 					return err
 				}
@@ -336,6 +398,11 @@ func (s *Shares) Respond(ctx context.Context, user *model.User, shareUserID stri
 			su.Status = model.ShareAccepted
 		} else {
 			su.Status = model.ShareRejected
+			// Cheap and defensive: a user who was accepted and published, then
+			// re-responds with a reject, loses those links with the access.
+			if err := revokeRecipientPublishes(ctx, q, su.ShareID, su.UserID); err != nil {
+				return err
+			}
 		}
 		su.UpdatedTime = now
 		shareID = su.ShareID
@@ -399,6 +466,9 @@ func (s *Shares) Leave(ctx context.Context, user *model.User, shareUserID string
 		if su.UserID != user.ID {
 			return fmt.Errorf("%w: not your membership", ErrForbidden)
 		}
+		if err := revokeRecipientPublishes(ctx, q, su.ShareID, su.UserID); err != nil {
+			return err
+		}
 		if err := revokeUserFromShare(ctx, q, su.ShareID, su.UserID, now); err != nil {
 			return err
 		}
@@ -427,6 +497,9 @@ func (s *Shares) RemoveShareUser(ctx context.Context, requester *model.User, sha
 		isOwner := share != nil && share.OwnerID == requester.ID
 		if !isInvitee && !isOwner {
 			return fmt.Errorf("%w: not permitted to remove this membership", ErrForbidden)
+		}
+		if err := revokeRecipientPublishes(ctx, q, su.ShareID, su.UserID); err != nil {
+			return err
 		}
 		if err := revokeUserFromShare(ctx, q, su.ShareID, su.UserID, now); err != nil {
 			return err
@@ -488,6 +561,78 @@ func (s *Shares) SetRecipientCanWrite(ctx context.Context, owner *model.User, sh
 		su.CanWrite = canWrite
 		su.UpdatedTime = s.now()
 		return q.UpdateShareUser(ctx, su)
+	})
+}
+
+// revokeRecipientPublishes deletes every publish (type 1) share userID created
+// for a note currently stamped into folder share fsID, along with any
+// anonymous-edit backups. Runs inside the caller's transaction. Called
+// whenever the user's participation in fsID ends (leave, removal, rejection,
+// share deletion) or the owner turns recipient publishing off — a recipient's
+// public links must not outlive the access that justified them. Defense in
+// depth: even a missed row fails closed at the public page, whose note read
+// is access-scoped as the publisher.
+func revokeRecipientPublishes(ctx context.Context, q store.Q, fsID, userID string) error {
+	owned, err := q.SharesByOwner(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for i := range owned {
+		if owned[i].Type != model.ShareNote {
+			continue
+		}
+		it, err := q.ItemMetaByID(ctx, owned[i].ItemID)
+		if err != nil {
+			return err
+		}
+		if it != nil && it.JopShareID == fsID && it.UserID != userID {
+			if err := q.ShareEditBackupDelete(ctx, owned[i].ID); err != nil {
+				return err
+			}
+			if err := q.DeleteShare(ctx, owned[i].ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// SetAllowRecipientPublish toggles recipient publishing on a folder share
+// (owner-only). Turning it OFF also revokes every publish link a recipient
+// created inside the share — the permission's removal must fail closed, not
+// leave existing public links standing.
+func (s *Shares) SetAllowRecipientPublish(ctx context.Context, owner *model.User, shareID string, allow bool) error {
+	return s.st.WriteTx(ctx, func(q store.Q) error {
+		share, err := q.ShareByID(ctx, shareID)
+		if err != nil {
+			return err
+		}
+		if share == nil {
+			return fmt.Errorf("%w: share %q", ErrNotFound, shareID)
+		}
+		if share.OwnerID != owner.ID {
+			return fmt.Errorf("%w: not the share owner", ErrForbidden)
+		}
+		if share.Type != model.ShareFolder {
+			return fmt.Errorf("%w: only folder shares have recipient publishing", ErrShareNotAllowed)
+		}
+		share.AllowRecipientPublish = allow
+		share.UpdatedTime = s.now()
+		if err := q.UpdateShare(ctx, share); err != nil {
+			return err
+		}
+		if !allow {
+			members, err := q.ShareUsersByShare(ctx, share.ID)
+			if err != nil {
+				return err
+			}
+			for i := range members {
+				if err := revokeRecipientPublishes(ctx, q, share.ID, members[i].UserID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 
@@ -595,6 +740,33 @@ func (s *Shares) ShareInfoByJopID(ctx context.Context, owner *model.User, jopID 
 	}
 	info.NoteShare = note
 
+	// The note's OWNER additionally sees every publish link over their item,
+	// including recipient-created ones. The ItemID filter is the
+	// authorization: jop ids can collide across accounts (export/import), so
+	// only shares pointing at the viewer's own item row qualify.
+	if item, err := q.ItemByJopID(ctx, owner.ID, jopID); err != nil {
+		return nil, err
+	} else if item != nil && item.UserID == owner.ID && item.JopType == model.JopNote {
+		all, err := q.NoteSharesByJopID(ctx, jopID)
+		if err != nil {
+			return nil, err
+		}
+		for i := range all {
+			if all[i].ItemID != item.ID {
+				continue
+			}
+			v := NoteShareView{Share: all[i], Own: all[i].OwnerID == owner.ID}
+			if u, err := q.UserByID(ctx, all[i].OwnerID); err != nil {
+				return nil, err
+			} else if u != nil {
+				v.PublisherEmail = u.Email
+			}
+			info.NoteShares = append(info.NoteShares, v)
+		}
+	} else if note != nil {
+		info.NoteShares = []NoteShareView{{Share: *note, PublisherEmail: owner.Email, Own: true}}
+	}
+
 	folder, err := q.ShareByFolder(ctx, owner.ID, jopID)
 	if err != nil {
 		return nil, err
@@ -608,6 +780,39 @@ func (s *Shares) ShareInfoByJopID(ctx context.Context, owner *model.User, jopID 
 		info.Recipients = recips
 	}
 	return info, nil
+}
+
+// MayPublish reports whether user may publish the note with the given jop id:
+// the owner always may; an accepted recipient may when the covering folder
+// share opts in and the note is not encrypted. It mirrors PublishNote's
+// checks without writing, for the web UI's publish-form visibility.
+func (s *Shares) MayPublish(ctx context.Context, user *model.User, jopID string) (bool, error) {
+	q := s.st.Read()
+	item, err := q.ItemByJopID(ctx, user.ID, jopID)
+	if err != nil || item == nil {
+		return false, err
+	}
+	if item.JopType != model.JopNote {
+		return false, nil
+	}
+	if item.UserID == user.ID {
+		return true, nil
+	}
+	if item.JopEncryptionApplied || item.JopShareID == "" {
+		return false, nil
+	}
+	fs, err := q.ShareByID(ctx, item.JopShareID)
+	if err != nil {
+		return false, err
+	}
+	if fs == nil || fs.Type != model.ShareFolder || !fs.AllowRecipientPublish {
+		return false, nil
+	}
+	su, err := q.ShareUserByShareAndUser(ctx, fs.ID, user.ID)
+	if err != nil {
+		return false, err
+	}
+	return su != nil && su.Status == model.ShareAccepted, nil
 }
 
 // PublicNoteShare returns a published (type-1) note share by id for the public

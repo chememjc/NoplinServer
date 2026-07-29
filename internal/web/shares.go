@@ -55,6 +55,13 @@ func (h *Handler) newShareView(s *model.Share) *shareView {
 	return v
 }
 
+// otherShareView is a publish link someone else created over the viewer's
+// note (recipient publishing), for the owner's oversight list.
+type otherShareView struct {
+	View           *shareView
+	PublisherEmail string
+}
+
 // publishDurations maps the publish form's expiry select values to a duration
 // added to "now" (0 => never expires).
 var publishDurations = map[string]time.Duration{
@@ -115,13 +122,41 @@ func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	masterKeyID := h.folderMasterKeyID(r.Context(), user.ID, jopID)
-	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID); err != nil {
+	share, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID)
+	if err != nil {
 		h.shareError(w, r, err, "/notebooks?folder="+jopID+"&sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareCreate, jopID, "folder", h.clientIP(r))
+	if r.PostFormValue("allow_recipient_publish") != "" {
+		if err := h.shares.SetAllowRecipientPublish(r.Context(), user, share.ID, true); err != nil {
+			h.shareError(w, r, err, "/notebooks?folder="+jopID+"&sharing=1")
+			return
+		}
+		h.audit.Record(r.Context(), user, "", audit.ShareRecipientPublish, share.ID, "allow=true", h.clientIP(r))
+	}
 	h.setFlash(w, "Notebook shared.")
 	http.Redirect(w, r, "/notebooks?folder="+jopID+"&sharing=1", http.StatusSeeOther)
+}
+
+// handleShareRecipientPublish (POST /shares/{shareID}/recipient_publish) lets
+// the owner toggle whether accepted recipients may publish notes inside the
+// share. Turning it off also revokes recipient-created publish links
+// (service-side).
+func (h *Handler) handleShareRecipientPublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	shareID := r.PathValue("shareID")
+	allow := r.PostFormValue("allow") != ""
+	if err := h.shares.SetAllowRecipientPublish(r.Context(), user, shareID, allow); err != nil {
+		h.shareError(w, r, err, "/notebooks?sharing=1")
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareRecipientPublish, shareID, "allow="+boolStr(allow), h.clientIP(r))
+	if allow {
+		h.setFlash(w, "Recipients may now publish notes from this notebook.")
+	} else {
+		h.setFlash(w, "Recipient publishing disabled; any links recipients created have been removed.")
+	}
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 // folderMasterKeyID best-effort reads a root folder item's master_key_id prop
@@ -145,13 +180,20 @@ func (h *Handler) folderMasterKeyID(ctx context.Context, userID, jopID string) s
 
 func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	shareID := r.PathValue("shareID")
+	// The note page reuses this route to tear down publish links (including
+	// recipient-created ones the note's owner may delete); `back` returns
+	// there. Same-site absolute paths only (open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
 	if err := h.shares.DeleteShare(r.Context(), user, shareID); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+		h.shareError(w, r, err, back)
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareUnshare, shareID, "", h.clientIP(r))
-	h.setFlash(w, "Notebook unshared.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	h.setFlash(w, "Share removed.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {

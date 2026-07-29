@@ -365,6 +365,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /notebooks/{jopID}/share", h.authed(h.handleNotebookShare))
 	h.mux.HandleFunc("POST /shares/{shareID}/invite", h.authed(h.handleShareInvite))
 	h.mux.HandleFunc("POST /shares/{shareID}/unshare", h.authed(h.handleShareUnshare))
+	h.mux.HandleFunc("POST /shares/{shareID}/recipient_publish", h.authed(h.handleShareRecipientPublish))
 	h.mux.HandleFunc("POST /share_users/{id}/accept", h.authed(h.handleShareUserAccept))
 	h.mux.HandleFunc("POST /share_users/{id}/reject", h.authed(h.handleShareUserReject))
 	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))

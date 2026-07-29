@@ -29,6 +29,9 @@ const (
 	ShareReject       = "share.reject"
 	ShareUnshare      = "share.unshare"
 	ShareAccessChange = "share.access_change"
+	// ShareRecipientPublish records the owner toggling whether accepted
+	// recipients may publish notes inside a folder share.
+	ShareRecipientPublish = "share.recipient_publish"
 	Publish           = "publish"
 	Unpublish         = "unpublish"
 	UserCreate        = "admin.user.create"

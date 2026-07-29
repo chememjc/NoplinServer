@@ -83,6 +83,15 @@
             <button type="submit">Invite</button>
             {{if .Share.MasterKeyID}}<span class="muted" title="End-to-end encrypted: the notebook key is sealed to each recipient in your browser">🔒 encrypted</span>{{end}}
           </form>
+          <form class="inline" method="post" action="/shares/{{.Share.ID}}/recipient_publish">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            {{if .Share.AllowRecipientPublish}}
+              <button type="submit" class="linkbtn" title="Recipients may currently publish notes from this notebook to public links; turning this off also removes links they created">Disallow recipient publishing</button>
+            {{else}}
+              <input type="hidden" name="allow" value="1">
+              <button type="submit" class="linkbtn" title="Allow recipients to publish notes from this notebook to public links">Allow recipient publishing</button>
+            {{end}}
+          </form>
           <form class="inline" method="post" action="/shares/{{.Share.ID}}/unshare" data-confirm="Stop sharing this notebook?">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
             <button type="submit" class="linkbtn danger">Stop sharing this notebook</button>
@@ -90,6 +99,7 @@
         {{else}}
           <form class="inline" method="post" action="/notebooks/{{.JopID}}/share">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <label class="inline"><input type="checkbox" name="allow_recipient_publish" value="1"> recipients may publish notes</label>
             <button type="submit">Share this notebook</button>
           </form>
         {{end}}
