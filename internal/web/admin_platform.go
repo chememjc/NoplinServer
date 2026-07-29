@@ -51,13 +51,11 @@ type adminSettingsData struct {
 	QuotaMB  string
 	QuotaSrc string
 	SMTP     smtpSettingsView
-	// Branding: current app-name override (and its source) plus the two
-	// asset cache-buster versions, used to build the logo/favicon preview
-	// URLs on the settings page.
-	AppName        string
-	AppNameSrc     string
-	LogoVersion    string
-	FaviconVersion string
+	// Branding: current app-name override (and its source) plus the
+	// logo/favicon gallery cards (logo first, favicon second).
+	AppName    string
+	AppNameSrc string
+	Galleries  []brandingGalleryView
 	// Version is the server build version, so an admin can tell what is
 	// actually running without shell access.
 	Version string
@@ -88,17 +86,26 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 		appNameSrc = "db"
 	}
 	quota := h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize)
+	logoGallery, err := h.brandingGalleryView(r.Context(), "logo")
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	faviconGallery, err := h.brandingGalleryView(r.Context(), "favicon")
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
 	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
-		Features:       feats,
-		Quota:          quota,
-		QuotaMB:        formatMB(quota),
-		QuotaSrc:       quotaSrc,
-		SMTP:           h.smtpSettingsView(),
-		AppName:        h.appName(),
-		AppNameSrc:     appNameSrc,
-		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
-		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
-		Version:        h.versionString(),
+		Features:   feats,
+		Quota:      quota,
+		QuotaMB:    formatMB(quota),
+		QuotaSrc:   quotaSrc,
+		SMTP:       h.smtpSettingsView(),
+		AppName:    h.appName(),
+		AppNameSrc: appNameSrc,
+		Galleries:  []brandingGalleryView{logoGallery, faviconGallery},
+		Version:    h.versionString(),
 	})
 }
 

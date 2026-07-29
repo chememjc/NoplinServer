@@ -398,8 +398,10 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /admin/settings/{key}", h.adminOnly(h.handleAdminSettingSet))
 	h.mux.HandleFunc("POST /admin/smtp", h.adminOnly(h.handleAdminSMTPSave))
 	h.mux.HandleFunc("POST /admin/smtp/test", h.adminOnly(h.handleAdminSMTPTest))
+	h.mux.HandleFunc("GET /admin/branding/{asset}/slot/{n}", h.adminOnly(h.handleAdminBrandingSlotPreview))
 	h.mux.HandleFunc("POST /admin/branding/{asset}", h.adminOnly(h.handleAdminBrandingUpload))
-	h.mux.HandleFunc("POST /admin/branding/{asset}/reset", h.adminOnly(h.handleAdminBrandingReset))
+	h.mux.HandleFunc("POST /admin/branding/{asset}/select", h.adminOnly(h.handleAdminBrandingSelect))
+	h.mux.HandleFunc("POST /admin/branding/{asset}/slot/{n}/delete", h.adminOnly(h.handleAdminBrandingSlotDelete))
 	h.mux.HandleFunc("GET /admin/database", h.adminOnly(h.handleAdminDatabase))
 	h.mux.HandleFunc("POST /admin/database/migrate", h.adminOnly(h.handleAdminDatabaseMigrate))
 	h.mux.HandleFunc("GET /admin/audit", h.adminOnly(h.handleAdminAudit))
@@ -636,7 +638,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "4"
+const staticAssetVersion = "5"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {

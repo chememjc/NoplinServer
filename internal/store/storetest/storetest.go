@@ -71,7 +71,8 @@ func testSettings(t *testing.T, s store.Store) {
 
 // testSettingBlobs round-trips a large binary value through setting_blobs,
 // including NUL and 0xFF bytes that would corrupt a TEXT column, then checks
-// overwrite and not-found semantics (absent key and post-delete).
+// overwrite and not-found semantics (absent key and post-delete), and finally
+// the metadata-only prefix listing.
 func testSettingBlobs(t *testing.T, s store.Store) {
 	ctx := context.Background()
 
@@ -123,6 +124,36 @@ func testSettingBlobs(t *testing.T, s store.Store) {
 	}
 	// Deleting a missing key is a no-op.
 	mustWrite(t, s, func(q store.Q) error { return q.SettingBlobDelete(ctx, "branding.logo") })
+
+	// Prefix listing returns metadata only (Content nil), filtered to the
+	// prefix and ordered by key ascending.
+	seed := []model.SettingBlob{
+		{Key: "branding.logo.1", Mime: "image/png", Content: []byte("l1"), UpdatedTime: 30},
+		{Key: "branding.logo.3", Mime: "image/webp", Content: []byte("l3"), UpdatedTime: 40},
+		{Key: "branding.favicon.1", Mime: "image/x-icon", Content: []byte("f1"), UpdatedTime: 50},
+	}
+	for i := range seed {
+		b := seed[i]
+		mustWrite(t, s, func(q store.Q) error { return q.SettingBlobSet(ctx, &b) })
+	}
+	list, err := s.Read().SettingBlobList(ctx, "branding.logo.")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("SettingBlobList = %+v err=%v, want exactly 2", list, err)
+	}
+	if list[0].Key != "branding.logo.1" || list[1].Key != "branding.logo.3" {
+		t.Fatalf("SettingBlobList order = [%q, %q], want [branding.logo.1, branding.logo.3]", list[0].Key, list[1].Key)
+	}
+	if list[0].Content != nil || list[1].Content != nil {
+		t.Fatal("SettingBlobList must leave Content nil")
+	}
+	if list[0].Mime != "image/png" || list[0].UpdatedTime != 30 ||
+		list[1].Mime != "image/webp" || list[1].UpdatedTime != 40 {
+		t.Fatalf("SettingBlobList metadata mismatch: %+v", list)
+	}
+	// An unmatched prefix lists empty.
+	if none, err := s.Read().SettingBlobList(ctx, "branding.banner."); err != nil || len(none) != 0 {
+		t.Fatalf("unmatched prefix should list empty, got %+v err=%v", none, err)
+	}
 }
 
 // testAuditLog exercises append + filtered, paginated query.

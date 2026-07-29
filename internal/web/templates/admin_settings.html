@@ -1,6 +1,7 @@
 {{define "body"}}
 <h1>Settings</h1>
-<p class="muted">Server version <code>{{.Data.Version}}</code> &mdash; a stored value overrides the config default. Toggling takes effect within a few seconds, no restart required.</p>
+<p class="muted">Server version <code>{{.Data.Version}}</code></p>
+<p class="muted">A stored value overrides the config default. Toggling takes effect within a few seconds, no restart required.</p>
 <table class="grid">
   <thead><tr><th>Feature</th><th>Effective</th><th>Source</th><th>Change</th></tr></thead>
   <tbody>
@@ -113,34 +114,36 @@
   </form>
 </div>
 
+{{range .Data.Galleries}}
 <div class="card">
-  <p><strong>Logo</strong></p>
-  <p class="muted">PNG, JPEG, WebP, or SVG (sanitized on upload). Up to 512 KiB.</p>
-  <p><img src="/branding/logo?v={{.Data.LogoVersion}}" alt="Current logo" style="height:2.5rem;width:auto;"></p>
-  <form method="post" action="/admin/branding/logo" enctype="multipart/form-data">
-    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <input type="file" name="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" required>
-    <button type="submit">Upload logo</button>
+  <p><strong>{{.Name}}</strong></p>
+  <p class="muted">{{.Hint}} Click an image to make it the active {{.Asset}}. {{.UsedSlots}}/{{.MaxSlots}} upload slots used.</p>
+  <div class="gallery">
+    {{$g := .}}
+    {{range .Items}}
+    <div class="gallery-item{{if .Active}} active{{end}}">
+      <form method="post" action="/admin/branding/{{$g.Asset}}/select">
+        <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+        <input type="hidden" name="item" value="{{.ID}}">
+        <button type="submit" class="gallery-pick" title="Use as {{$g.Asset}}"><img src="{{.URL}}" alt="{{.Label}}"></button>
+      </form>
+      {{if .Deletable}}
+      <form class="inline" method="post" action="/admin/branding/{{$g.Asset}}/slot/{{.ID}}/delete">
+        <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+        <button type="submit" class="gallery-del" title="Delete this upload">&times;</button>
+      </form>
+      {{end}}
+      <span class="gallery-label">{{.Label}}</span>
+    </div>
+    {{end}}
+  </div>
+  <form method="post" action="/admin/branding/{{.Asset}}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+    <input type="file" name="file" accept="{{.Accept}}" required{{if .UploadDisabled}} disabled{{end}}>
+    <button type="submit"{{if .UploadDisabled}} disabled{{end}}>Upload {{.Asset}}</button>
   </form>
-  <form class="inline" method="post" action="/admin/branding/logo/reset">
-    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <button type="submit" class="linkbtn">Reset to default logo</button>
-  </form>
+  {{if .UploadDisabled}}<p class="muted">All {{.MaxSlots}} slots are full and a default is selected &mdash; select an upload to replace it, or delete one to free a slot.</p>{{end}}
 </div>
-
-<div class="card">
-  <p><strong>Favicon</strong></p>
-  <p class="muted">PNG, JPEG, WebP, ICO, or SVG (sanitized on upload). Up to 128 KiB.</p>
-  <p><img src="/branding/favicon?v={{.Data.FaviconVersion}}" alt="Current favicon" style="height:2rem;width:auto;"></p>
-  <form method="post" action="/admin/branding/favicon" enctype="multipart/form-data">
-    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <input type="file" name="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml" required>
-    <button type="submit">Upload favicon</button>
-  </form>
-  <form class="inline" method="post" action="/admin/branding/favicon/reset">
-    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <button type="submit" class="linkbtn">Reset to default favicon</button>
-  </form>
-</div>
+{{end}}
 <script src="/static/app-admin-smtp.js?v={{.AssetVersion}}" defer></script>
 {{end}}

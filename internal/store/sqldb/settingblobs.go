@@ -25,6 +25,28 @@ func (q *queries) SettingBlobGet(ctx context.Context, key string) (*model.Settin
 	return &b, nil
 }
 
+// SettingBlobList returns metadata only — Key, Mime and UpdatedTime, with
+// Content left nil — for every blob whose key starts with prefix, ordered by
+// key ascending. prefix is always an internal constant with no SQL LIKE
+// metacharacters (callers must not pass user input), so it is used in LIKE
+// unescaped.
+func (q *queries) SettingBlobList(ctx context.Context, prefix string) ([]model.SettingBlob, error) {
+	rows, err := q.query(ctx, `SELECT skey, mime, updated_time FROM setting_blobs WHERE skey LIKE ? ORDER BY skey`, prefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.SettingBlob
+	for rows.Next() {
+		var b model.SettingBlob
+		if err := rows.Scan(&b.Key, &b.Mime, &b.UpdatedTime); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
 var settingBlobCols = []string{"skey", "mime", "content", "updated_time"}
 var settingBlobConflictCols = []string{"skey"}
 

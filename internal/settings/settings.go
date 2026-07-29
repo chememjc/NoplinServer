@@ -43,11 +43,19 @@ const (
 
 	// BrandingAppName overrides the product name shown in the web UI.
 	BrandingAppName = "branding.app_name"
-	// BrandingLogoVersion and BrandingFaviconVersion are cache-busters bumped
-	// on each asset upload, so a page render can key an <img>/<link> URL off
-	// the version string alone without querying the setting_blobs table.
+	// BrandingLogoVersion and BrandingFaviconVersion are the public
+	// ETag/cache-buster source, bumped on every upload, selection change, and
+	// deletion of the active slot, so a page render can key an <img>/<link>
+	// URL off the version string alone without querying the setting_blobs
+	// table.
 	BrandingLogoVersion    = "branding.logo_version"
 	BrandingFaviconVersion = "branding.favicon_version"
+	// BrandingLogoActive and BrandingFaviconActive select which gallery entry
+	// each asset serves: "default" (also the meaning when the key is absent),
+	// "alt-default" (the other asset's embedded default), or "1".."5" (upload
+	// slot number).
+	BrandingLogoActive    = "branding.logo.active"
+	BrandingFaviconActive = "branding.favicon.active"
 )
 
 // cacheTTL bounds how long a cached settings snapshot is served before a

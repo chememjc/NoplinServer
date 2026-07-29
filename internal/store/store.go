@@ -148,7 +148,12 @@ type Q interface {
 	// Setting blobs (binary settings values, e.g. admin-uploaded branding
 	// assets, stored outside the text-only settings table). SettingBlobGet
 	// returns (nil, nil) when key is absent, matching the other lookup methods.
+	// SettingBlobList returns metadata only — Key, Mime and UpdatedTime, with
+	// Content left nil — for every blob whose key starts with prefix, ordered
+	// by key ascending; prefix is always an internal constant and contains no
+	// SQL LIKE metacharacters (callers must not pass user input).
 	SettingBlobGet(ctx context.Context, key string) (*model.SettingBlob, error)
+	SettingBlobList(ctx context.Context, prefix string) ([]model.SettingBlob, error)
 	SettingBlobSet(ctx context.Context, b *model.SettingBlob) error
 	SettingBlobDelete(ctx context.Context, key string) error
 
