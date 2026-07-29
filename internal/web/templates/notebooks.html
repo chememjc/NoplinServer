@@ -80,7 +80,7 @@
           </form>
           <form class="inline" method="post" action="/shares/{{.Share.ID}}/unshare" data-confirm="Stop sharing this notebook?">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
-            <button type="submit" class="linkbtn danger">Unshare notebook</button>
+            <button type="submit" class="linkbtn danger">Stop sharing this notebook</button>
           </form>
         {{else}}
           <form class="inline" method="post" action="/notebooks/{{.JopID}}/share">

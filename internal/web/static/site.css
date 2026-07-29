@@ -24,15 +24,17 @@ a:hover { text-decoration: underline; }
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 1rem;
+  row-gap: 0.25rem;
   padding: 0.6rem 1rem;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 700; font-size: 1.1rem; color: var(--ink); }
 .brandlogo { height: 1.5rem; width: auto; vertical-align: -0.35rem; margin-right: 0.4rem; }
-.topbar nav { margin-left: auto; display: flex; align-items: center; gap: 1rem; }
+.topbar nav { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; row-gap: 0.25rem; }
 .topbar nav .who { color: var(--muted); font-size: 0.9rem; }
 
 main { max-width: 1000px; margin: 1.5rem auto; padding: 0 1rem; }
@@ -287,7 +289,9 @@ table.grid th, table.grid td {
 .sharehead { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
 .rowform { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
 .recipients { margin: 0.5rem 0; }
-.linkbtn.danger { color: var(--danger); }
+/* Re-assert the link look at higher specificity than `button.danger, .btn.danger`,
+   which would otherwise paint a red background/border behind the red text. */
+.linkbtn.danger { color: var(--danger); background: none; border: none; }
 
 /* Branding gallery (admin settings) */
 .gallery { display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0.75rem 0; }
