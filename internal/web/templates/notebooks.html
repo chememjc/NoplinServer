@@ -1,5 +1,30 @@
 {{define "body"}}
-{{if .Data.SelectedID}}
+{{if .Data.Virtual}}
+  <h1>{{.Data.Virtual.Title}}</h1>
+  {{if .Data.Virtual.Rows}}
+    {{$slug := .Data.Virtual.Slug}}
+    <table class="grid virtuallist">
+      <thead><tr>
+        <th>Note</th>
+        {{if eq $slug "shared-with-me"}}<th>Owner</th><th>Access</th>{{end}}
+        {{if eq $slug "shared-by-me"}}<th>Recipients</th>{{end}}
+        {{if eq $slug "published"}}<th>Public link</th>{{end}}
+      </tr></thead>
+      <tbody>
+      {{range .Data.Virtual.Rows}}
+        <tr>
+          <td><a href="/notes/{{.NoteJopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a></td>
+          {{if eq $slug "shared-with-me"}}<td>{{.OwnerEmail}}</td><td>{{accessLabel .CanWrite}}</td>{{end}}
+          {{if eq $slug "shared-by-me"}}<td>{{.RecipientCount}}</td>{{end}}
+          {{if eq $slug "published"}}<td class="publiclink"><input type="text" readonly value="{{.PublicURL}}" onclick="this.select()" size="60"></td>{{end}}
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p class="muted">Nothing here right now.</p>
+  {{end}}
+{{else if .Data.SelectedID}}
   <h1>{{if .Data.SelectedTitle}}{{.Data.SelectedTitle}}{{else}}(untitled){{end}}</h1>
   {{if .Data.Notes}}
     <ul class="notelist">
@@ -58,6 +83,11 @@
                         <button type="submit" class="linkbtn" title="This recipient does not have the notebook's encryption key yet">🔑 Send key</button>
                       </form>
                     {{end}}
+                    <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/access">
+                      <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+                      {{if not .ShareUser.CanWrite}}<input type="hidden" name="can_write" value="1">{{end}}
+                      <button type="submit" class="linkbtn">{{if .ShareUser.CanWrite}}Make read-only{{else}}Allow editing{{end}}</button>
+                    </form>
                     <form class="inline" method="post" action="/share_users/{{.ShareUser.ID}}/remove" data-confirm="Remove this recipient?">
                       <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
                       <button type="submit" class="linkbtn danger">Remove</button>
@@ -78,13 +108,23 @@
             <button type="submit">Invite</button>
             {{if .Share.MasterKeyID}}<span class="muted" title="End-to-end encrypted: the notebook key is sealed to each recipient in your browser">🔒 encrypted</span>{{end}}
           </form>
+          <form class="inline" method="post" action="/shares/{{.Share.ID}}/recipient_publish">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            {{if .Share.AllowRecipientPublish}}
+              <button type="submit" class="linkbtn" title="Recipients may currently publish notes from this notebook to public links; turning this off also removes links they created">Disallow recipient publishing</button>
+            {{else}}
+              <input type="hidden" name="allow" value="1">
+              <button type="submit" class="linkbtn" title="Allow recipients to publish notes from this notebook to public links">Allow recipient publishing</button>
+            {{end}}
+          </form>
           <form class="inline" method="post" action="/shares/{{.Share.ID}}/unshare" data-confirm="Stop sharing this notebook?">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
-            <button type="submit" class="linkbtn danger">Unshare notebook</button>
+            <button type="submit" class="linkbtn danger">Stop sharing this notebook</button>
           </form>
         {{else}}
           <form class="inline" method="post" action="/notebooks/{{.JopID}}/share">
             <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <label class="inline"><input type="checkbox" name="allow_recipient_publish" value="1"> recipients may publish notes</label>
             <button type="submit">Share this notebook</button>
           </form>
         {{end}}

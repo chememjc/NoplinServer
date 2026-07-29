@@ -13,6 +13,7 @@ import (
 	"curtisanalytical.com/noplin/internal/ratelimit"
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
+	"curtisanalytical.com/noplin/internal/store"
 )
 
 // publicURL builds the shareable public link for a published note.
@@ -25,9 +26,19 @@ type shareView struct {
 	ID                string
 	PublicURL         string
 	PasswordProtected bool
-	HasExpiry         bool
-	ExpiresLabel      string
-	Expired           bool
+	// PasswordAvailable: the password is stored recoverably and the owner may
+	// reveal it. False for links protected before recoverable storage existed
+	// (hash only) — those show a hint instead of a reveal control.
+	PasswordAvailable bool
+	// Password is empty except while the owner is revealing it (?reveal=1).
+	Password     string
+	HasExpiry    bool
+	ExpiresLabel string
+	Expired      bool
+	// Anonymous editing: the link's holder may edit the note body; HasBackup
+	// offers the owner the pre-anonymous restore control.
+	AllowAnonymousEdit bool
+	HasBackup          bool
 }
 
 // newShareView renders a Share model into the note-view panel state.
@@ -36,9 +47,11 @@ func (h *Handler) newShareView(s *model.Share) *shareView {
 		return nil
 	}
 	v := &shareView{
-		ID:                s.ID,
-		PublicURL:         h.publicURL(s.ID),
-		PasswordProtected: s.PasswordHash != "",
+		ID:                 s.ID,
+		PublicURL:          h.publicURL(s.ID),
+		PasswordProtected:  s.PasswordHash != "",
+		PasswordAvailable:  s.PasswordPlain != "",
+		AllowAnonymousEdit: s.AllowAnonymousEdit,
 	}
 	if s.ExpiresTime > 0 {
 		v.HasExpiry = true
@@ -46,6 +59,13 @@ func (h *Handler) newShareView(s *model.Share) *shareView {
 		v.Expired = h.now() > s.ExpiresTime
 	}
 	return v
+}
+
+// otherShareView is a publish link someone else created over the viewer's
+// note (recipient publishing), for the owner's oversight list.
+type otherShareView struct {
+	View           *shareView
+	PublisherEmail string
 }
 
 // publishDurations maps the publish form's expiry select values to a duration
@@ -73,7 +93,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 	if d, ok := publishDurations[r.PostFormValue("expiry")]; ok && d > 0 {
 		expires = h.now() + d.Milliseconds()
 	}
-	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires); err != nil {
+	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires, r.PostFormValue("allow_edit") != "", true); err != nil {
 		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 		return
 	}
@@ -108,13 +128,88 @@ func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	masterKeyID := h.folderMasterKeyID(r.Context(), user.ID, jopID)
-	if _, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID); err != nil {
+	share, err := h.shares.CreateFolderShare(r.Context(), user, jopID, masterKeyID)
+	if err != nil {
 		h.shareError(w, r, err, "/notebooks?folder="+jopID+"&sharing=1")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareCreate, jopID, "folder", h.clientIP(r))
+	if r.PostFormValue("allow_recipient_publish") != "" {
+		if err := h.shares.SetAllowRecipientPublish(r.Context(), user, share.ID, true); err != nil {
+			h.shareError(w, r, err, "/notebooks?folder="+jopID+"&sharing=1")
+			return
+		}
+		h.audit.Record(r.Context(), user, "", audit.ShareRecipientPublish, share.ID, "allow=true", h.clientIP(r))
+	}
 	h.setFlash(w, "Notebook shared.")
 	http.Redirect(w, r, "/notebooks?folder="+jopID+"&sharing=1", http.StatusSeeOther)
+}
+
+// handleNoteRestoreBackup (POST /notes/{jopID}/restore_backup) restores the
+// pre-anonymous-edit snapshot of a published note. Only the publish link's
+// owner reaches it (viewer-scoped ShareByNote); the write itself goes through
+// Items.Save under the session user, so normal write authorization applies.
+func (h *Handler) handleNoteRestoreBackup(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	back := "/notes/" + jopID + "?sharing=1"
+	share, err := h.st.Read().ShareByNote(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if share == nil {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	backup, err := h.st.Read().ShareEditBackupGet(r.Context(), share.ID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if backup == nil {
+		h.setFlash(w, "There is no pre-anonymous version to restore.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	doc, err := serial.ParseDoc(backup.Body)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	doc.SetProp("updated_time", serial.FormatTime(h.now()))
+	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	if err := h.st.WriteTx(r.Context(), func(q store.Q) error {
+		return q.ShareEditBackupDelete(r.Context(), share.ID)
+	}); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.PublishRestore, share.ID, "", h.clientIP(r))
+	h.setFlash(w, "Restored the version from before the anonymous edits.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// handleShareRecipientPublish (POST /shares/{shareID}/recipient_publish) lets
+// the owner toggle whether accepted recipients may publish notes inside the
+// share. Turning it off also revokes recipient-created publish links
+// (service-side).
+func (h *Handler) handleShareRecipientPublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	shareID := r.PathValue("shareID")
+	allow := r.PostFormValue("allow") != ""
+	if err := h.shares.SetAllowRecipientPublish(r.Context(), user, shareID, allow); err != nil {
+		h.shareError(w, r, err, "/notebooks?sharing=1")
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareRecipientPublish, shareID, "allow="+boolStr(allow), h.clientIP(r))
+	if allow {
+		h.setFlash(w, "Recipients may now publish notes from this notebook.")
+	} else {
+		h.setFlash(w, "Recipient publishing disabled; any links recipients created have been removed.")
+	}
+	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
 // folderMasterKeyID best-effort reads a root folder item's master_key_id prop
@@ -138,13 +233,20 @@ func (h *Handler) folderMasterKeyID(ctx context.Context, userID, jopID string) s
 
 func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	shareID := r.PathValue("shareID")
+	// The note page reuses this route to tear down publish links (including
+	// recipient-created ones the note's owner may delete); `back` returns
+	// there. Same-site absolute paths only (open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
 	if err := h.shares.DeleteShare(r.Context(), user, shareID); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+		h.shareError(w, r, err, back)
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareUnshare, shareID, "", h.clientIP(r))
-	h.setFlash(w, "Notebook unshared.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	h.setFlash(w, "Share removed.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -160,6 +262,9 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
+	// Deliberate divergence: web invites default to read-only (unchecked box),
+	// while the sync-API invite defaults to read-write for Joplin client
+	// compatibility (api/shares.go). Do not change either default.
 	canWrite := r.PostFormValue("can_write") != ""
 	// masterKey is the E2EE folder key sealed to the recipient's public key by
 	// the owner's browser (app-share-e2ee.js). The server stores it verbatim.
@@ -186,16 +291,8 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
 	h.setFlash(w, "Invitation sent to "+email+".")
-	// Send invitation email asynchronously (best-effort, never fails the
-	// response). Runs on the bounded background pool so a slow or hostile
-	// mail server cannot accumulate goroutines and sockets one invite at a
-	// time.
-	if h.featureEnabled("smtp") {
-		h.background(r, "share-invite", func(context.Context) error {
-			h.sendShareInviteEmail(shareID, email, user.Email)
-			return nil
-		})
-	}
+	// The invitation email is dispatched by the service-layer notifier (see
+	// InviteNotifier), so this path and the sync-API invite path notify alike.
 	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
@@ -228,12 +325,63 @@ func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	// Note-share recipients leave from the note page; `back` returns there
+	// (same-site absolute paths only — open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
 	if err := h.shares.Leave(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+		h.shareError(w, r, err, back)
 		return
 	}
-	h.setFlash(w, "You left the shared notebook.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	h.setFlash(w, "You left the share.")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+}
+
+// handleNoteShareUser (POST /notes/{jopID}/share_user) shares a single note
+// with another account (web-only; see Shares.ShareNoteWithUser). Gated on the
+// folder-sharing feature — both hand other accounts note content — and
+// throttled per inviter like folder invites (same account-oracle reasoning).
+func (h *Handler) handleNoteShareUser(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	back := "/notes/" + jopID + "?sharing=1"
+	if !h.featureEnabled("folder_sharing") {
+		h.setFlash(w, "Sharing is disabled on this server.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	if !h.limiter.Allow(ratelimit.InviteActorKey(user.ID)) {
+		h.setFlash(w, "Too many share invitations; please try again later.")
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+	recipient := strings.TrimSpace(r.PostFormValue("email"))
+	canWrite := r.PostFormValue("can_write") != ""
+	if _, err := h.shares.ShareNoteWithUser(r.Context(), user, jopID, recipient, canWrite); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareNoteUserAdd, jopID,
+		"to="+recipient+" can_write="+boolStr(canWrite), h.clientIP(r))
+	if h.featureEnabled("smtp") {
+		title := ""
+		if it, err := h.st.Read().ItemByJopID(r.Context(), user.ID, jopID); err == nil && it != nil {
+			if doc, err := serial.ParseDoc(it.Content); err == nil {
+				title = doc.Title
+			}
+		}
+		openURL := strings.TrimRight(h.cfg.BaseURL, "/") + "/notes/" + jopID
+		ownerEmail := user.Email
+		h.background(r, "note-share", func(ctx context.Context) error {
+			if err := email.SendNoteShareNotice(h.mailer, recipient, ownerEmail, title, openURL, h.appName()); err != nil {
+				h.log.Warn("web: note-share notice email failed", "err", err)
+			}
+			return nil
+		})
+	}
+	h.setFlash(w, "Note shared with "+recipient+".")
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // handleShareUserSetMasterKey (POST /share_users/{id}/master_key) lets a share
@@ -257,23 +405,66 @@ func (h *Handler) handleShareUserSetMasterKey(w http.ResponseWriter, r *http.Req
 	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
-func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
-	if err := h.shares.RemoveShareUser(r.Context(), user, r.PathValue("id")); err != nil {
-		h.shareError(w, r, err, "/notebooks?sharing=1")
+// handleShareUserAccess (POST /share_users/{id}/access) lets the share owner
+// flip an existing recipient between read-only and read/write.
+func (h *Handler) handleShareUserAccess(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	canWrite := r.PostFormValue("can_write") != ""
+	// Only same-site absolute paths may be redirect targets ("//host" and
+	// absolute URLs would be open redirects).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
+	if err := h.shares.SetRecipientCanWrite(r.Context(), user, id, canWrite); err != nil {
+		h.shareError(w, r, err, back)
 		return
 	}
+	h.audit.Record(r.Context(), user, "", audit.ShareAccessChange, id, "can_write="+boolStr(canWrite), h.clientIP(r))
+	h.setFlash(w, "Recipient access updated.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	// The note page's person-sharing table reuses this route; `back` returns
+	// there (same-site absolute paths only — open-redirect guard).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
+	// Identify note-user-share removals for the audit trail before the row
+	// disappears (the route also serves folder-share recipient removal,
+	// which keeps its historical no-audit behavior).
+	id := r.PathValue("id")
+	wasNoteShare := false
+	if su, err := h.st.Read().ShareUserByID(r.Context(), id); err == nil && su != nil {
+		if sh, err := h.st.Read().ShareByID(r.Context(), su.ShareID); err == nil && sh != nil {
+			wasNoteShare = sh.Type == model.ShareNoteUser
+		}
+	}
+	if err := h.shares.RemoveShareUser(r.Context(), user, id); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	if wasNoteShare {
+		h.audit.Record(r.Context(), user, "", audit.ShareNoteUserRemove, id, "", h.clientIP(r))
+	}
 	h.setFlash(w, "Recipient removed.")
-	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // shareError maps a Shares service error to a user-facing status. Known
 // domain errors flash a message and redirect back; anything else is a 500.
 func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, back string) {
 	switch {
+	case errors.Is(err, service.ErrUnknownRecipient):
+		h.setFlash(w, "No user with that email exists on this server.")
 	case errors.Is(err, service.ErrNotFound):
 		h.setFlash(w, "That item could not be found.")
 	case errors.Is(err, service.ErrForbidden):
 		h.setFlash(w, "You are not permitted to do that.")
+	case errors.Is(err, service.ErrReadOnlyItem):
+		h.setFlash(w, "You have read-only access to this note.")
 	case errors.Is(err, service.ErrShareNotAllowed):
 		h.setFlash(w, "That sharing action is not allowed.")
 	case errors.Is(err, service.ErrDuplicate):
@@ -283,6 +474,22 @@ func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, 
 		return
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// InviteNotifier returns the dispatcher Shares.SetInviteNotifier expects:
+// gated on the SMTP feature at send time, run on the bounded background
+// pool, never failing the invite. It uses context.Background() because the
+// notifier outlives whatever request (if any) triggered the invite.
+func (h *Handler) InviteNotifier() func(shareID, recipientEmail, inviterEmail string) {
+	return func(shareID, recipientEmail, inviterEmail string) {
+		if !h.featureEnabled("smtp") {
+			return
+		}
+		h.backgroundFrom(context.Background(), "share-invite", func(context.Context) error {
+			h.sendShareInviteEmail(shareID, recipientEmail, inviterEmail)
+			return nil
+		})
+	}
 }
 
 // sendShareInviteEmail sends a share invitation email to the recipient.

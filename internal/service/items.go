@@ -306,7 +306,21 @@ func (s *Items) canCreateInShare(ctx context.Context, q store.Q, userID, shareID
 	if err != nil {
 		return false, err
 	}
-	if share == nil || share.OwnerID == userID {
+	if share == nil {
+		return true, nil
+	}
+	// Only folder shares are collaborative containers items may carry the id
+	// of. The type check precedes the owner short-circuit deliberately: a note
+	// stamped with a publish (type 1) or web-only note-user (type 100) share
+	// id must be refused even from its OWNER, because such an id is never
+	// listed by GET /api/shares — a Joplin client that received it would treat
+	// the item as an orphaned share and delete it locally AND remotely. No
+	// legitimate path stamps a non-folder id (publishing and note-sharing
+	// never write jop_share_id), so this only rejects malformed/hostile input.
+	if share.Type != model.ShareFolder {
+		return false, nil
+	}
+	if share.OwnerID == userID {
 		return true, nil
 	}
 	su, err := q.ShareUserByShareAndUser(ctx, shareID, userID)
@@ -357,6 +371,41 @@ func (s *Items) Delete(ctx context.Context, userID, name string) error {
 		}
 		if err := q.DeleteItemByID(ctx, existing.ID); err != nil {
 			return err
+		}
+		// Tear down publish (type 1) and web-only note-user (type 100) shares
+		// over this item, plus any anonymous-edit backup: a deleted note must
+		// not leave a live public/shared link — or a retained copy of its
+		// last body — behind. This also revokes a recipient-created publish
+		// link when the note's owner deletes the note. Folder shares (type 3)
+		// are intentionally left to DeleteShare/the reconciler, which also
+		// revoke user_items and clear stamps.
+		if shares, err := q.SharesByItemID(ctx, existing.ID); err != nil {
+			return err
+		} else {
+			for i := range shares {
+				if shares[i].Type != model.ShareNote && shares[i].Type != model.ShareNoteUser {
+					continue
+				}
+				if err := q.ShareEditBackupDelete(ctx, shares[i].ID); err != nil {
+					return err
+				}
+				// Note-user shares carry membership rows (but no user_items);
+				// drop them so none dangle past the share.
+				if shares[i].Type == model.ShareNoteUser {
+					members, err := q.ShareUsersByShare(ctx, shares[i].ID)
+					if err != nil {
+						return err
+					}
+					for j := range members {
+						if err := q.DeleteShareUser(ctx, members[j].ID); err != nil {
+							return err
+						}
+					}
+				}
+				if err := q.DeleteShare(ctx, shares[i].ID); err != nil {
+					return err
+				}
+			}
 		}
 		// Free the owner's charged bytes.
 		if err := q.AddUserTotalSize(ctx, existing.UserID, -existing.ContentSize); err != nil {

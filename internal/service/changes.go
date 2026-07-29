@@ -62,11 +62,14 @@ func audienceForShare(ctx context.Context, q store.Q, shareID, itemOwnerID strin
 		}
 	}
 	add(itemOwnerID)
-	if share != nil {
+	// Only folder shares fan changes out to members. Anything else stamped
+	// into an item (a publish link id, a web-only note-user share id — which
+	// must NEVER reach sync clients) keeps an owner-only audience.
+	if share != nil && share.Type == model.ShareFolder {
 		add(share.OwnerID)
-	}
-	for _, id := range accepted {
-		add(id)
+		for _, id := range accepted {
+			add(id)
+		}
 	}
 	return out, nil
 }

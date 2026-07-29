@@ -236,6 +236,9 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 		h.mailer = email.NewDynamic(h.smtpRuntimeConfig)
 	}
 	h.routes()
+	// Invite emails are dispatched by the service layer (so the sync-API path
+	// notifies too); this handler supplies the SMTP-gated, pooled dispatcher.
+	shares.SetInviteNotifier(h.InviteNotifier())
 	return h
 }
 
@@ -331,9 +334,12 @@ func (h *Handler) routes() {
 
 	// Self-service account + 2FA enrollment.
 	h.mux.HandleFunc("GET /account", h.authed(h.handleAccount))
+	h.mux.HandleFunc("GET /account/password", h.authed(h.handleAccountPasswordForm))
+	h.mux.HandleFunc("POST /account/password", h.authed(h.handleAccountPassword))
 	h.mux.HandleFunc("POST /account/2fa/setup", h.authed(h.handleAccount2FASetup))
 	h.mux.HandleFunc("POST /account/2fa/enable", h.authed(h.handleAccount2FAEnable))
 	h.mux.HandleFunc("POST /account/2fa/disable", h.authed(h.handleAccount2FADisable))
+	h.mux.HandleFunc("POST /account/note_width", h.authed(h.handleAccountNoteWidth))
 
 	h.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
@@ -357,16 +363,21 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /resources/{resourceID}", h.authed(h.handleResource))
 	h.mux.HandleFunc("POST /notes/{jopID}/publish", h.authed(h.handleNotePublish))
 	h.mux.HandleFunc("POST /notes/{jopID}/unpublish", h.authed(h.handleNoteUnpublish))
+	h.mux.HandleFunc("POST /notes/{jopID}/restore_backup", h.authed(h.handleNoteRestoreBackup))
+	h.mux.HandleFunc("POST /notes/{jopID}/send_link", h.authed(h.handleNoteSendLink))
+	h.mux.HandleFunc("POST /notes/{jopID}/share_user", h.authed(h.handleNoteShareUser))
 
 	// Folder sharing + invitation controls (all authed + CSRF-protected).
 	h.mux.HandleFunc("POST /notebooks/{jopID}/share", h.authed(h.handleNotebookShare))
 	h.mux.HandleFunc("POST /shares/{shareID}/invite", h.authed(h.handleShareInvite))
 	h.mux.HandleFunc("POST /shares/{shareID}/unshare", h.authed(h.handleShareUnshare))
+	h.mux.HandleFunc("POST /shares/{shareID}/recipient_publish", h.authed(h.handleShareRecipientPublish))
 	h.mux.HandleFunc("POST /share_users/{id}/accept", h.authed(h.handleShareUserAccept))
 	h.mux.HandleFunc("POST /share_users/{id}/reject", h.authed(h.handleShareUserReject))
 	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))
 	h.mux.HandleFunc("POST /share_users/{id}/remove", h.authed(h.handleShareUserRemove))
 	h.mux.HandleFunc("POST /share_users/{id}/master_key", h.authed(h.handleShareUserSetMasterKey))
+	h.mux.HandleFunc("POST /share_users/{id}/access", h.authed(h.handleShareUserAccess))
 
 	// E2EE key material for browser-side folder-share sealing. The server
 	// stays key-blind: private keys and master keys only ever travel in their
@@ -379,6 +390,8 @@ func (h *Handler) routes() {
 	// consulted; the share row is the sole authorization.
 	h.mux.HandleFunc("GET /shares/{id}", h.handlePublicShare)
 	h.mux.HandleFunc("POST /shares/{id}/unlock", h.handlePublicUnlock)
+	h.mux.HandleFunc("GET /shares/{id}/edit", h.handlePublicEdit)
+	h.mux.HandleFunc("POST /shares/{id}/save", h.handlePublicSave)
 	h.mux.HandleFunc("GET /shares/{id}/resource/{resourceID}", h.handlePublicResource)
 
 	h.mux.HandleFunc("GET /admin/users", h.adminOnly(h.handleAdminUsers))
@@ -535,6 +548,17 @@ func (h *Handler) authed(next webHandler) http.HandlerFunc {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
+		// Forced password change: a user on an admin-issued temporary password
+		// is confined to the change form (and logout) until they set their
+		// own. This runs BEFORE the 2FA-enrollment gate so a user under both
+		// flags lands here first; /account/password is enrollment-exempt for
+		// the same reason (no redirect loop). Ordering note: the login-time
+		// TOTP challenge is pre-session, so this post-session gate can never
+		// bypass it.
+		if user.MustChangePassword && !passwordChangeExempt(r.URL.Path) {
+			http.Redirect(w, r, "/account/password", http.StatusSeeOther)
+			return
+		}
 		// Forced enrollment: an admin-required user who hasn't enabled 2FA is
 		// confined to the account/logout pages until they finish setup.
 		if h.featureEnabled("twofa") && user.TOTPRequired && !user.TOTPEnabled && !enrollmentExempt(r.URL.Path) {
@@ -638,7 +662,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "5"
+const staticAssetVersion = "6"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {
@@ -661,6 +685,10 @@ type pageData struct {
 	// AssetVersion cache-busts embedded /static asset URLs (see
 	// staticAssetVersion).
 	AssetVersion string
+	// NoteWidthPx is the effective note text width for this viewer (system
+	// default, or the user's override when allowed); layout.html emits it as
+	// the --textcap CSS variable on <main>.
+	NoteWidthPx int64
 	// ImportMax is jex.max_import_bytes as a human-readable label, shown on
 	// the import form. A user who only learns the ceiling exists by uploading
 	// past it has already spent the upload.
@@ -720,7 +748,7 @@ func parseTemplates() map[string]*template.Template {
 	pages := []string{
 		"login.html", "login_2fa.html", "notebooks.html", "note.html", "note_edit.html",
 		"admin_users.html", "admin_backup.html", "error.html",
-		"account.html", "twofa_codes.html", "forgot.html", "reset.html",
+		"account.html", "account_password.html", "twofa_codes.html", "forgot.html", "reset.html",
 		"admin_settings.html", "admin_database.html", "admin_audit.html", "import.html",
 		"export.html",
 	}
@@ -760,7 +788,8 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		AppName:        h.appName(),
 		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
 		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
-		AssetVersion:   staticAssetVersion}
+		AssetVersion:   staticAssetVersion,
+		NoteWidthPx:    h.effectiveNoteWidth(user)}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}
@@ -834,7 +863,18 @@ func (h *Handler) takeFlash(w http.ResponseWriter, r *http.Request) string {
 // forced-enrollment user completes 2FA setup.
 func enrollmentExempt(path string) bool {
 	switch path {
-	case "/account", "/account/2fa/setup", "/account/2fa/enable", "/account/2fa/disable", "/logout":
+	case "/account", "/account/2fa/setup", "/account/2fa/enable", "/account/2fa/disable",
+		"/account/password", "/logout":
+		return true
+	}
+	return false
+}
+
+// passwordChangeExempt reports whether a path stays reachable while a
+// must-change-password user completes their forced reset.
+func passwordChangeExempt(path string) bool {
+	switch path {
+	case "/account/password", "/logout":
 		return true
 	}
 	return false

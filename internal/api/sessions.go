@@ -63,6 +63,15 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errForbidden("Invalid email or password"))
 		return
 	}
+	if errors.Is(err, service.ErrPasswordChangeRequired) {
+		// The password was CORRECT, so this is not a failed guess: no limiter
+		// hit, and the message may safely differ from bad-credentials (only a
+		// caller already holding the credential can observe it). 403 is the
+		// auth-failure code Joplin clients surface to the user.
+		s.audit.Record(r.Context(), nil, req.Email, audit.LoginFailure, "api", "password change required", ip)
+		s.writeError(w, r, errForbidden("Your password must be changed before you can sync. Sign in to the web interface, set a new password, then try again."))
+		return
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return

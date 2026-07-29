@@ -64,7 +64,11 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, user 
 			s.writeError(w, r, errForbidden("Note publishing is disabled on this server"))
 			return
 		}
-		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime)
+		// Anonymous editing is a web-managed option (the request shape stays
+		// exactly what Joplin clients send), so API publishes never enable it;
+		// nor do they retain the password in cleartext (storePlaintext=false)
+		// — a sync client publishing with a password keeps only the hash.
+		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime, false, false)
 	default:
 		s.writeError(w, r, errBadRequest("folder_id or note_id is required"))
 		return
@@ -190,7 +194,10 @@ func (s *Server) handleShareUserAdd(w http.ResponseWriter, r *http.Request, user
 
 // handleShareRecipientsList: GET /api/shares/{id}/users. Owner lists recipients.
 func (s *Server) handleShareRecipientsList(w http.ResponseWriter, r *http.Request, user *model.User) {
-	recips, err := s.shares.Recipients(r.Context(), user, r.PathValue("id"))
+	// FolderRecipients (not the type-agnostic Recipients, which the web reuses
+	// for note-user shares) enforces that only a FOLDER share's members ever
+	// cross the sync wire: a type-100 share id answers like an unknown one.
+	recips, err := s.shares.FolderRecipients(r.Context(), user, r.PathValue("id"))
 	if err != nil {
 		s.writeError(w, r, mapServiceErr(err))
 		return

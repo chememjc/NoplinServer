@@ -44,6 +44,31 @@
   </form>
 </div>
 
+<h2>Note display</h2>
+<div class="card">
+  <p><strong>Default note width:</strong> {{.Data.NoteWidth}} px ({{.Data.NoteWidthSrc}})</p>
+  <form method="post" action="/admin/settings/notes.max_width_default">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Default note text width (px)
+      <input type="number" name="value" min="600" max="3840" value="{{.Data.NoteWidth}}">
+    </label>
+    <button type="submit">Save</button>
+  </form>
+  <form class="inline" method="post" action="/admin/settings/notes.max_width_default">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="reset">
+    <button type="submit" class="linkbtn">Reset to default (1200 px)</button>
+  </form>
+  <p><strong>Allow users to override note width:</strong>
+    {{if .Data.NoteWidthOverride}}yes{{else}}no{{end}} ({{.Data.NoteWidthOverrideSrc}})
+    <span class="muted">&mdash; when off, the Account page hides the width preference and stored user values are ignored.</span></p>
+  <form class="inline" method="post" action="/admin/settings/notes.max_width_allow_override">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <input type="hidden" name="value" value="{{if .Data.NoteWidthOverride}}false{{else}}true{{end}}">
+    <button type="submit"{{if .Data.NoteWidthOverride}} class="danger"{{end}}>{{if .Data.NoteWidthOverride}}Disallow{{else}}Allow{{end}} user override</button>
+  </form>
+</div>
+
 <h2>Email (SMTP)</h2>
 <div class="card">
   <p>

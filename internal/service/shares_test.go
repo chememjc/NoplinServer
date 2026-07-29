@@ -21,7 +21,7 @@ func TestPublishNoteCreatesType1Share(t *testing.T) {
 
 	const password = "s3cret!"
 	const expiry = int64(1893456000000)
-	share, err := shares.PublishNote(ctx, owner, "notejop", password, expiry)
+	share, err := shares.PublishNote(ctx, owner, "notejop", password, expiry, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestPublishNoteCreatesType1Share(t *testing.T) {
 	}
 
 	// Re-publishing is idempotent and updates password/expiry.
-	share2, err := shares.PublishNote(ctx, owner, "notejop", "", 0)
+	share2, err := shares.PublishNote(ctx, owner, "notejop", "", 0, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestPublishNoteRejectsFolder(t *testing.T) {
 	shares := NewShares(st)
 	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
 
-	if _, err := shares.PublishNote(ctx, owner, "folderjop", "", 0); !errors.Is(err, ErrShareNotAllowed) {
+	if _, err := shares.PublishNote(ctx, owner, "folderjop", "", 0, false, true); !errors.Is(err, ErrShareNotAllowed) {
 		t.Fatalf("err = %v, want ErrShareNotAllowed", err)
 	}
 }
@@ -167,7 +167,11 @@ func TestAddRecipientValidation(t *testing.T) {
 	if _, err := shares.AddRecipient(ctx, other, share.ID, "x@y.z", true, ""); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("non-owner add err = %v, want ErrForbidden", err)
 	}
-	// Unknown email is not found.
+	// Unknown email is the specific unknown-recipient error, which still
+	// matches ErrNotFound so the sync API keeps answering 404.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, "nobody@nowhere", true, ""); !errors.Is(err, ErrUnknownRecipient) {
+		t.Fatalf("unknown recipient err = %v, want ErrUnknownRecipient", err)
+	}
 	if _, err := shares.AddRecipient(ctx, owner, share.ID, "nobody@nowhere", true, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown recipient err = %v, want ErrNotFound", err)
 	}
@@ -181,6 +185,62 @@ func TestAddRecipientValidation(t *testing.T) {
 	}
 	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); !errors.Is(err, ErrDuplicate) {
 		t.Fatalf("duplicate err = %v, want ErrDuplicate", err)
+	}
+}
+
+// TestAddRecipientInviteNotifier: the notifier fires exactly once per new
+// invite, after the membership commits, and never on error or duplicate paths.
+// AddRecipient with no notifier registered (the default) must not panic.
+func TestAddRecipientInviteNotifier(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	other := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+	share, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type call struct{ shareID, recipientEmail, inviterEmail string }
+	var calls []call
+	shares.SetInviteNotifier(func(shareID, recipientEmail, inviterEmail string) {
+		calls = append(calls, call{shareID, recipientEmail, inviterEmail})
+	})
+
+	// Unknown email: no invite, no notification.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, "nobody@nowhere", true, ""); !errors.Is(err, ErrUnknownRecipient) {
+		t.Fatalf("unknown recipient err = %v, want ErrUnknownRecipient", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("notifier called %d times after failed invite, want 0", len(calls))
+	}
+
+	// Successful invite: exactly one call carrying the share, recipient, owner.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("notifier called %d times after invite, want 1", len(calls))
+	}
+	if got, want := calls[0], (call{share.ID, other.Email, owner.Email}); got != want {
+		t.Fatalf("notifier args = %+v, want %+v", got, want)
+	}
+
+	// Duplicate invite: rejected, and no second notification.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate err = %v, want ErrDuplicate", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("notifier called %d times after duplicate, want 1", len(calls))
+	}
+
+	// Unset notifier: a fresh service without one must not panic on invite.
+	bare := NewShares(st)
+	third := itemsTestUser(t, st, 0)
+	if _, err := bare.AddRecipient(ctx, owner, share.ID, third.Email, true, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -349,7 +409,7 @@ func TestRecipientCannotPublishOwnersNote(t *testing.T) {
 	// Read-only membership: the weakest role there is.
 	acceptedFolderShare(t, st, owner, recipient, false, "n1")
 
-	if _, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0); !errors.Is(err, ErrForbidden) {
+	if _, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false, true); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("recipient publishing the owner's note: err = %v, want ErrForbidden", err)
 	}
 	// No share row was created, so nothing is exposed publicly.
@@ -357,7 +417,7 @@ func TestRecipientCannotPublishOwnersNote(t *testing.T) {
 		t.Fatal("a publish share was created for a non-owner")
 	}
 	// The owner is still able to publish their own note.
-	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0); err != nil {
+	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0, false, true); err != nil {
 		t.Fatalf("owner publishing their own note: %v", err)
 	}
 }
@@ -419,5 +479,63 @@ func TestRecipientCannotReparentOwnersItemIntoOwnShare(t *testing.T) {
 	// move their own item between their own shares.
 	if _, err := items.Save(ctx, recipient, note.Name, []byte("body3"), got.JopShareID); err != nil {
 		t.Fatalf("in-place edit by a write-capable recipient: %v", err)
+	}
+}
+
+func TestSetRecipientCanWrite(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	stranger := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	share, _ := acceptedFolderShare(t, st, owner, recipient, false, "n1")
+	su, _ := st.Read().ShareUserByShareAndUser(ctx, share.ID, recipient.ID)
+
+	// The recipient cannot change their own access.
+	if err := shares.SetRecipientCanWrite(ctx, recipient, su.ID, true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("recipient flip err = %v, want ErrForbidden", err)
+	}
+	// Neither can an unrelated third user.
+	if err := shares.SetRecipientCanWrite(ctx, stranger, su.ID, true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("stranger flip err = %v, want ErrForbidden", err)
+	}
+	// An unknown membership is not found.
+	if err := shares.SetRecipientCanWrite(ctx, owner, "nope", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown membership err = %v, want ErrNotFound", err)
+	}
+	// The owner's flip persists.
+	if err := shares.SetRecipientCanWrite(ctx, owner, su.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := st.Read().ShareUserByID(ctx, su.ID)
+	if got == nil || !got.CanWrite {
+		t.Fatalf("can_write flip not persisted: %+v", got)
+	}
+}
+
+// TestSetRecipientCanWriteRevokeEnforced: after the owner flips a writable
+// recipient to read-only, the recipient's next item write is rejected.
+func TestSetRecipientCanWriteRevokeEnforced(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	recipient := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	share, _ := acceptedFolderShare(t, st, owner, recipient, true, "n1")
+	items := NewItems(st, 0)
+	// Precondition: the write-capable recipient can edit the shared note.
+	if _, err := items.Save(ctx, recipient, "n1", []byte("edit"), share.ID); err != nil {
+		t.Fatalf("writable save failed: %v", err)
+	}
+
+	su, _ := st.Read().ShareUserByShareAndUser(ctx, share.ID, recipient.ID)
+	if err := shares.SetRecipientCanWrite(ctx, owner, su.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := items.Save(ctx, recipient, "n1", []byte("edit2"), share.ID); !errors.Is(err, ErrReadOnlyItem) {
+		t.Fatalf("post-revoke save err = %v, want ErrReadOnlyItem", err)
 	}
 }

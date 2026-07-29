@@ -24,11 +24,19 @@ const maxBackgroundJobs = 8
 // the job is dropped rather than queued: mail is best-effort, and the caller
 // has already told the user "if that address exists, a link is on its way".
 func (h *Handler) background(r *http.Request, name string, fn func(ctx context.Context) error) {
-	// WithoutCancel keeps the request's values but drops its deadline along
+	h.backgroundFrom(r.Context(), name, fn)
+}
+
+// backgroundFrom is background for callers that have no request — e.g. the
+// share-invite notifier, which the service layer fires after its transaction
+// commits. Only the context's values survive into the job; cancellation and
+// deadline are dropped either way.
+func (h *Handler) backgroundFrom(ctx context.Context, name string, fn func(ctx context.Context) error) {
+	// WithoutCancel keeps the caller's values but drops its deadline along
 	// with its cancellation, which would leave an SMTP conversation with a
 	// hostile or hung server running forever and holding a pool slot. Give the
 	// detached work its own bound.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), backgroundJobTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backgroundJobTimeout)
 	select {
 	case h.bgSem <- struct{}{}:
 	default:

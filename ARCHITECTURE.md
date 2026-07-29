@@ -385,10 +385,15 @@ Schema lives in `internal/db/migrations/{sqlite,postgres,mysql}/0001_init.sql`
 `0003_twofa.sql` (§3.14-3.15 and the `users` 2FA columns), and
 `0004_platform.sql` (§3.11-3.13 and the `users` quota columns), and one
 Round-3 migration, `0005_item_parent_index.sql` (an index on
-`items.jop_parent_id` backing the scoped-export subtree walk, §11.6), and one
-Round-4 migration, `0007_branding.sql` (§3.16) — each present, in parallel,
-under all three dialect directories (§8.2). Go structs in
-`internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
+`items.jop_parent_id` backing the scoped-export subtree walk, §11.6),
+`0006_totp_replay.sql` (the `users.last_totp_step` replay guard),
+`0007_branding.sql` (§3.16), `0008_branding_gallery.sql` (the multi-slot
+branding blobs, §17), and the July-2026 sharing-batch migration
+`0009_sharing_and_account_policy.sql` (the `users.must_change_password` /
+`users.max_note_width` columns, the `shares.password_plain` /
+`allow_recipient_publish` / `allow_anonymous_edit` columns, and the new
+`share_edit_backups` table — see §18) — each present, in parallel, under all
+three dialect directories (§8.2). Go structs in `internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
 every backend (stored as `INTEGER` on SQLite, `BIGINT` on Postgres/MySQL —
 never a native timestamp type, so the Go code always scans `int64`; see §8.4).
 
@@ -412,6 +417,13 @@ Round 2 added five columns (migrations `0003_twofa.sql`, `0004_platform.sql`):
   `web.Handler.authed` (§4, `internal/web/web.go`).
 - **`max_total_size`** (bigint, 0 = unlimited) — per-user storage quota
   ceiling, admin-settable.
+- **`must_change_password`** (bool, `0009`) — set on an admin-issued temporary
+  password; the `authed` middleware confines the user to `/account/password`
+  and `service.Auth.Login` refuses sync-API session minting until it clears
+  (§18.4).
+- **`max_note_width`** (int, px, `0` = use the system default; `0009`) — the
+  user's preferred note text width, honored only while the admin allows
+  per-user overrides (§18.6).
 - **`total_size`** (bigint) — a **maintained running counter** of the user's
   owned items' `content_size`, not computed on demand. See §13.3.
 
@@ -492,13 +504,19 @@ correct.
 
 ### 3.9 `shares`
 
-`id`, `owner_id`, `item_id`, `type` (`1` = note publish, `3` = folder share —
-Noplin's `ShareType` enum is not contiguous; it mirrors the official Joplin
-Server's own share-type numbering so the wire shape is familiar, though
-Noplin doesn't need to match it byte-for-byte since sharing wasn't part of
+`id`, `owner_id`, `item_id`, `type` (`1` = note publish, `3` = folder share,
+`100` = web-only single-note user share [`model.ShareNoteUser`, a Noplin
+extension deliberately far outside Joplin's range that must NEVER reach the
+sync wire — §18.1]; Noplin's `ShareType` enum is not contiguous, mirroring the
+official Joplin Server's numbering for `1`/`3` so the wire shape is familiar,
+though Noplin needn't match it byte-for-byte since sharing wasn't part of
 Round 1's frozen wire surface), `folder_id`, `note_id`, `master_key_id`,
 `recursive`, `password_hash` (bcrypt, `""` = no password — publish links
 only), `expires_time` (unix-ms, `0` = never — publish links only),
+`password_plain` (`0009`; the publish password stored recoverably for the
+web owner's later reveal — set only on web publishes, empty otherwise; §18.5),
+`allow_recipient_publish` (`0009`; folder-share opt-in, §18.2),
+`allow_anonymous_edit` (`0009`; publish-link opt-in, §18.3),
 `created_time`, `updated_time`. `master_key_id` is the id of the E2EE master
 key protecting a shared *encrypted* folder (empty for unencrypted folders); it
 is set when the folder share is created (`POST /api/shares` carries it, and the
@@ -517,6 +535,17 @@ that populates it, and the owner's re-seal repair, are described in §11.5),
 `can_write` (a Noplin
 extension, not part of the official protocol — the server-enforced read-only
 flag), `created_time`, `updated_time`. One row per (share, recipient) pair.
+Type-100 (single-note user share) rows also live here, keyed to a type-100
+`shares` row; they carry no `master_key` and never yield `user_items` grants.
+
+### 3.10a `share_edit_backups` (`0009`)
+
+`share_id` (PK → a type-1 publish share), `body` (the note's full serialized
+content — BLOB/BYTEA/LONGBLOB, binary-safe), `source_updated_time`, and
+`created_time`. The one-slot pre-anonymous-edit undo snapshot: at most one row
+per publish share, holding the last owner-authored body so the owner can
+restore after anonymous edits (§18.3). Deleted with its share (and when the
+note itself is deleted, via `Items.Delete`).
 
 ### 3.11 `settings`
 
@@ -1758,19 +1787,29 @@ Exported surface:
 
 ```go
 CreateFolderShare(ctx, owner, folderJopID, masterKeyID string) (*model.Share, error)
-PublishNote(ctx, owner, noteJopID, password string, expiresTime int64) (*model.Share, error)
+PublishNote(ctx, owner, noteJopID, password string, expiresTime int64, allowAnonymousEdit, storePlaintext bool) (*model.Share, error)
 DeleteShare(ctx, owner, shareID) error
 AddRecipient(ctx, owner, shareID, email string, canWrite bool, masterKey string) (*model.ShareUser, error)
 Respond(ctx, user, shareUserID string, accept bool) error
 Leave(ctx, user, shareUserID string) error
 RemoveShareUser(ctx, requester, shareUserID string) error
 SetRecipientMasterKey(ctx, owner, shareUserID, masterKey string) error
-SharesFor(ctx, owner) ([]model.Share, error)
-Recipients(ctx, owner, shareID) ([]ShareUserView, error)
+SetRecipientCanWrite(ctx, owner, shareUserID string, canWrite bool) error       // change a recipient's read/write access
+SetAllowRecipientPublish(ctx, owner, shareID string, allow bool) error          // folder-share opt-in for recipient publishing
+SharesFor(ctx, owner) ([]model.Share, error)                                    // owned shares, type-100 filtered out (sync wire)
+Recipients(ctx, owner, shareID) ([]ShareUserView, error)                        // type-agnostic (web UI)
+FolderRecipients(ctx, owner, shareID) ([]ShareUserView, error)                  // folder-only (sync wire)
 IncomingInvitations(ctx, user) ([]InvitationView, error)
 ShareInfoByJopID(ctx, owner, jopID) (*ShareInfo, error)
+MayPublish(ctx, user, jopID string) (bool, error)                               // publish-form visibility
+ServableNote(ctx, share) (*model.Item, error)                                   // publish serve resolver (binds to ItemID)
 PublicNoteShare(ctx, shareID) (*model.Share, error)
 PublicKeyForEmail(ctx, email) (RecipientPpk, error)
+SetInviteNotifier(fn func(shareID, recipientEmail, inviterEmail string))        // best-effort invite email (web + sync API)
+// Web-only single-note sharing (model.ShareNoteUser == 100; never on the sync wire):
+ShareNoteWithUser(ctx, owner, noteJopID, email string, canWrite bool) (*model.ShareUser, error)
+NoteShareForViewer(ctx, viewerID, noteJopID string) (*model.Share, *model.ShareUser, error)
+NoteUserShare(ctx, owner, noteJopID) (*model.Share, []ShareUserView, error)
 ```
 
 Notable behavior: `CreateFolderShare` only accepts a **root** folder
@@ -2147,7 +2186,16 @@ folder title and an accept URL and never failing the invite; §11.5). **Round
 4:** both functions gained an `appName` parameter (the caller resolves it via
 `h.appName()`, §17.4) substituted into the subject line and body in place of
 the previously hardcoded "Noplin", so a branded deployment's outbound email
-matches its configured name.
+matches its configured name. **July 2026:** four more senders were added, all
+plaintext with a fixed subject and any user-controlled value (note title,
+sender) confined to the body (so no header-injection surface): `SendUserInvite`
+and `SendUserInviteNoPassword` (new-account invites — the former carries a
+temporary password, the latter never does; §18.4), `SendNoteShareNotice`
+(single-note share notification; §18.1), and `SendPublishLink` (email a
+published note's public link to a recipient, optionally including the
+password; §18.5). `SendShareInvite` is now dispatched through a service-level
+notifier (`Shares.SetInviteNotifier`) so it fires from both the web and
+sync-API invite paths (§10).
 
 ### 12.7 Password reset flow
 
@@ -2278,9 +2326,14 @@ row) and is **best-effort**: a write failure is logged and swallowed, never
 propagated to fail the action being audited. Action constants cover login
 success/failure/logout, the full 2FA lifecycle (enroll/disable/admin-reset/
 admin-require), the full sharing lifecycle (create/invite/accept/reject/
-unshare/publish/unpublish), user admin actions (create/disable/enable/
-password-reset), settings/quota changes, branding changes (Round 4,
-`BrandingChange`, §17.4), migration runs, and JEX imports.
+unshare/publish/unpublish) plus the July-2026 additions
+(`share.access_change`, `share.recipient_publish`, `share.note_user.invite`,
+`share.note_user.remove`, `publish.anon_edit`, `publish.restore_backup`,
+`publish.link_sent`), user admin actions (create/disable/enable/
+password-reset, plus `admin.user.invite_sent`, `admin.user.force_reset`, and
+the self-service `user.password_change`), settings/quota changes, SMTP
+config/test, branding changes (Round 4, `BrandingChange`, §17.4), migration
+runs, and JEX imports.
 (`SetupConfigured` is declared but never actually called anywhere — the setup
 wizard itself doesn't audit-log its own completion; a minor gap.) Schema is
 append-only (§3.12), and `handleAdminAudit` (`internal/web/admin_platform.go`)
@@ -2667,13 +2720,18 @@ falls back to an embedded default (`static/branding/default-logo.svg`/
 missing embed is a packaging bug, so it panics rather than degrading into a
 500 on every request) when nothing has been uploaded, so the product **never**
 renders with a missing logo or favicon. Caching is a strong `ETag` keyed on
-the blob's `updated_time` (a reset reverts to `updated=0`, which round-trips
-to the same tag every time the default is in effect, so a reset is
-cache-friendly too) plus `Cache-Control: public, max-age=86400`; the settings
-keys `branding.logo_version`/`branding.favicon_version` are bumped on every
-upload/reset purely as a cache-busting query parameter (`?v=`) for `<img>`/
-`<link>` tags elsewhere in the templates, so a page render itself never has
-to touch the blob table to know whether the asset changed.
+the asset's **version setting** (`branding.logo_version`/`_favicon_version`),
+not on any one blob's `updated_time`, so the tag tracks the *active
+selection* across the multi-slot gallery (§17 gallery) and a reset back to the
+default is cache-correct. Those version keys double as the cache-busting
+`?v=` query parameter for the `<img>`/`<link>` tags elsewhere in the
+templates, so a page render never has to touch the blob table to know whether
+the asset changed. `bumpBrandingVersion` advances the version on every
+upload/select/reset and is **strictly monotonic** — it is a unix-ms timestamp
+forced to `previous+1` on a same-millisecond collision, so two changes within
+one millisecond can never produce the same ETag (which would otherwise hide
+the second change behind a stale `304`). Served with
+`Cache-Control: public, max-age=86400`.
 
 **A directly-navigated SVG gets its own CSP.** `brandingAssetCSP =
 "default-src 'none'"` overrides the app-wide policy on these routes
@@ -2719,3 +2777,129 @@ subject line and body text (§12.6). Every branding change — app name, logo,
 or favicon, including a reset — is recorded via `audit.BrandingChange`
 (§13.5), with the asset name and, for uploads, the stored MIME type and byte
 size as the detail string.
+
+## 18. July 2026 sharing batch: person-to-person note shares, recipient publishing, anonymous editing, password policy
+
+Added in one feature train (migration `0009_sharing_and_account_policy.sql`
+in all three dialects). The full user-facing description is in README
+"Sharing & publishing" and "Admin dashboard"; this section records the
+invariants an implementer must not regress.
+
+### 18.1 Web-only note-user shares (`model.ShareNoteUser = 100`)
+
+A single note shared person-to-person, visible **only** in the web UI. The
+share reuses the `shares` + `share_users` tables with `type = 100`
+(deliberately far outside Joplin's ShareType values), `note_id` set,
+`folder_id` empty, and the membership created `ShareAccepted` (no invite
+step).
+
+**The never-on-the-wire invariant.** These shares must not be observable by
+or influence sync clients. That is enforced twice over:
+
+- *By construction*: `Shares.ShareNoteWithUser` creates **no `user_items`
+  rows, no item `share_id` stamps and no change-log rows** — nothing enters
+  any delta.
+- *By filter/hardening* (each site carries a comment and a test):
+  1. `Shares.SharesFor` drops type-100 rows (owned half of `GET /api/shares`).
+  2. `Shares.IncomingInvitations` skips non-folder shares — one filter
+     covering the participated half of `GET /api/shares`, `GET
+     /api/share_users`, and the web invitations panel.
+  3. `GET /api/shares/{id}` already answers 404 (PublicNoteShare is type-1
+     only); pinned by test.
+  4. `Shares.Respond` structurally refuses non-folder memberships.
+  5. The reconciler's repair pass skips non-folder shares (pre-existing).
+  6. **Stamping hardening**: `canWriteItem`, `canCreateInShare` and
+     `audienceForShare` treat any non-folder share as absent, so a malicious
+     sync client stamping items with a type-100 (or type-1) share id gains
+     neither write access nor a fan-out audience.
+
+Web access goes through `web.resolveNoteForViewer`: the normal access-scoped
+read first (unchanged), then the fallback — an accepted type-100 membership
+naming the note, with the item re-loaded under the *owner's* scope (fail
+closed on deletion) and encrypted notes excluded. Recipient writes are
+handler-authorized (`su.CanWrite`) and applied **as the owner** through
+`Items.Save`, so they sync normally and quota charges the owner. A
+write-capable recipient may only edit prose: `handleNoteSave` rejects an edit
+that introduces a `:/<id>` resource reference the note did not already carry
+(`addsResourceRef`), so a recipient cannot pull an unrelated owner resource
+through the reference-gated `/resources/{id}` route. Recipient resource access
+(the `/resources/{id}` fallback, `noteShareResource`) is granted only for
+resources **referenced** by a shared note. Empty type-100 shares are reaped
+when their last membership goes, and `Items.Delete` drops the share (and its
+memberships) when the note itself is deleted.
+
+### 18.2 Recipient publishing (`shares.allow_recipient_publish`)
+
+Folder-share opt-in letting accepted recipients publish the share's
+unencrypted notes for **reading**. The publish row is owned by the recipient
+(idempotency via `ShareByNote` is per-publisher, so owner + recipient links
+coexist). Only the note's OWNER may enable anonymous editing on a link —
+`PublishNote` refuses `allowAnonymousEdit` from any non-owner publisher, so a
+recipient (even a write-capable one) cannot delegate public write access the
+owner never opted into. The note's owner sees every link over their item
+(`ShareInfo.NoteShares`, ItemID-filtered — jop ids can collide across
+accounts) and may delete recipient links via the widened `DeleteShare`.
+`revokeRecipientPublishes` tears recipient links down on
+leave/removal/reject/unshare/opt-out.
+
+Serving is bound to the share's immutable `ItemID`, never a re-resolution by
+`(owner, jop_id)`: `Shares.ServableNote` loads the item by `ItemByID(ItemID)`,
+guards `it.JopID == share.NoteID`, and for a recipient publish re-checks the
+live permission (`mayPublishItem`). This is what makes revocation continuous
+AND blocks a publisher from steering a link onto another owner's note by
+publishing a colliding decoy item and then deleting it — `ItemByJopID` is
+access-scoped and ambiguous across owners, so re-resolving by jop id would
+drift; keying on the primary-key `ItemID` cannot. The resource route resolves
+the served note the same way, then the resource under the note owner's
+namespace, streaming the blob from the resource owner's namespace.
+
+### 18.3 Anonymous editing (`shares.allow_anonymous_edit` + `share_edit_backups`)
+
+Public publish links can opt into zero-JS body-only editing
+(`GET /shares/{id}/edit`, `POST /shares/{id}/save`; the strict no-script
+public CSP is unchanged). The save path re-runs every view gate, is
+rate-limited per IP and per share *before* any lookup, CAS-guards on
+`base_updated_time` (`Items.SaveIfUnchanged`), and applies the edit as the
+note's owner. The one-row-per-share undo slot (`share_edit_backups`) holds
+the last *owner-authored* content: a snapshot is taken only when the current
+`updated_time` differs from the slot's `source_updated_time` (= the stamp of
+the last anonymous edit), so consecutive anonymous edits preserve the
+owner's version. The slot cascades away on unpublish/revocation and is
+restorable via `POST /notes/{jopID}/restore_backup` (publish-owner-only via
+viewer-scoped `ShareByNote`; the write re-enters `Items.Save` under the
+session user, so normal write authorization applies).
+
+### 18.4 Password policy (`users.must_change_password`)
+
+Admin-issued temporary passwords (16 alphanumerics, crypto/rand, emailed —
+or flashed exactly once when SMTP is off; permanent passwords are never
+emailed). While the flag is set: the web `authed` middleware confines the
+session to `/account/password` (+ logout), running **before** the forced-2FA
+gate with overlapping exemptions so the two flags cannot redirect-loop; and
+`service.Auth.Login` (the sync-API path) returns
+`ErrPasswordChangeRequired`, mapped to a 403 telling the user to finish the
+web flow — the emailed credential can never mint sync sessions. The flag
+clears on any successful self-service change (`/account/password`, which
+also revokes other sessions and re-issues the current one) or emailed token
+reset. Failed current-password attempts on the change form draw on the same
+per-account limiter budget as login.
+
+### 18.5 Publish-password recoverability and link mailing
+
+`shares.password_plain` stores the publish password recoverably for
+owner-only reveal (`?reveal=1` on the note page — a safe GET: no state
+change, `no-store`, global `Referrer-Policy: strict-origin`). The bcrypt
+`password_hash` remains the verification credential and the unlock-cookie
+HMAC input; blank republish clears both. `POST /notes/{jopID}/send_link`
+mails the public URL (≤10 validated, deduped addresses per send; per-user
+`LinkSendActorKey` budget; fixed subject with title/password confined to the
+body; optional password inclusion only when `password_plain` exists;
+audited `publish.link_sent`).
+
+### 18.6 Note width settings
+
+`notes.max_width_default` (600–3840 px, default 1200) and
+`notes.max_width_allow_override` drive a `--textcap` CSS variable emitted as
+an inline style on `<main>` (always an integer — no user string reaches the
+attribute). `users.max_note_width` (0 = no override) applies only while the
+admin allows overrides; the public page always uses the server default.

@@ -243,6 +243,13 @@ func TwoFAIPKey(ip string) string  { return "login2fa-ip:" + ip }
 // UnlockShareKey throttles guesses against one published link's password.
 func UnlockShareKey(shareID string) string { return "unlock-share:" + shareID }
 
+// EditIPKey throttles anonymous public-note edits per client address.
+func EditIPKey(ip string) string { return "anonedit-ip:" + ip }
+
+// EditShareKey throttles anonymous edits against one published link, so a
+// single note cannot be hammered from many addresses.
+func EditShareKey(shareID string) string { return "anonedit-share:" + shareID }
+
 // TwoFAUserKey throttles second-factor guesses for one user.
 func TwoFAUserKey(userID string) string { return "login-2fa:" + userID }
 
@@ -260,3 +267,8 @@ func InviteActorKey(userID string) string { return "share-invite:" + userID }
 // SMTPTestActorKey throttles admin "send test email" diagnostics per admin,
 // so a compromised admin session cannot turn the server into a mail cannon.
 func SMTPTestActorKey(userID string) string { return "smtp-test:" + userID }
+
+// LinkSendActorKey throttles publish-link emails per sending user: each
+// submission (up to 10 recipients) draws one token, bounding outbound mail
+// an authenticated account can originate.
+func LinkSendActorKey(userID string) string { return "linksend-actor:" + userID }

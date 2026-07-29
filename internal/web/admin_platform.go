@@ -50,7 +50,14 @@ type adminSettingsData struct {
 	// admin form; the stored setting and the config file stay in bytes.
 	QuotaMB  string
 	QuotaSrc string
-	SMTP     smtpSettingsView
+	// NoteWidth is the effective system-default note text width in px, with
+	// NoteWidthSrc its origin; NoteWidthOverride reports whether users may
+	// override it on /account (a UI-behavior setting, not a feature gate).
+	NoteWidth            int64
+	NoteWidthSrc         string
+	NoteWidthOverride    bool
+	NoteWidthOverrideSrc string
+	SMTP                 smtpSettingsView
 	// Branding: current app-name override (and its source) plus the
 	// logo/favicon gallery cards (logo first, favicon second).
 	AppName    string
@@ -86,6 +93,16 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 		appNameSrc = "db"
 	}
 	quota := h.settings.Int(settings.QuotaDefaultMaxTotalSize, h.cfg.Quota.DefaultMaxTotalSize)
+	_, widthFromDB := h.settings.Lookup(settings.NotesMaxWidthDefault)
+	widthSrc := "default"
+	if widthFromDB {
+		widthSrc = "db"
+	}
+	_, widthOvrFromDB := h.settings.Lookup(settings.NotesMaxWidthOverride)
+	widthOvrSrc := "default"
+	if widthOvrFromDB {
+		widthOvrSrc = "db"
+	}
 	logoGallery, err := h.brandingGalleryView(r.Context(), "logo")
 	if err != nil {
 		h.serverError(w, r, err)
@@ -97,15 +114,19 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
-		Features:   feats,
-		Quota:      quota,
-		QuotaMB:    formatMB(quota),
-		QuotaSrc:   quotaSrc,
-		SMTP:       h.smtpSettingsView(),
-		AppName:    h.appName(),
-		AppNameSrc: appNameSrc,
-		Galleries:  []brandingGalleryView{logoGallery, faviconGallery},
-		Version:    h.versionString(),
+		Features:             feats,
+		Quota:                quota,
+		QuotaMB:              formatMB(quota),
+		QuotaSrc:             quotaSrc,
+		NoteWidth:            h.effectiveNoteWidth(nil),
+		NoteWidthSrc:         widthSrc,
+		NoteWidthOverride:    h.settings.Bool(settings.NotesMaxWidthOverride, true),
+		NoteWidthOverrideSrc: widthOvrSrc,
+		SMTP:                 h.smtpSettingsView(),
+		AppName:              h.appName(),
+		AppNameSrc:           appNameSrc,
+		Galleries:            []brandingGalleryView{logoGallery, faviconGallery},
+		Version:              h.versionString(),
 	})
 }
 
@@ -142,7 +163,7 @@ func knownSettingKey(key string) bool {
 	case settings.FeatureSMTP, settings.FeatureTwoFA, settings.FeaturePublishing,
 		settings.FeatureFolderSharing, settings.FeatureWebJEXImport, settings.FeatureWebJEXExport,
 		settings.FeatureDeltaWithItems, settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize,
-		settings.BrandingAppName:
+		settings.BrandingAppName, settings.NotesMaxWidthDefault, settings.NotesMaxWidthOverride:
 		return true
 	}
 	return false
@@ -171,6 +192,16 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 		}
 		err = h.settings.SetInt(r.Context(), key, n)
 		detail = key + " = " + strconv.FormatInt(n, 10) + " bytes (" + formatMB(n) + " MB)"
+	case key == settings.NotesMaxWidthDefault:
+		n, perr := strconv.ParseInt(strings.TrimSpace(r.PostFormValue("value")), 10, 64)
+		if perr != nil || n <= 0 {
+			h.setFlash(w, "Note width must be a number of pixels between 600 and 3840.")
+			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+			return
+		}
+		n = clampNoteWidth(n)
+		err = h.settings.SetInt(r.Context(), key, n)
+		detail = key + " = " + strconv.FormatInt(n, 10) + " px"
 	case key == settings.BrandingAppName:
 		v, verr := validateAppName(r.PostFormValue("value"))
 		if verr != nil {
@@ -209,7 +240,7 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 // auditTables is the fixed set of tables the database page counts.
 var auditTables = []string{
 	"users", "items", "sessions", "changes", "shares", "share_users",
-	"user_items", "audit_log", "settings",
+	"user_items", "share_edit_backups", "audit_log", "settings",
 }
 
 type tableCount struct {

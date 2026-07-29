@@ -75,6 +75,18 @@ func (h *Handler) appName() string {
 	return h.settings.String(settings.BrandingAppName, "Noplin")
 }
 
+// bumpBrandingVersion advances an asset's cache-buster/ETag version. The
+// value is a unix-ms timestamp, but strictly monotonic: two public-visible
+// changes inside the same millisecond must still produce distinct versions,
+// or the second change hides behind the first's ETag until the next bump.
+func (h *Handler) bumpBrandingVersion(ctx context.Context, key string) error {
+	v := h.now()
+	if cur, err := strconv.ParseInt(h.settings.String(key, "0"), 10, 64); err == nil && cur >= v {
+		v = cur + 1
+	}
+	return h.settings.SetString(ctx, key, strconv.FormatInt(v, 10))
+}
+
 // --- asset definitions ------------------------------------------------------
 
 // brandingMaxSlots is the number of upload slots each asset keeps alongside
@@ -412,7 +424,7 @@ func (h *Handler) handleAdminBrandingUpload(w http.ResponseWriter, r *http.Reque
 		h.serverError(w, r, err)
 		return
 	}
-	if err := h.settings.SetString(r.Context(), def.VersionKey, strconv.FormatInt(updated, 10)); err != nil {
+	if err := h.bumpBrandingVersion(r.Context(), def.VersionKey); err != nil {
 		h.serverError(w, r, err)
 		return
 	}
@@ -469,7 +481,7 @@ func (h *Handler) handleAdminBrandingSelect(w http.ResponseWriter, r *http.Reque
 		h.serverError(w, r, err)
 		return
 	}
-	if err := h.settings.SetString(r.Context(), def.VersionKey, strconv.FormatInt(h.now(), 10)); err != nil {
+	if err := h.bumpBrandingVersion(r.Context(), def.VersionKey); err != nil {
 		h.serverError(w, r, err)
 		return
 	}
@@ -508,7 +520,7 @@ func (h *Handler) handleAdminBrandingSlotDelete(w http.ResponseWriter, r *http.R
 			h.serverError(w, r, err)
 			return
 		}
-		if err := h.settings.SetString(r.Context(), def.VersionKey, strconv.FormatInt(h.now(), 10)); err != nil {
+		if err := h.bumpBrandingVersion(r.Context(), def.VersionKey); err != nil {
 			h.serverError(w, r, err)
 			return
 		}

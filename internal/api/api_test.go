@@ -30,6 +30,7 @@ const (
 
 type testEnv struct {
 	srv     *httptest.Server
+	api     *Server
 	session string
 	userID  string
 	st      store.Store
@@ -69,10 +70,11 @@ func newTestEnvWithConfig(t *testing.T, mutate func(*config.Config)) *testEnv {
 		mutate(&cfg)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := httptest.NewServer(New(cfg, st, logger, "test", nil))
+	apiSrv := NewServer(cfg, st, logger, "test", nil)
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
-	env := &testEnv{srv: srv, userID: user.ID, st: st}
+	env := &testEnv{srv: srv, api: apiSrv, userID: user.ID, st: st}
 	env.session = env.login(t)
 	return env
 }

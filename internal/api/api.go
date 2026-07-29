@@ -90,6 +90,10 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 // quota provider once and reuse it.
 func (s *Server) Items() *service.Items { return s.items }
 
+// Shares exposes the server's sharing control plane so the boot flow can wire
+// the invite notifier once and reuse it.
+func (s *Server) Shares() *service.Shares { return s.shares }
+
 // SetSettings upgrades runtime toggles to the DB-backed settings layer: the
 // admin UI's "Delta with items" switch takes effect without a restart.
 func (s *Server) SetSettings(set *settings.Service) {
@@ -193,7 +197,13 @@ func (s *Server) authed(next func(http.ResponseWriter, *http.Request, *model.Use
 			s.writeError(w, r, err)
 			return
 		}
-		if user == nil {
+		// A must-change (temporary) password must not sync even via an
+		// already-minted session. Today every writer of the flag also revokes
+		// sessions in the same transaction, so this is belt-and-suspenders —
+		// but it makes the guarantee structural rather than a convention three
+		// call sites have to remember. The message matches the no-session case
+		// so a held session id learns nothing new.
+		if user == nil || user.MustChangePassword {
 			s.writeError(w, r, errForbidden("Your session has expired. Please login again."))
 			return
 		}

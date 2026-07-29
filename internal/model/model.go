@@ -77,6 +77,14 @@ type User struct {
 	TOTPEnabled bool
 	// TOTPRequired lets an admin force this user to enroll in 2FA.
 	TOTPRequired bool
+	// MustChangePassword forces a password change at the next web login and
+	// blocks sync-API logins until cleared. Set when an admin issues a
+	// temporary password.
+	MustChangePassword bool
+	// MaxNoteWidth is the user's preferred note text width in px
+	// (0 = use the system default; honored only while the admin allows
+	// per-user overrides).
+	MaxNoteWidth int64
 	CreatedTime  int64
 	UpdatedTime  int64
 }
@@ -153,6 +161,12 @@ type ShareType int
 const (
 	ShareNote   ShareType = 1
 	ShareFolder ShareType = 3
+	// ShareNoteUser is a Noplin extension: a single note shared with specific
+	// users, visible in the web UI only. The value is deliberately far outside
+	// Joplin's ShareType range and must NEVER appear on the sync wire — every
+	// /api/shares* surface filters these rows out, and they carry no
+	// user_items grants, no item share_id stamps, and no change rows.
+	ShareNoteUser ShareType = 100
 )
 
 // ShareUserStatus is a recipient's response to a folder-share invitation.
@@ -190,8 +204,31 @@ type Share struct {
 	// ExpiresTime is a unix-ms expiry (0 = never).
 	PasswordHash string
 	ExpiresTime  int64
-	CreatedTime  int64
-	UpdatedTime  int64
+	// PasswordPlain stores the publish-link password recoverably so the
+	// link's owner can reveal it later ("" = none, or set before this feature
+	// existed). Display-only: PasswordHash remains the verification
+	// credential and the unlock-cookie HMAC input.
+	PasswordPlain string
+	// AllowRecipientPublish (type 3) lets accepted folder-share recipients
+	// publish notes inside the share.
+	AllowRecipientPublish bool
+	// AllowAnonymousEdit (type 1) lets anyone holding the link edit the note
+	// body through the public page.
+	AllowAnonymousEdit bool
+	CreatedTime        int64
+	UpdatedTime        int64
+}
+
+// ShareEditBackup is the per-publish-share undo slot for anonymous edits: the
+// last owner-authored note content, snapshotted before an anonymous edit
+// overwrote it. SourceUpdatedTime is the items.updated_time produced by the
+// LAST anonymous edit; an intervening owner/client write (any other
+// updated_time) triggers a fresh snapshot before the next anonymous edit.
+type ShareEditBackup struct {
+	ShareID           string
+	Body              []byte
+	SourceUpdatedTime int64
+	CreatedTime       int64
 }
 
 // ShareUser is a recipient's membership in a folder share. MasterKey is the
@@ -206,6 +243,13 @@ type ShareUser struct {
 	CanWrite    bool
 	CreatedTime int64
 	UpdatedTime int64
+}
+
+// NoteShareGrant pairs a note-user share (type 100) with the recipient's
+// write capability, for listing the notes shared with a viewer.
+type NoteShareGrant struct {
+	Share    Share
+	CanWrite bool
 }
 
 // AuditEntry is one append-only audit-log row. ID is an autoincrement cursor

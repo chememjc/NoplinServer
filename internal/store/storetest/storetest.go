@@ -29,6 +29,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("LocksUpsertAndExpiry", func(t *testing.T) { testLocksUpsertAndExpiry(t, newStore(t)) })
 	t.Run("WriteTxRollback", func(t *testing.T) { testWriteTxRollback(t, newStore(t)) })
 	t.Run("Sharing", func(t *testing.T) { testSharing(t, newStore(t)) })
+	t.Run("SharingExtensions", func(t *testing.T) { testSharingExtensions(t, newStore(t)) })
 	t.Run("TwoFAColumns", func(t *testing.T) { testTwoFAColumns(t, newStore(t)) })
 	t.Run("RecoveryCodes", func(t *testing.T) { testRecoveryCodes(t, newStore(t)) })
 	t.Run("PasswordResetTokens", func(t *testing.T) { testPasswordResetTokens(t, newStore(t)) })
@@ -437,12 +438,17 @@ func testUserCRUD(t *testing.T, s store.Store) {
 
 	mustWrite(t, s, func(q store.Q) error {
 		u.Enabled = false
+		u.MustChangePassword = true
+		u.MaxNoteWidth = 1440
 		u.UpdatedTime = 2
 		return q.UpdateUser(ctx, u)
 	})
 	got, _ = s.Read().UserByID(ctx, u.ID)
 	if got.Enabled {
 		t.Fatal("update not persisted")
+	}
+	if !got.MustChangePassword || got.MaxNoteWidth != 1440 {
+		t.Fatalf("password-policy columns not persisted: %+v", got)
 	}
 
 	if missing, err := s.Read().UserByEmail(ctx, "nobody@example.com"); err != nil || missing != nil {
@@ -729,6 +735,180 @@ func testSharing(t *testing.T, s store.Store) {
 	}
 	if _, ok, _ := s.Read().KVGet(ctx, "missing"); ok {
 		t.Fatal("missing key should be ok=false")
+	}
+}
+
+// testSharingExtensions covers the 0009 additions: recoverable publish
+// passwords, the recipient-publish / anonymous-edit flags, note-user (type
+// 100) share queries, and the anonymous-edit undo slot.
+func testSharingExtensions(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	owner := testUser(t, s)
+	recipient := testUserEmail(t, s, "recipient-"+model.NewID()+"@t.local")
+	other := testUserEmail(t, s, "other-"+model.NewID()+"@t.local")
+
+	// Two different owners each hold a note with the SAME jop id (an
+	// export/import collision) so cross-owner queries can be checked.
+	jopID := model.NewID()
+	ownerItem := model.NewID()
+	otherItem := model.NewID()
+	mustWrite(t, s, func(q store.Q) error {
+		for _, it := range []*model.Item{
+			{ID: ownerItem, UserID: owner.ID, Name: jopID + ".md", Content: []byte("x"), ContentSize: 1,
+				JopID: jopID, JopType: model.JopNote, CreatedTime: 1, UpdatedTime: 1},
+			{ID: otherItem, UserID: other.ID, Name: jopID + ".md", Content: []byte("y"), ContentSize: 1,
+				JopID: jopID, JopType: model.JopNote, CreatedTime: 1, UpdatedTime: 1},
+		} {
+			if err := q.CreateItem(ctx, it); err != nil {
+				return err
+			}
+			if _, err := q.CreateUserItem(ctx, it.UserID, it.ID, 1); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	// New share columns round-trip through Create, Update and every scan.
+	pub := &model.Share{ID: model.NewID(), OwnerID: owner.ID, ItemID: ownerItem,
+		Type: model.ShareNote, NoteID: jopID, PasswordHash: "hash", PasswordPlain: "s3cret",
+		AllowAnonymousEdit: true, CreatedTime: 1, UpdatedTime: 1}
+	otherPub := &model.Share{ID: model.NewID(), OwnerID: other.ID, ItemID: otherItem,
+		Type: model.ShareNote, NoteID: jopID, CreatedTime: 2, UpdatedTime: 2}
+	mustWrite(t, s, func(q store.Q) error {
+		if err := q.CreateShare(ctx, pub); err != nil {
+			return err
+		}
+		return q.CreateShare(ctx, otherPub)
+	})
+	if got, _ := s.Read().ShareByID(ctx, pub.ID); got == nil ||
+		got.PasswordPlain != "s3cret" || !got.AllowAnonymousEdit || got.AllowRecipientPublish {
+		t.Fatalf("publish extension columns not persisted: %+v", got)
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		pub.PasswordPlain = ""
+		pub.AllowAnonymousEdit = false
+		pub.AllowRecipientPublish = true
+		pub.UpdatedTime = 3
+		return q.UpdateShare(ctx, pub)
+	})
+	if got, _ := s.Read().ShareByID(ctx, pub.ID); got == nil ||
+		got.PasswordPlain != "" || got.AllowAnonymousEdit || !got.AllowRecipientPublish {
+		t.Fatalf("publish extension update not persisted: %+v", got)
+	}
+
+	// NoteSharesByJopID crosses owners and is ordered by created_time.
+	all, err := s.Read().NoteSharesByJopID(ctx, jopID)
+	if err != nil || len(all) != 2 || all[0].ID != pub.ID || all[1].ID != otherPub.ID {
+		t.Fatalf("NoteSharesByJopID = %+v err=%v, want [pub, otherPub]", all, err)
+	}
+
+	// ItemByID returns content by primary key, no access scoping.
+	if it, err := s.Read().ItemByID(ctx, ownerItem); err != nil || it == nil ||
+		it.JopID != jopID || string(it.Content) != "x" {
+		t.Fatalf("ItemByID = %+v err=%v", it, err)
+	}
+	if it, _ := s.Read().ItemByID(ctx, "nope"); it != nil {
+		t.Fatal("ItemByID of a missing id should be nil")
+	}
+
+	// SharesByItemID returns every share pointing at an item, across owners.
+	byItem, err := s.Read().SharesByItemID(ctx, ownerItem)
+	if err != nil || len(byItem) != 1 || byItem[0].ID != pub.ID {
+		t.Fatalf("SharesByItemID(ownerItem) = %+v err=%v, want [pub]", byItem, err)
+	}
+
+	// Note-user (type 100) share machinery.
+	ns := &model.Share{ID: model.NewID(), OwnerID: owner.ID, ItemID: ownerItem,
+		Type: model.ShareNoteUser, NoteID: jopID, CreatedTime: 4, UpdatedTime: 4}
+	nsu := &model.ShareUser{ID: model.NewID(), ShareID: ns.ID, UserID: recipient.ID,
+		Status: model.ShareAccepted, CanWrite: true, CreatedTime: 4, UpdatedTime: 4}
+	mustWrite(t, s, func(q store.Q) error {
+		if err := q.CreateShare(ctx, ns); err != nil {
+			return err
+		}
+		return q.CreateShareUser(ctx, nsu)
+	})
+
+	gotShare, gotSU, err := s.Read().NoteShareForViewer(ctx, recipient.ID, jopID)
+	if err != nil || gotShare == nil || gotShare.ID != ns.ID || gotSU == nil || !gotSU.CanWrite {
+		t.Fatalf("NoteShareForViewer = %+v %+v err=%v", gotShare, gotSU, err)
+	}
+	if sh, su, _ := s.Read().NoteShareForViewer(ctx, other.ID, jopID); sh != nil || su != nil {
+		t.Fatal("NoteShareForViewer must not match a non-member")
+	}
+	// A waiting membership confers nothing.
+	mustWrite(t, s, func(q store.Q) error {
+		nsu.Status = model.ShareWaiting
+		return q.UpdateShareUser(ctx, nsu)
+	})
+	if sh, _, _ := s.Read().NoteShareForViewer(ctx, recipient.ID, jopID); sh != nil {
+		t.Fatal("waiting membership must not grant access")
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		nsu.Status = model.ShareAccepted
+		return q.UpdateShareUser(ctx, nsu)
+	})
+
+	grants, err := s.Read().NoteUserSharesForViewer(ctx, recipient.ID)
+	if err != nil || len(grants) != 1 || grants[0].Share.ID != ns.ID || !grants[0].CanWrite {
+		t.Fatalf("NoteUserSharesForViewer = %+v err=%v", grants, err)
+	}
+	if byOwner, _ := s.Read().NoteUserSharesByOwner(ctx, owner.ID); len(byOwner) != 1 || byOwner[0].ID != ns.ID {
+		t.Fatalf("NoteUserSharesByOwner = %+v", byOwner)
+	}
+	if published, _ := s.Read().PublishedSharesByOwner(ctx, owner.ID); len(published) != 1 || published[0].ID != pub.ID {
+		t.Fatalf("PublishedSharesByOwner = %+v", published)
+	}
+	if n, _ := s.Read().CountNoteSharesToViewer(ctx, recipient.ID); n != 1 {
+		t.Fatalf("CountNoteSharesToViewer = %d, want 1", n)
+	}
+	if n, _ := s.Read().CountNoteSharesByOwner(ctx, owner.ID); n != 1 {
+		t.Fatalf("CountNoteSharesByOwner = %d, want 1", n)
+	}
+	if n, _ := s.Read().CountPublishedSharesByOwner(ctx, owner.ID); n != 1 {
+		t.Fatalf("CountPublishedSharesByOwner = %d, want 1", n)
+	}
+
+	// Deleting the note makes every joined list/count treat the grant as
+	// dangling — it must confer and count nothing.
+	mustWrite(t, s, func(q store.Q) error { return q.DeleteItemByID(ctx, ownerItem) })
+	if grants, _ := s.Read().NoteUserSharesForViewer(ctx, recipient.ID); len(grants) != 0 {
+		t.Fatalf("dangling grant should list nothing, got %+v", grants)
+	}
+	if n, _ := s.Read().CountNoteSharesToViewer(ctx, recipient.ID); n != 0 {
+		t.Fatalf("dangling CountNoteSharesToViewer = %d, want 0", n)
+	}
+	if n, _ := s.Read().CountNoteSharesByOwner(ctx, owner.ID); n != 0 {
+		t.Fatalf("dangling CountNoteSharesByOwner = %d, want 0", n)
+	}
+	if n, _ := s.Read().CountPublishedSharesByOwner(ctx, owner.ID); n != 0 {
+		t.Fatalf("dangling CountPublishedSharesByOwner = %d, want 0", n)
+	}
+
+	// Undo slot: binary-safe body, upsert semantics, delete.
+	body := []byte{0x00, 0xff, 0xfe, 'a', 0x00, 0x80}
+	mustWrite(t, s, func(q store.Q) error {
+		return q.ShareEditBackupUpsert(ctx, &model.ShareEditBackup{
+			ShareID: pub.ID, Body: body, SourceUpdatedTime: 10, CreatedTime: 10})
+	})
+	b, err := s.Read().ShareEditBackupGet(ctx, pub.ID)
+	if err != nil || b == nil || !bytes.Equal(b.Body, body) || b.SourceUpdatedTime != 10 {
+		t.Fatalf("ShareEditBackupGet = %+v err=%v", b, err)
+	}
+	mustWrite(t, s, func(q store.Q) error {
+		return q.ShareEditBackupUpsert(ctx, &model.ShareEditBackup{
+			ShareID: pub.ID, Body: []byte("v2"), SourceUpdatedTime: 20, CreatedTime: 20})
+	})
+	if b, _ := s.Read().ShareEditBackupGet(ctx, pub.ID); b == nil || string(b.Body) != "v2" || b.SourceUpdatedTime != 20 {
+		t.Fatalf("upsert should replace, got %+v", b)
+	}
+	if b, _ := s.Read().ShareEditBackupGet(ctx, "nope"); b != nil {
+		t.Fatal("missing backup should be (nil, nil)")
+	}
+	mustWrite(t, s, func(q store.Q) error { return q.ShareEditBackupDelete(ctx, pub.ID) })
+	if b, _ := s.Read().ShareEditBackupGet(ctx, pub.ID); b != nil {
+		t.Fatal("deleted backup should be gone")
 	}
 }
 

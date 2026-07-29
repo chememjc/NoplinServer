@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 
 	"curtisanalytical.com/noplin/internal/model"
@@ -37,18 +38,30 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request, user *m
 		h.serverError(w, r, err)
 		return
 	}
-	if meta == nil || meta.JopType != model.JopResource {
-		http.NotFound(w, r)
-		return
+	var blob *model.Item
+	if meta != nil && meta.JopType == model.JopResource {
+		// Raw blob item: ".resource/<32hex>". Also access-scoped.
+		blob, err = h.st.Read().ItemByName(ctx, user.ID, ".resource/"+resID)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+	} else {
+		meta = nil
 	}
-
-	// Raw blob item: ".resource/<32hex>". Also access-scoped.
-	blob, err := h.st.Read().ItemByName(ctx, user.ID, ".resource/"+resID)
-	if err != nil {
-		h.serverError(w, r, err)
-		return
+	if meta == nil || blob == nil {
+		// Note-user-share fallback: a recipient of a web-only note share may
+		// fetch resources REFERENCED BY that shared note (the reference check
+		// is the authorization — never arbitrary owner resources), resolved
+		// under the note owner's scope. Cost is proportional to the viewer's
+		// note-share count, only on requests the normal path cannot serve.
+		meta, blob, err = h.noteShareResource(ctx, user.ID, resID)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
 	}
-	if blob == nil {
+	if meta == nil || blob == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -77,6 +90,46 @@ func (h *Handler) handleResource(w http.ResponseWriter, r *http.Request, user *m
 	}
 	w.WriteHeader(http.StatusOK)
 	w.Write(blob.Content)
+}
+
+// noteShareResource resolves a resource for a note-user-share recipient: it
+// is served only when one of the viewer's accepted shared notes actually
+// references it (`:/<id>` in the body, the same rule the public share page
+// uses), and both halves load under the note owner's scope — so the grant
+// dies with the share or the note. (nil, nil, nil) when nothing matches.
+func (h *Handler) noteShareResource(ctx context.Context, viewerID, resID string) (*model.Item, *model.Item, error) {
+	grants, err := h.st.Read().NoteUserSharesForViewer(ctx, viewerID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range grants {
+		sh := &grants[i].Share
+		note, err := h.st.Read().ItemByJopID(ctx, sh.OwnerID, sh.NoteID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if note == nil || note.JopEncryptionApplied || !noteReferencesResource(note, resID) {
+			continue
+		}
+		meta, err := h.st.Read().ItemByJopID(ctx, sh.OwnerID, resID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if meta == nil || meta.JopType != model.JopResource {
+			continue
+		}
+		// The blob lives under the resource OWNER's namespace (for
+		// shared-notebook resources that is the uploader, not necessarily
+		// the note owner).
+		blob, err := h.st.Read().ItemByName(ctx, meta.UserID, ".resource/"+resID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if blob != nil {
+			return meta, blob, nil
+		}
+	}
+	return nil, nil, nil
 }
 
 // attachmentFilename derives a Content-Disposition filename from the

@@ -24,6 +24,13 @@
 {{else}}
   <p class="muted">No notebooks yet.</p>
 {{end}}
+{{if .Sidebar.Virtual}}
+<ul class="tree virtualtree">
+  {{range .Sidebar.Virtual}}
+  <li><a class="treelink{{if eq .Slug $.Sidebar.SelectedVirtual}} active{{end}}" href="/notebooks?virtual={{.Slug}}">{{.Title}}</a> <span class="badge badge-shared">{{.Count}}</span></li>
+  {{end}}
+</ul>
+{{end}}
 <form class="stack" method="post" action="/notebooks">
   <input type="hidden" name="csrf" value="{{.CSRFToken}}">
   <input type="text" name="title" placeholder="New notebook name" required>

@@ -79,6 +79,9 @@ type Q interface {
 	ItemMetaByName(ctx context.Context, userID, name string) (*model.Item, error)
 	ItemMetaByNameLocked(ctx context.Context, userID, name string) (*model.Item, error)
 	ItemMetaByID(ctx context.Context, id string) (*model.Item, error)
+	// ItemByID fetches an item with content by server id, NOT access-scoped.
+	// For the publish serve paths, which key off the share's stored ItemID.
+	ItemByID(ctx context.Context, id string) (*model.Item, error)
 	CreateItem(ctx context.Context, it *model.Item) error
 	UpdateItem(ctx context.Context, it *model.Item) error
 	DeleteItemByID(ctx context.Context, id string) error
@@ -116,6 +119,28 @@ type Q interface {
 	// periodic missing-user_items repair pass.
 	AllShares(ctx context.Context) ([]model.Share, error)
 	DeleteShare(ctx context.Context, id string) error
+	// NoteSharesByJopID returns every publish (type 1) share for a note jop
+	// id, across owners. Jop ids can collide across accounts, so callers MUST
+	// authorization-filter the result by the underlying ItemID.
+	NoteSharesByJopID(ctx context.Context, noteJopID string) ([]model.Share, error)
+	// SharesByItemID returns every share (any owner) pointing at a server item
+	// id, for tearing down publish/note-user links when their item is deleted.
+	SharesByItemID(ctx context.Context, itemID string) ([]model.Share, error)
+	// Note-user shares (type 100, web-only — see model.ShareNoteUser). The
+	// list/count variants join items so grants whose note was deleted confer
+	// nothing.
+	NoteShareForViewer(ctx context.Context, viewerID, noteJopID string) (*model.Share, *model.ShareUser, error)
+	NoteUserSharesForViewer(ctx context.Context, viewerID string) ([]model.NoteShareGrant, error)
+	NoteUserSharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error)
+	PublishedSharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error)
+	CountNoteSharesToViewer(ctx context.Context, viewerID string) (int64, error)
+	CountNoteSharesByOwner(ctx context.Context, ownerID string) (int64, error)
+	CountPublishedSharesByOwner(ctx context.Context, ownerID string) (int64, error)
+
+	// Share edit backups: per-publish-share undo slot for anonymous edits.
+	ShareEditBackupGet(ctx context.Context, shareID string) (*model.ShareEditBackup, error)
+	ShareEditBackupUpsert(ctx context.Context, b *model.ShareEditBackup) error
+	ShareEditBackupDelete(ctx context.Context, shareID string) error
 
 	// Share-users
 	CreateShareUser(ctx context.Context, su *model.ShareUser) error

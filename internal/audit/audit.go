@@ -15,34 +15,54 @@ import (
 
 // Stable action names. Keep these constant — the admin viewer filters on them.
 const (
-	LoginSuccess    = "login.success"
-	LoginFailure    = "login.failure"
-	Logout          = "logout"
-	TwoFAEnroll     = "twofa.enroll"
-	TwoFADisable    = "twofa.disable"
-	TwoFAReset      = "twofa.reset"
-	TwoFARequire    = "twofa.require"
-	ShareCreate     = "share.create"
-	ShareInvite     = "share.invite"
-	ShareReseal     = "share.reseal"
-	ShareAccept     = "share.accept"
-	ShareReject     = "share.reject"
-	ShareUnshare    = "share.unshare"
-	Publish         = "publish"
-	Unpublish       = "unpublish"
+	LoginSuccess      = "login.success"
+	LoginFailure      = "login.failure"
+	Logout            = "logout"
+	TwoFAEnroll       = "twofa.enroll"
+	TwoFADisable      = "twofa.disable"
+	TwoFAReset        = "twofa.reset"
+	TwoFARequire      = "twofa.require"
+	ShareCreate       = "share.create"
+	ShareInvite       = "share.invite"
+	ShareReseal       = "share.reseal"
+	ShareAccept       = "share.accept"
+	ShareReject       = "share.reject"
+	ShareUnshare      = "share.unshare"
+	ShareAccessChange = "share.access_change"
+	// ShareRecipientPublish records the owner toggling whether accepted
+	// recipients may publish notes inside a folder share.
+	ShareRecipientPublish = "share.recipient_publish"
+	// ShareNoteUserAdd/Remove record web-only single-note sharing (type 100).
+	ShareNoteUserAdd    = "share.note_user.invite"
+	ShareNoteUserRemove = "share.note_user.remove"
+	Publish   = "publish"
+	Unpublish = "unpublish"
+	// PublishAnonEdit records an anonymous edit through a public link (nil
+	// actor; the share id is the target). PublishRestore records the owner
+	// restoring the pre-anonymous undo snapshot.
+	PublishAnonEdit = "publish.anon_edit"
+	PublishRestore  = "publish.restore_backup"
+	// PublishLinkSent records the owner emailing a published note's public
+	// link (see the web UI's send_link handler).
+	PublishLinkSent = "publish.link_sent"
 	UserCreate      = "admin.user.create"
 	UserDisable     = "admin.user.disable"
 	UserEnable      = "admin.user.enable"
 	UserPassword    = "admin.user.password_reset"
-	SettingsChange  = "settings.change"
-	BrandingChange  = "branding.change"
-	QuotaChange     = "quota.change"
-	SMTPChange      = "smtp.change"
-	SMTPTest        = "smtp.test"
-	MigrationRun    = "db.migration"
-	JEXImport       = "jex.import"
-	JEXExport       = "jex.export"
-	SetupConfigured = "setup.configured"
+	UserInviteSent  = "admin.user.invite_sent"
+	UserForceReset  = "admin.user.force_reset"
+	// UserPasswordChange is the self-service change on /account/password
+	// (distinct from an admin reset and from the emailed-token reset).
+	UserPasswordChange = "user.password_change"
+	SettingsChange     = "settings.change"
+	BrandingChange     = "branding.change"
+	QuotaChange        = "quota.change"
+	SMTPChange         = "smtp.change"
+	SMTPTest           = "smtp.test"
+	MigrationRun       = "db.migration"
+	JEXImport          = "jex.import"
+	JEXExport          = "jex.export"
+	SetupConfigured    = "setup.configured"
 )
 
 // Logger appends and queries audit rows.

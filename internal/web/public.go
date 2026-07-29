@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"html/template"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -38,18 +39,34 @@ type publicShareData struct {
 	// verbatim; the content is generated from a fixed chroma style, never from
 	// user input.
 	ChromaCSS template.CSS
-	// AppName and FaviconVersion drive the footer credit and the favicon
-	// link; populated centrally in renderPublic like ChromaCSS is. The
-	// public page's CSP (img-src 'self' data:) already permits the favicon
-	// fetch, so no CSP change is needed here.
+	// AppName, FaviconVersion and LogoVersion drive the footer credit, the
+	// favicon link and the header logo; populated centrally in renderPublic
+	// like ChromaCSS is. The public page's CSP (img-src 'self' data:) already
+	// permits the favicon and logo fetches, so no CSP change is needed here.
 	AppName        string
 	FaviconVersion string
-	ShareID        string
-	Locked         bool // password required, not yet unlocked
-	BadPass        bool // last unlock attempt was wrong
-	Expired        bool
-	Encrypted      bool
-	NotFound       bool
+	LogoVersion    string
+	// NoteWidthPx caps the page column. The public page has no user context,
+	// so this is always the admin system default (notes.max_width_default),
+	// never a per-user override; populated centrally in renderPublic.
+	NoteWidthPx int64
+	ShareID     string
+	Locked      bool // password required, not yet unlocked
+	BadPass     bool // last unlock attempt was wrong
+	Expired     bool
+	Encrypted   bool
+	NotFound    bool
+	// Anonymous editing (allow_anonymous_edit shares). CanEdit shows the Edit
+	// link on the view state; EditMode renders the textarea form with the raw
+	// EditBody and the CAS token BaseUpdatedTime; Conflict flags a save that
+	// lost a race with a newer write (the visitor's text is preserved in
+	// EditBody); EditError carries a save-refusal notice (e.g. too large).
+	CanEdit         bool
+	EditMode        bool
+	EditBody        string
+	BaseUpdatedTime int64
+	Conflict        bool
+	EditError       string
 }
 
 // unlockToken is the HMAC binding a share id to its current password hash. It
@@ -106,12 +123,12 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	it, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	it, err := h.shares.ServableNote(r.Context(), share)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
 	}
-	if it == nil || it.JopType != model.JopNote {
+	if it == nil {
 		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
 		return
 	}
@@ -129,8 +146,10 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 		return "/shares/" + share.ID + "/resource/" + resID
 	}
 	h.renderPublic(w, http.StatusOK, publicShareData{
-		Title: doc.Title,
-		Body:  h.renderMarkdownWithResources(doc.Body, resolve),
+		Title:   doc.Title,
+		Body:    h.renderMarkdownWithResources(doc.Body, resolve),
+		ShareID: share.ID,
+		CanEdit: share.AllowAnonymousEdit,
 	})
 }
 
@@ -221,21 +240,42 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// The resource id is only shape-checked (32 hex); confirm it is actually
-	// referenced by the published note before streaming it. Otherwise a valid
-	// share id could be used to read ANY of the owner's resources by guessing or
-	// enumerating ids. A resource is referenced when its Joplin link form
-	// (`:/<resID>`) appears in the note body.
-	note, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	// Resolve the served note the same way the page does — by the share's
+	// immutable ItemID, re-validating a recipient publisher's permission —
+	// so the resource route cannot be steered onto a different owner's note
+	// (see Shares.ServableNote).
+	note, err := h.shares.ServableNote(r.Context(), share)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
 	}
+	// The resource id is only shape-checked (32 hex); confirm it is actually
+	// referenced by the served note before streaming it. Otherwise a valid
+	// share id could be used to read ANY of the owner's resources by guessing
+	// or enumerating ids. A resource is referenced when its Joplin link form
+	// (`:/<resID>`) appears in the note body; anonymous and note-share edits
+	// are constrained (see the reference-subset check on the save paths) so a
+	// non-owner cannot inject a reference to exfiltrate an unrelated resource.
 	if note == nil || !noteReferencesResource(note, resID) {
 		http.NotFound(w, r)
 		return
 	}
-	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), share.OwnerID, ".resource/"+resID)
+	// Resolve the resource under the NOTE OWNER's namespace (note.UserID) —
+	// the note is authoritative now, and its resources belong to its owner
+	// (for a recipient publish that is the sharer, not the publisher).
+	meta, err := h.st.Read().ItemByJopID(r.Context(), note.UserID, resID)
+	if err != nil {
+		h.publicServerError(w, err)
+		return
+	}
+	if meta == nil {
+		http.NotFound(w, r)
+		return
+	}
+	// The blob is stored under the resource OWNER's namespace (meta.UserID),
+	// which for shared-notebook resources is the uploader, not necessarily
+	// the note owner.
+	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), meta.UserID, ".resource/"+resID)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
@@ -248,11 +288,9 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	// served with their real Content-Type and inline; everything else is an
 	// opaque octet-stream attachment (with nosniff, so no MIME confusion).
 	mime := ""
-	if meta, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, resID); err == nil && meta != nil {
-		if doc, err := serial.ParseDoc(meta.Content); err == nil {
-			if m, ok := doc.GetProp("mime"); ok {
-				mime = m
-			}
+	if doc, err := serial.ParseDoc(meta.Content); err == nil {
+		if m, ok := doc.GetProp("mime"); ok {
+			mime = m
 		}
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -334,6 +372,35 @@ func noteReferencesResource(note *model.Item, resID string) bool {
 	return strings.Contains(doc.Body, ":/"+resID)
 }
 
+// resourceRefRe matches Joplin `:/<32hex>` resource links in a note body.
+var resourceRefRe = regexp.MustCompile(`:/([0-9a-f]{32})`)
+
+// bodyResourceRefs is the set of resource ids a note body links to.
+func bodyResourceRefs(body string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range resourceRefRe.FindAllStringSubmatch(body, -1) {
+		out[m[1]] = true
+	}
+	return out
+}
+
+// addsResourceRef reports whether newBody references a resource oldBody did
+// not. It is the guard that keeps the resource sub-route's "referenced by the
+// note" check an authorization boundary even when the party doing the edit is
+// not the note's owner (an anonymous public editor, or a write-capable
+// note-user-share recipient): they may rewrite prose freely, but may not
+// introduce a `:/id` reference to pull an unrelated resource out of the
+// owner's account.
+func addsResourceRef(newBody, oldBody string) bool {
+	old := bodyResourceRefs(oldBody)
+	for id := range bodyResourceRefs(newBody) {
+		if !old[id] {
+			return true
+		}
+	}
+	return false
+}
+
 // renderPublic writes the standalone public page with its tight CSP. It never
 // consults or exposes the session.
 func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicShareData) {
@@ -345,6 +412,9 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 	data.ChromaCSS = chromaCSS
 	data.AppName = h.appName()
 	data.FaviconVersion = h.settings.String(settings.BrandingFaviconVersion, "0")
+	data.LogoVersion = h.settings.String(settings.BrandingLogoVersion, "0")
+	// System default only: there is no user here to carry an override.
+	data.NoteWidthPx = h.effectiveNoteWidth(nil)
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)
