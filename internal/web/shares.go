@@ -25,9 +25,15 @@ type shareView struct {
 	ID                string
 	PublicURL         string
 	PasswordProtected bool
-	HasExpiry         bool
-	ExpiresLabel      string
-	Expired           bool
+	// PasswordAvailable: the password is stored recoverably and the owner may
+	// reveal it. False for links protected before recoverable storage existed
+	// (hash only) — those show a hint instead of a reveal control.
+	PasswordAvailable bool
+	// Password is empty except while the owner is revealing it (?reveal=1).
+	Password     string
+	HasExpiry    bool
+	ExpiresLabel string
+	Expired      bool
 }
 
 // newShareView renders a Share model into the note-view panel state.
@@ -39,6 +45,7 @@ func (h *Handler) newShareView(s *model.Share) *shareView {
 		ID:                s.ID,
 		PublicURL:         h.publicURL(s.ID),
 		PasswordProtected: s.PasswordHash != "",
+		PasswordAvailable: s.PasswordPlain != "",
 	}
 	if s.ExpiresTime > 0 {
 		v.HasExpiry = true
@@ -73,7 +80,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 	if d, ok := publishDurations[r.PostFormValue("expiry")]; ok && d > 0 {
 		expires = h.now() + d.Milliseconds()
 	}
-	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires); err != nil {
+	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires, r.PostFormValue("allow_edit") != ""); err != nil {
 		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 		return
 	}

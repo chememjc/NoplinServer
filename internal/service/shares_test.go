@@ -21,7 +21,7 @@ func TestPublishNoteCreatesType1Share(t *testing.T) {
 
 	const password = "s3cret!"
 	const expiry = int64(1893456000000)
-	share, err := shares.PublishNote(ctx, owner, "notejop", password, expiry)
+	share, err := shares.PublishNote(ctx, owner, "notejop", password, expiry, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestPublishNoteCreatesType1Share(t *testing.T) {
 	}
 
 	// Re-publishing is idempotent and updates password/expiry.
-	share2, err := shares.PublishNote(ctx, owner, "notejop", "", 0)
+	share2, err := shares.PublishNote(ctx, owner, "notejop", "", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestPublishNoteRejectsFolder(t *testing.T) {
 	shares := NewShares(st)
 	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
 
-	if _, err := shares.PublishNote(ctx, owner, "folderjop", "", 0); !errors.Is(err, ErrShareNotAllowed) {
+	if _, err := shares.PublishNote(ctx, owner, "folderjop", "", 0, false); !errors.Is(err, ErrShareNotAllowed) {
 		t.Fatalf("err = %v, want ErrShareNotAllowed", err)
 	}
 }
@@ -353,7 +353,7 @@ func TestRecipientCannotPublishOwnersNote(t *testing.T) {
 	// Read-only membership: the weakest role there is.
 	acceptedFolderShare(t, st, owner, recipient, false, "n1")
 
-	if _, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0); !errors.Is(err, ErrForbidden) {
+	if _, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("recipient publishing the owner's note: err = %v, want ErrForbidden", err)
 	}
 	// No share row was created, so nothing is exposed publicly.
@@ -361,7 +361,7 @@ func TestRecipientCannotPublishOwnersNote(t *testing.T) {
 		t.Fatal("a publish share was created for a non-owner")
 	}
 	// The owner is still able to publish their own note.
-	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0); err != nil {
+	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0, false); err != nil {
 		t.Fatalf("owner publishing their own note: %v", err)
 	}
 }

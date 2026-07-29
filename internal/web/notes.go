@@ -361,6 +361,14 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		return
 	} else {
 		data.Share = h.newShareView(info.NoteShare)
+		// Owner-only password reveal: ShareByNote is viewer-scoped, so only
+		// the publish creator ever gets a non-nil NoteShare here. A plain GET
+		// is safe — no state changes, the page is no-store, and the global
+		// Referrer-Policy keeps the ?reveal URL out of outbound Referers.
+		if data.Share != nil && r.URL.Query().Get("reveal") == "1" {
+			data.Share.Password = info.NoteShare.PasswordPlain
+			data.ShareOpen = true
+		}
 	}
 	// Shared-with-users status inherited from the (root) parent notebook.
 	if it.JopParentID != "" {

@@ -137,7 +137,7 @@ func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folde
 // per note: re-publishing updates the password/expiry. A non-empty password is
 // stored as a bcrypt hash. Type-1 shares set no jop_share_id and create no
 // user_items rows.
-func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, password string, expiresTime int64) (*model.Share, error) {
+func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, password string, expiresTime int64, allowAnonymousEdit bool) (*model.Share, error) {
 	var hash string
 	if password != "" {
 		h, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
@@ -174,7 +174,12 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		}
 		if existing != nil {
 			existing.PasswordHash = hash
+			// PasswordPlain mirrors the credential for owner display only; an
+			// empty password clears both, so "republish without password"
+			// still removes protection entirely.
+			existing.PasswordPlain = password
 			existing.ExpiresTime = expiresTime
+			existing.AllowAnonymousEdit = allowAnonymousEdit
 			existing.UpdatedTime = now
 			if err := q.UpdateShare(ctx, existing); err != nil {
 				return err
@@ -184,7 +189,8 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		}
 		share := &model.Share{
 			ID: model.NewID(), OwnerID: owner.ID, ItemID: item.ID, Type: model.ShareNote,
-			NoteID: noteJopID, PasswordHash: hash, ExpiresTime: expiresTime,
+			NoteID: noteJopID, PasswordHash: hash, PasswordPlain: password,
+			ExpiresTime: expiresTime, AllowAnonymousEdit: allowAnonymousEdit,
 			CreatedTime: now, UpdatedTime: now,
 		}
 		if err := q.CreateShare(ctx, share); err != nil {

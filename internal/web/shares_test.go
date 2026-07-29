@@ -289,7 +289,7 @@ func TestPublishExpired(t *testing.T) {
 
 	// Publish directly through the service with a past expiry.
 	past := time.Now().Add(-time.Hour).UnixMilli()
-	share, err := e.shares.PublishNote(context.Background(), e.user, noteID, "", past)
+	share, err := e.shares.PublishNote(context.Background(), e.user, noteID, "", past, false)
 	if err != nil {
 		t.Fatal(err)
 	}

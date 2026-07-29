@@ -64,7 +64,9 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request, user 
 			s.writeError(w, r, errForbidden("Note publishing is disabled on this server"))
 			return
 		}
-		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime)
+		// Anonymous editing is a web-managed option (the request shape stays
+		// exactly what Joplin clients send), so API publishes never enable it.
+		share, err = s.shares.PublishNote(r.Context(), user, req.NoteID, req.Password, req.ExpiresTime, false)
 	default:
 		s.writeError(w, r, errBadRequest("folder_id or note_id is required"))
 		return
