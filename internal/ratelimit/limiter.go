@@ -260,3 +260,8 @@ func InviteActorKey(userID string) string { return "share-invite:" + userID }
 // SMTPTestActorKey throttles admin "send test email" diagnostics per admin,
 // so a compromised admin session cannot turn the server into a mail cannon.
 func SMTPTestActorKey(userID string) string { return "smtp-test:" + userID }
+
+// LinkSendActorKey throttles publish-link emails per sending user: each
+// submission (up to 10 recipients) draws one token, bounding outbound mail
+// an authenticated account can originate.
+func LinkSendActorKey(userID string) string { return "linksend-actor:" + userID }

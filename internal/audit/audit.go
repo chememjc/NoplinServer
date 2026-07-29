@@ -32,14 +32,17 @@ const (
 	// ShareRecipientPublish records the owner toggling whether accepted
 	// recipients may publish notes inside a folder share.
 	ShareRecipientPublish = "share.recipient_publish"
-	Publish           = "publish"
-	Unpublish         = "unpublish"
-	UserCreate        = "admin.user.create"
-	UserDisable       = "admin.user.disable"
-	UserEnable        = "admin.user.enable"
-	UserPassword      = "admin.user.password_reset"
-	UserInviteSent    = "admin.user.invite_sent"
-	UserForceReset    = "admin.user.force_reset"
+	Publish               = "publish"
+	Unpublish             = "unpublish"
+	// PublishLinkSent records the owner emailing a published note's public
+	// link (see the web UI's send_link handler).
+	PublishLinkSent = "publish.link_sent"
+	UserCreate      = "admin.user.create"
+	UserDisable     = "admin.user.disable"
+	UserEnable      = "admin.user.enable"
+	UserPassword    = "admin.user.password_reset"
+	UserInviteSent  = "admin.user.invite_sent"
+	UserForceReset  = "admin.user.force_reset"
 	// UserPasswordChange is the self-service change on /account/password
 	// (distinct from an admin reset and from the emailed-token reset).
 	UserPasswordChange = "user.password_change"

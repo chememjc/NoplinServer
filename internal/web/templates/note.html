@@ -81,6 +81,21 @@
           {{- end}}{{else}}off{{end}}</li>
         <li>Expiry: {{if .Data.Share.HasExpiry}}{{.Data.Share.ExpiresLabel}}{{if .Data.Share.Expired}} <strong class="danger">(expired)</strong>{{end}}{{else}}never{{end}}</li>
       </ul>
+      {{if .SMTP}}
+      <form class="stack" method="post" action="/notes/{{.Data.JopID}}/send_link">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <label>Send link to (comma-separated emails)
+          <input type="text" name="emails" placeholder="a@example.com, b@example.com">
+        </label>
+        {{if .Data.Share.PasswordAvailable}}
+          <label class="inline"><input type="checkbox" name="include_password" value="1"> Include the password in the email</label>
+          <p class="muted">Anyone who can read the email can open the note — including the password makes the link no more secure than the email itself.</p>
+        {{else if .Data.Share.PasswordProtected}}
+          <p class="muted">The password cannot be included (it was set before password viewing existed); share it separately.</p>
+        {{end}}
+        <button type="submit">Email link</button>
+      </form>
+      {{end}}
       <form class="inline" method="post" action="/notes/{{.Data.JopID}}/unpublish" data-confirm="Unpublish this note? The public link will stop working.">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <button type="submit" class="btn danger">Unpublish</button>

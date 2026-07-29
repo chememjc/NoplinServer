@@ -87,3 +87,29 @@ Open %s to accept or decline the invitation:
 `, inviterEmail, folder, appName, appName, acceptURL)
 	return s.Send(to, fmt.Sprintf("You've been invited to a %s notebook", appName), body)
 }
+
+// SendPublishLink mails a published note's public link to one recipient.
+// password is included only when the sender opted in ("" = omit). The subject
+// is deliberately fixed — no user-controlled fields — so the header-injection
+// surface stays closed; the note title and password travel in the body only.
+func SendPublishLink(s Sender, to, senderEmail, noteTitle, linkURL, password, appName string) error {
+	title := strings.TrimSpace(noteTitle)
+	if title == "" {
+		title = "a note"
+	}
+	passwordLine := ""
+	closing := "Anyone with this link can view the note."
+	if password != "" {
+		passwordLine = fmt.Sprintf("\n    Password to open the note: %s\n", password)
+		closing = "Anyone with this link and its password can view the note."
+	}
+	body := fmt.Sprintf(`%s has shared "%s" with you on %s.
+
+View it here:
+
+%s
+%s
+%s
+`, senderEmail, title, appName, linkURL, passwordLine, closing)
+	return s.Send(to, fmt.Sprintf("%s: a note has been shared with you", appName), body)
+}
