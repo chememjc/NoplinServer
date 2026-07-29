@@ -40,9 +40,14 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
   the public share page footer, and outbound email. See
   [Branding](#branding).
 - **Sharing & publishing.** Share a notebook with another user (read-write or
-  server-enforced read-only), or publish a single note to a public link with
-  an optional password and expiry. See [Sharing &
+  server-enforced read-only, changeable afterwards), share a single note
+  person-to-person (web-only), or publish a note to a public link with an
+  optional (owner-revealable) password and expiry — optionally letting folder
+  recipients publish, or letting anyone with the link edit the note. Email a
+  public link to a list of addresses. See [Sharing &
   publishing](#sharing--publishing).
+- **Configurable reading width.** An admin sets a default maximum note text
+  width and may let each user override it. See [Admin dashboard](#admin-dashboard).
 - **Browser-side end-to-end encryption.** The web UI can view and edit
   E2EE-encrypted notes without the server ever seeing your keys or plaintext.
   See [Browser E2EE](#browser-e2ee).
@@ -299,7 +304,7 @@ authoritative, edits apply live, and config-file changes are ignored (see
 | `[db] max_conns` | `NOPLIN_DB_MAX_CONNS` | `20` | Connection pool size for `postgres`/`mysql` (ignored for `sqlite`, which always uses a fixed 1-writer/8-reader pool pair). Must be positive when a non-sqlite driver has a non-empty DSN. |
 | `[twofa] enabled` | `NOPLIN_TWOFA_ENABLED` | `true` | Admin-level "allow 2FA" switch (enrollment is still opt-in per user unless an admin sets `totp_required` on the account). See [Two-factor authentication](#two-factor-authentication-2fa). |
 | `[twofa] issuer` | `NOPLIN_TWOFA_ISSUER` | *(empty)* | Issuer label shown in authenticator apps. Empty = the `base_url` host (e.g. `notes.example.com`), falling back to `"Noplin"` if `base_url` doesn't parse. |
-| `[smtp] enabled` | `NOPLIN_SMTP_ENABLED` | `false` | Enable outbound email (password-reset links and folder-share invitations). See [Email / SMTP](#email--smtp). |
+| `[smtp] enabled` | `NOPLIN_SMTP_ENABLED` | `false` | Enable outbound email (password-reset links, folder-share and single-note-share notifications, new-user invites, and published-link mails). See [Email / SMTP](#email--smtp). |
 | `[smtp] host` | `NOPLIN_SMTP_HOST` | *(empty)* | SMTP server hostname. Required when `smtp.enabled`. |
 | `[smtp] port` | `NOPLIN_SMTP_PORT` | `587` | SMTP server port. Required positive when `smtp.enabled`. |
 | `[smtp] username` | `NOPLIN_SMTP_USERNAME` | *(empty)* | SMTP auth username (optional; unauthenticated relays leave this empty). |
@@ -814,6 +819,12 @@ desktop/mobile/CLI clients never see them and cannot be confused by them.
 Encrypted notes cannot be shared this way (the server cannot render them for
 the recipient).
 
+The sidebar surfaces sharing state through up to three **phantom notebooks**,
+each shown only when it has something in it: **Shared with me** (notes others
+shared with you), **Shared with others** (your notes you've shared with
+someone), and **Published notes** (your notes with a public link). They are
+web-UI views, not real notebooks, and never sync.
+
 ### Publishing a note
 
 Any note can be published to a public, unauthenticated link:
@@ -824,11 +835,13 @@ Any note can be published to a public, unauthenticated link:
    Noplin account is required to view it.
 3. **Unpublish** at any time to take the link down immediately.
 
-A publish password is stored **recoverably** so you can reveal it later from
-the note's sharing panel (owner-only) — which also means anyone with database
-access could read it, so the form warns you not to reuse a password you use
-anywhere else. Links protected before this feature existed keep working but
-have nothing to reveal until you set a new password.
+A publish password set **from the web UI** is stored **recoverably** so you
+can reveal it later from the note's sharing panel (owner-only) — which also
+means anyone with database access could read it, so the form warns you not to
+reuse a password you use anywhere else. A password set by a Joplin client over
+the sync API is kept only as a bcrypt hash (never recoverable), and links
+protected before this feature existed likewise have nothing to reveal until
+you set a new password from the web UI.
 
 With SMTP configured, the panel can also **email the link** to a
 comma-separated list of addresses (up to 10 per send, validated, per-user
@@ -841,7 +854,11 @@ change the note's *body* (never its title) through a plain textarea, still
 behind the link's password if one is set — a password is recommended, though
 not required. Edits are applied as the owner and sync to their Joplin clients
 like any other change; they are rate limited per address and per link,
-size-capped, conflict-checked, and audited. The server also keeps a one-slot
+size-capped, conflict-checked, and audited, and an anonymous editor can only
+change prose — they cannot introduce a new image/attachment reference (which
+would otherwise pull an unrelated resource of yours). Only the note's owner
+can turn anonymous editing on (a folder-share recipient who is allowed to
+publish cannot). The server also keeps a one-slot
 **pre-anonymous snapshot** — consecutive anonymous edits preserve the last
 version *you* wrote — restorable from the note's panel with **Restore
 pre-anonymous version**. Encrypted notes can never be opened for anonymous
@@ -1045,8 +1062,9 @@ completing a reset invalidates every other session (web and API) on the
 account.
 
 When SMTP is enabled, inviting a recipient to a shared folder (see [Sharing &
-publishing](#sharing--publishing)) also sends them a notification email with
-the notebook title and a link to their `/notebooks` page. This is
+publishing](#sharing--publishing)) — whether from the web UI or over the sync
+API from a Joplin client — also sends them a notification email with the
+notebook title and a link to their `/notebooks` page. This is
 **best-effort and asynchronous**: it never blocks or fails the invitation, so
 a misconfigured or unreachable mailer only means the recipient doesn't get an
 email — the in-app invitation still appears under "Shared with you".
@@ -1099,10 +1117,14 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
 - **Audit log** (`/admin/audit`) — a paginated, filterable
   (by actor / action) log of security-relevant events: logins
   (success/failure), logouts, 2FA enroll/disable/admin-reset/admin-require,
-  share create/invite/accept/reject/unshare/re-seal, publish/unpublish, user
-  create/disable/enable/password-reset, settings/quota changes, branding
-  changes, migrations run, and JEX imports/exports. Every row records actor,
-  action, target, a short detail string, client IP, and timestamp.
+  share create/invite/accept/reject/unshare/re-seal, recipient
+  access-change and recipient-publish toggles, single-note share invite/remove,
+  publish/unpublish, anonymous edits and pre-anonymous restores of published
+  notes, published-link emails, user create/disable/enable/password-reset,
+  new-user invites sent, forced-password-change flags, self-service password
+  changes, settings/quota changes, branding changes, SMTP config/test,
+  first-run setup, migrations run, and JEX imports/exports. Every row records
+  actor, action, target, a short detail string, client IP, and timestamp.
 
 ### Per-user quotas
 
