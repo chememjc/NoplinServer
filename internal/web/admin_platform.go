@@ -209,7 +209,7 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 // auditTables is the fixed set of tables the database page counts.
 var auditTables = []string{
 	"users", "items", "sessions", "changes", "shares", "share_users",
-	"user_items", "audit_log", "settings",
+	"user_items", "share_edit_backups", "audit_log", "settings",
 }
 
 type tableCount struct {
