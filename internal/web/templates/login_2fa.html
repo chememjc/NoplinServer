@@ -5,14 +5,15 @@
 </div>
 <div class="card auth">
   <h1>Two-factor authentication</h1>
-  {{if .Data}}<p class="error">{{.Data}}</p>{{end}}
-  <p>Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p>
+  {{if .Data.Error}}<p class="error">{{.Data.Error}}</p>{{end}}
+  <p>Enter the 6-digit code from your authenticator app.</p>
   <form method="post" action="/login/2fa">
-    <label>Code
-      <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" required autofocus>
-    </label>
+    {{if .Data.Email}}<input type="email" name="email" value="{{.Data.Email}}" autocomplete="username" readonly tabindex="-1" aria-hidden="true" class="pm-only">{{end}}
+    <label for="totp">Verification code</label>
+    <input type="text" id="totp" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" autocapitalize="none" spellcheck="false" required autofocus>
     <button type="submit">Verify</button>
   </form>
+  <p class="muted">Lost your authenticator? Enter one of your recovery codes instead.</p>
   <p class="muted"><a href="/login">Back to sign in</a></p>
 </div>
 {{end}}

@@ -18,8 +18,16 @@ import (
 // the CLI are interchangeable.
 const bcryptCost = 12
 
+// adminUserRow is a user plus its sizes pre-rendered in MB for the table
+// (the stored values stay in bytes; see formatMB/parseMB).
+type adminUserRow struct {
+	model.User
+	TotalSizeMB    string
+	MaxTotalSizeMB string
+}
+
 type adminUsersData struct {
-	Users []model.User
+	Users []adminUserRow
 	Self  string
 	TwoFA bool // 2FA globally available (show columns/controls)
 }
@@ -33,8 +41,16 @@ func (h *Handler) handleAdminUsers(w http.ResponseWriter, r *http.Request, user 
 	sort.Slice(users, func(i, j int) bool {
 		return strings.ToLower(users[i].Email) < strings.ToLower(users[j].Email)
 	})
+	rows := make([]adminUserRow, 0, len(users))
+	for _, u := range users {
+		rows = append(rows, adminUserRow{
+			User:           u,
+			TotalSizeMB:    formatMB(u.TotalSize),
+			MaxTotalSizeMB: formatMB(u.MaxTotalSize),
+		})
+	}
 	h.render(w, r, http.StatusOK, "admin_users.html", "Users", user, sess,
-		adminUsersData{Users: users, Self: user.ID, TwoFA: h.featureEnabled("twofa")})
+		adminUsersData{Users: rows, Self: user.ID, TwoFA: h.featureEnabled("twofa")})
 }
 
 // handleAdminUser2FAReset clears a user's 2FA entirely (lockout recovery).

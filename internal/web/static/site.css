@@ -62,6 +62,16 @@ main.withside { max-width: 1200px; }
 .auth-hero + .card.auth { margin-top: 1.25rem; }
 
 h1 { margin-top: 0; }
+/* Visually hidden but still parsed by password managers (display:none fields
+   are skipped by them) — used for the 2FA page's username-association input. */
+.pm-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
 .muted { color: var(--muted); }
 .error { color: var(--danger); }
 .notice {

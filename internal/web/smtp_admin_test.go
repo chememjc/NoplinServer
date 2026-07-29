@@ -667,6 +667,50 @@ func TestParseMB(t *testing.T) {
 
 // TestAdminQuotaSetInMB: the admin form takes MB, the stored setting stays in
 // bytes, and the settings page renders MB (never the raw byte count).
+// TestAdminUserQuotaSetInMB: the per-user quota on the users page is entered
+// and displayed in MB (1 MB = 1048576 bytes) while storage stays in bytes.
+func TestAdminUserQuotaSetInMB(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(adminEmail, adminPass)
+	token := e.csrf()
+
+	resp := e.postForm("/admin/users/"+e.userID+"/quota",
+		url.Values{"csrf": {token}, "max_total_size_mb": {"1.5"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("quota set status %d", resp.StatusCode)
+	}
+	u, err := e.st.Read().UserByID(context.Background(), e.userID)
+	if err != nil || u == nil {
+		t.Fatalf("user lookup: %v", err)
+	}
+	if u.MaxTotalSize != 1572864 {
+		t.Fatalf("stored quota = %d bytes, want 1572864 (1.5 MB)", u.MaxTotalSize)
+	}
+
+	e.get("/admin/users") // consume the flash
+	_, body := e.get("/admin/users")
+	if !strings.Contains(body, `name="max_total_size_mb"`) || !strings.Contains(body, `value="1.5"`) {
+		t.Fatalf("users page should offer the quota input in MB:\n%s", body)
+	}
+	if strings.Contains(body, "1572864") || strings.Contains(body, " bytes") {
+		t.Fatal("users page shows raw byte counts instead of MB")
+	}
+
+	// Invalid value: error flash, stored quota unchanged.
+	resp = e.postForm("/admin/users/"+e.userID+"/quota",
+		url.Values{"csrf": {token}, "max_total_size_mb": {"-3"}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invalid quota status %d", resp.StatusCode)
+	}
+	_, body = e.get("/admin/users")
+	if !strings.Contains(body, "Quota must be a non-negative number of MB") {
+		t.Fatal("expected the MB validation flash")
+	}
+	if u, _ := e.st.Read().UserByID(context.Background(), e.userID); u.MaxTotalSize != 1572864 {
+		t.Fatalf("invalid input changed the quota to %d", u.MaxTotalSize)
+	}
+}
+
 func TestAdminQuotaSetInMB(t *testing.T) {
 	e := newTestEnv(t)
 	e.login(adminEmail, adminPass)

@@ -255,6 +255,14 @@ func (h *Handler) SetMetrics(m *metrics.Metrics) { h.metrics = m }
 // SMTP test email includes it).
 func (h *Handler) SetVersion(v string) { h.version = v }
 
+// versionString is the build version with a fallback for unstamped builds.
+func (h *Handler) versionString() string {
+	if h.version == "" {
+		return "unknown"
+	}
+	return h.version
+}
+
 // SetDBHandle wires the live database handle so the admin database page can
 // report health, schema version and table counts, and run pending migrations.
 func (h *Handler) SetDBHandle(d *db.DB) { h.dbHandle = d }
@@ -628,7 +636,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "3"
+const staticAssetVersion = "4"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {

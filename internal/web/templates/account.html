@@ -23,7 +23,7 @@
       <form class="stack narrow" method="post" action="/account/2fa/disable">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <p>To disable, enter a current authenticator code or your password.</p>
-        <label>Authenticator code <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"></label>
+        <label>Authenticator code <input type="text" id="totp-disable" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" autocapitalize="none" spellcheck="false"></label>
         <label>or Password <input type="password" name="password" autocomplete="current-password"></label>
         <button type="submit">Disable two-factor authentication</button>
       </form>
@@ -34,7 +34,7 @@
     <p class="muted">Can't scan? Enter this secret manually: <code>{{.Data.Enrollment.Secret}}</code></p>
     <form class="stack narrow" method="post" action="/account/2fa/enable">
       <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-      <label>Verification code <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" required autofocus></label>
+      <label>Verification code <input type="text" id="totp-setup" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" autocapitalize="none" spellcheck="false" required autofocus></label>
       <button type="submit">Enable two-factor authentication</button>
     </form>
     <form class="inline" method="post" action="/account/2fa/setup">
