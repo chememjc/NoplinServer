@@ -290,9 +290,13 @@ func cmdServe(args []string) error {
 		if err := webH.SeedSMTPFromConfig(ctx); err != nil {
 			logger.Error("smtp settings seeding failed", "err", err)
 		}
+		// The api server owns a separate service.Shares; give it the web
+		// handler's mail dispatcher so sync-API invites notify recipients too.
+		apiSrv.Shares().SetInviteNotifier(webH.InviteNotifier())
 		root.Handle("/", webH)
 		logger.Info("web ui enabled", "twofa", cfg.TwoFA.Enabled)
 	} else {
+		// Web UI disabled: no mailer configuration exists, so no invite notifier.
 		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 		})

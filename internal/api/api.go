@@ -90,6 +90,10 @@ func NewServer(cfg config.Config, st store.Store, log *slog.Logger, version stri
 // quota provider once and reuse it.
 func (s *Server) Items() *service.Items { return s.items }
 
+// Shares exposes the server's sharing control plane so the boot flow can wire
+// the invite notifier once and reuse it.
+func (s *Server) Shares() *service.Shares { return s.shares }
+
 // SetSettings upgrades runtime toggles to the DB-backed settings layer: the
 // admin UI's "Delta with items" switch takes effect without a restart.
 func (s *Server) SetSettings(set *settings.Service) {

@@ -24,9 +24,10 @@ const bcryptCost = 12
 // access rows those operations imply (the reconciler handles the rest as items
 // change over time).
 type Shares struct {
-	st    store.Store
-	now   func() int64
-	items *Items
+	st           store.Store
+	now          func() int64
+	items        *Items
+	notifyInvite func(shareID, recipientEmail, inviterEmail string)
 }
 
 func NewShares(st store.Store) *Shares {
@@ -38,6 +39,15 @@ func NewShares(st store.Store) *Shares {
 // performs in the real protocol). Without it, folder shares only become
 // visible to recipients once a real client syncs and stamps the items.
 func (s *Shares) SetItems(items *Items) { s.items = items }
+
+// SetInviteNotifier registers a best-effort post-invite callback, invoked
+// after a recipient membership commits (both the web and sync-API invite
+// paths). The service calls it synchronously, once per genuinely new invite —
+// never on error or duplicate paths. Implementations must not block —
+// dispatch to a bounded pool — and must never fail the invite.
+func (s *Shares) SetInviteNotifier(fn func(shareID, recipientEmail, inviterEmail string)) {
+	s.notifyInvite = fn
+}
 
 // ShareUserView pairs a membership with its recipient's email for API output.
 type ShareUserView struct {
@@ -260,6 +270,7 @@ func (s *Shares) DeleteShare(ctx context.Context, owner *model.User, shareID str
 // recipient must have an account; self-invites and duplicates are rejected.
 func (s *Shares) AddRecipient(ctx context.Context, owner *model.User, shareID, email string, canWrite bool, masterKey string) (*model.ShareUser, error) {
 	var out *model.ShareUser
+	var recipientEmail string
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
 		share, err := q.ShareByID(ctx, shareID)
 		if err != nil {
@@ -301,10 +312,19 @@ func (s *Shares) AddRecipient(ctx context.Context, owner *model.User, shareID, e
 			return err
 		}
 		out = su
+		// Capture the stored address, not the caller-supplied one: UserByEmail
+		// may match a normalized form, and the notification should go to the
+		// address the account actually holds.
+		recipientEmail = recipient.Email
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Only after the membership committed: a notification for an invite that
+	// rolled back would be a lie. Error and duplicate paths return above.
+	if s.notifyInvite != nil {
+		s.notifyInvite(shareID, recipientEmail, owner.Email)
 	}
 	return out, nil
 }

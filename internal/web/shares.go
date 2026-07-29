@@ -189,16 +189,8 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 	}
 	h.audit.Record(r.Context(), user, "", audit.ShareInvite, shareID, email, h.clientIP(r))
 	h.setFlash(w, "Invitation sent to "+email+".")
-	// Send invitation email asynchronously (best-effort, never fails the
-	// response). Runs on the bounded background pool so a slow or hostile
-	// mail server cannot accumulate goroutines and sockets one invite at a
-	// time.
-	if h.featureEnabled("smtp") {
-		h.background(r, "share-invite", func(context.Context) error {
-			h.sendShareInviteEmail(shareID, email, user.Email)
-			return nil
-		})
-	}
+	// The invitation email is dispatched by the service-layer notifier (see
+	// InviteNotifier), so this path and the sync-API invite path notify alike.
 	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
@@ -308,6 +300,22 @@ func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, 
 		return
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
+// InviteNotifier returns the dispatcher Shares.SetInviteNotifier expects:
+// gated on the SMTP feature at send time, run on the bounded background
+// pool, never failing the invite. It uses context.Background() because the
+// notifier outlives whatever request (if any) triggered the invite.
+func (h *Handler) InviteNotifier() func(shareID, recipientEmail, inviterEmail string) {
+	return func(shareID, recipientEmail, inviterEmail string) {
+		if !h.featureEnabled("smtp") {
+			return
+		}
+		h.backgroundFrom(context.Background(), "share-invite", func(context.Context) error {
+			h.sendShareInviteEmail(shareID, recipientEmail, inviterEmail)
+			return nil
+		})
+	}
 }
 
 // sendShareInviteEmail sends a share invitation email to the recipient.

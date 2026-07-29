@@ -188,6 +188,62 @@ func TestAddRecipientValidation(t *testing.T) {
 	}
 }
 
+// TestAddRecipientInviteNotifier: the notifier fires exactly once per new
+// invite, after the membership commits, and never on error or duplicate paths.
+// AddRecipient with no notifier registered (the default) must not panic.
+func TestAddRecipientInviteNotifier(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	other := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+	makeItem(t, st, owner, "folder", "folderjop", "", model.JopFolder, "")
+	share, err := shares.CreateFolderShare(ctx, owner, "folderjop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type call struct{ shareID, recipientEmail, inviterEmail string }
+	var calls []call
+	shares.SetInviteNotifier(func(shareID, recipientEmail, inviterEmail string) {
+		calls = append(calls, call{shareID, recipientEmail, inviterEmail})
+	})
+
+	// Unknown email: no invite, no notification.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, "nobody@nowhere", true, ""); !errors.Is(err, ErrUnknownRecipient) {
+		t.Fatalf("unknown recipient err = %v, want ErrUnknownRecipient", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("notifier called %d times after failed invite, want 0", len(calls))
+	}
+
+	// Successful invite: exactly one call carrying the share, recipient, owner.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("notifier called %d times after invite, want 1", len(calls))
+	}
+	if got, want := calls[0], (call{share.ID, other.Email, owner.Email}); got != want {
+		t.Fatalf("notifier args = %+v, want %+v", got, want)
+	}
+
+	// Duplicate invite: rejected, and no second notification.
+	if _, err := shares.AddRecipient(ctx, owner, share.ID, other.Email, true, ""); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate err = %v, want ErrDuplicate", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("notifier called %d times after duplicate, want 1", len(calls))
+	}
+
+	// Unset notifier: a fresh service without one must not panic on invite.
+	bare := NewShares(st)
+	third := itemsTestUser(t, st, 0)
+	if _, err := bare.AddRecipient(ctx, owner, share.ID, third.Email, true, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestUnshareRevokesAccess(t *testing.T) {
 	st := itemsTestStore(t)
 	ctx := context.Background()

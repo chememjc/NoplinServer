@@ -296,6 +296,55 @@ func TestSharesListIncludesParticipated(t *testing.T) {
 	}
 }
 
+// TestShareUserAddInviteNotifier: an invite through the sync API fires the
+// service-layer invite notifier exactly once. The recorder here is deliberately
+// synchronous — that is the service's contract; backgrounding (and the SMTP
+// gate) belongs to the web handler's wrapper, not to this layer.
+func TestShareUserAddInviteNotifier(t *testing.T) {
+	e := newTestEnv(t)
+
+	folderID := strings.Repeat("c3", 16)
+	if status, body, _ := e.request(t, "PUT", "/api/items/root:/"+folderID+".md:/content",
+		"application/octet-stream", serializedFolder(folderID, "Team", time.Now()), nil); status != 200 {
+		t.Fatalf("create folder: %d %s", status, body)
+	}
+	var share shareRespJSON
+	if status := e.requestJSON(t, "POST", "/api/shares",
+		map[string]string{"folder_id": folderID}, &share); status != 200 {
+		t.Fatalf("share create status %d", status)
+	}
+
+	hash, _ := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)
+	now := time.Now().UnixMilli()
+	recipient := &model.User{ID: model.NewID(), Email: "notify-me@test.local",
+		PasswordHash: string(hash), Enabled: true, CreatedTime: now, UpdatedTime: now}
+	if err := e.st.WriteTx(context.Background(), func(q store.Q) error {
+		return q.CreateUser(context.Background(), recipient)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type call struct{ shareID, recipientEmail, inviterEmail string }
+	var calls []call
+	e.api.Shares().SetInviteNotifier(func(shareID, recipientEmail, inviterEmail string) {
+		calls = append(calls, call{shareID, recipientEmail, inviterEmail})
+	})
+
+	var invite struct {
+		ID string `json:"id"`
+	}
+	if status := e.requestJSON(t, "POST", "/api/shares/"+share.ID+"/users",
+		map[string]string{"email": recipient.Email}, &invite); status != 200 || invite.ID == "" {
+		t.Fatalf("invite failed: %d %+v", status, invite)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("notifier called %d times, want 1", len(calls))
+	}
+	if got, want := calls[0], (call{share.ID, recipient.Email, testEmail}); got != want {
+		t.Fatalf("notifier args = %+v, want %+v", got, want)
+	}
+}
+
 // TestShareUserAddUnknownEmail404: inviting an email with no account must keep
 // answering 404 on the sync API (wire invariant) even though the service now
 // reports the more specific unknown-recipient error for the web UI.

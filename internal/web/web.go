@@ -236,6 +236,9 @@ func NewHandler(cfg config.Config, st store.Store, auth *service.Auth, items *se
 		h.mailer = email.NewDynamic(h.smtpRuntimeConfig)
 	}
 	h.routes()
+	// Invite emails are dispatched by the service layer (so the sync-API path
+	// notifies too); this handler supplies the SMTP-gated, pooled dispatcher.
+	shares.SetInviteNotifier(h.InviteNotifier())
 	return h
 }
 
