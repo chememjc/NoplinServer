@@ -403,6 +403,43 @@ func TestEditPreservesUnknownProps(t *testing.T) {
 	}
 }
 
+// TestNoteSaveResponseShapes pins the three save flavors: the editor's fetch
+// (Accept: json) gets a 200 JSON verdict and stays put; the no-JS "Save"
+// button (stay=1) redirects back into the editor; a plain save still lands on
+// the note view.
+func TestNoteSaveResponseShapes(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("NB", token)
+	noteID := e.createNote(folderID, "Orig", "orig body", token)
+
+	resp, body := e.postFormJSON("/notes/"+noteID, url.Values{
+		"title": {"Via fetch"}, "body": {"fetched body"}, "csrf": {token},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("json save: status %d body %q", resp.StatusCode, body)
+	}
+	after, _ := e.st.Read().ItemByName(context.Background(), e.userID, noteID+".md")
+	if adoc, _ := serial.ParseDoc(after.Content); adoc.Title != "Via fetch" || adoc.Body != "fetched body" {
+		t.Fatalf("json save not applied: %+v", adoc)
+	}
+
+	resp = e.postForm("/notes/"+noteID, url.Values{
+		"title": {"Stay"}, "body": {"b"}, "csrf": {token}, "stay": {"1"},
+	})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/notes/"+noteID+"/edit" {
+		t.Fatalf("stay save: status %d loc %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	resp = e.postForm("/notes/"+noteID, url.Values{
+		"title": {"Close"}, "body": {"b"}, "csrf": {token},
+	})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/notes/"+noteID {
+		t.Fatalf("plain save: status %d loc %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
 func TestEncryptedNoteRejected(t *testing.T) {
 	e := newTestEnv(t)
 	e.login(userEmail, userPass)

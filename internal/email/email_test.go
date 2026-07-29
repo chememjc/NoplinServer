@@ -2,7 +2,9 @@ package email
 
 import (
 	"bufio"
+	"errors"
 	"net"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,13 +14,17 @@ import (
 
 // fakeSMTP is a minimal in-memory SMTP server speaking just enough of the
 // protocol for SMTPSender (no TLS/auth) to deliver one message. It records the
-// full DATA payload.
+// full DATA payload. Setting failCmd/failCode/failMsg makes it reject the
+// first command matching that prefix with the given reply.
 type fakeSMTP struct {
-	ln   net.Listener
-	mu   sync.Mutex
-	data string
-	rcpt string
-	from string
+	ln       net.Listener
+	mu       sync.Mutex
+	data     string
+	rcpt     string
+	from     string
+	failCmd  string
+	failCode int
+	failMsg  string
 }
 
 func startFakeSMTP(t *testing.T) *fakeSMTP {
@@ -68,9 +74,15 @@ func (f *fakeSMTP) serve() {
 			continue
 		}
 
+		if f.failCmd != "" && strings.HasPrefix(trimmed, f.failCmd) {
+			write(strconv.Itoa(f.failCode) + " " + f.failMsg)
+			continue
+		}
+
 		switch {
 		case strings.HasPrefix(trimmed, "EHLO"), strings.HasPrefix(trimmed, "HELO"):
 			write("250-fake")
+			write("250-AUTH PLAIN")
 			write("250 OK")
 		case strings.HasPrefix(trimmed, "MAIL FROM:"):
 			f.mu.Lock()
@@ -135,6 +147,15 @@ func TestSMTPSenderSend(t *testing.T) {
 	}
 	if !strings.Contains(f.data, "Line one") || !strings.Contains(f.data, "Line two") {
 		t.Fatalf("body not delivered:\n%s", f.data)
+	}
+	// Content filters (amavis in Docker Mailserver's default setup) BOUNCE
+	// messages lacking these headers after SMTP already reported success —
+	// mail then vanishes with no error anywhere on the sending side.
+	if !strings.Contains(f.data, "Date: ") {
+		t.Fatalf("Date header missing:\n%s", f.data)
+	}
+	if !strings.Contains(f.data, "Message-ID: <") || !strings.Contains(f.data, "@noplin.test>") {
+		t.Fatalf("Message-ID header missing or not domained to the From address:\n%s", f.data)
 	}
 }
 
@@ -270,5 +291,71 @@ func TestNewDynamicResolvesConfigPerSend(t *testing.T) {
 	defer f.mu.Unlock()
 	if !strings.Contains(f.data, "Subject: Dyn subject") || !strings.Contains(f.data, "dyn body") {
 		t.Fatalf("flipped-on dynamic sender did not deliver:\n%s", f.data)
+	}
+}
+
+// TestSendErrorStages pins that a server rejection at each conversation step
+// surfaces as a SendError carrying that step's Stage and the server's
+// textproto reply, so Diagnose can classify it.
+func TestSendErrorStages(t *testing.T) {
+	cases := []struct {
+		name      string
+		failCmd   string
+		failCode  int
+		wantStage Stage
+		username  string
+	}{
+		{"auth rejected", "AUTH", 535, StageAuth, "user"},
+		{"mail from rejected", "MAIL FROM:", 550, StageMailFrom, ""},
+		{"rcpt rejected", "RCPT TO:", 550, StageRcptTo, ""},
+		{"data rejected", "DATA", 554, StageData, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startFakeSMTP(t)
+			f.failCmd, f.failCode, f.failMsg = tc.failCmd, tc.failCode, "no"
+			host, portStr, _ := net.SplitHostPort(f.addr())
+			port, _ := strconv.Atoi(portStr)
+			s := NewSender(Config{
+				Enabled: true, Host: host, Port: port,
+				Username: tc.username, Password: "pw",
+				From: "noreply@noplin.test", TLSMode: "none",
+			})
+			err := s.Send("user@example.com", "s", "b")
+			if err == nil {
+				t.Fatal("Send succeeded despite server rejection")
+			}
+			var se *SendError
+			if !errors.As(err, &se) {
+				t.Fatalf("err = %v (%T), want *SendError", err, err)
+			}
+			if se.Stage != tc.wantStage {
+				t.Fatalf("stage = %q, want %q", se.Stage, tc.wantStage)
+			}
+			var pe *textproto.Error
+			if !errors.As(err, &pe) || pe.Code != tc.failCode {
+				t.Fatalf("cause = %v, want textproto error %d", err, tc.failCode)
+			}
+		})
+	}
+}
+
+// TestStartTLSNotOfferedFailsClosed: against a server with no STARTTLS the
+// default mode must refuse to continue, with the sentinel and the TLS stage.
+func TestStartTLSNotOfferedFailsClosed(t *testing.T) {
+	f := startFakeSMTP(t)
+	host, portStr, _ := net.SplitHostPort(f.addr())
+	port, _ := strconv.Atoi(portStr)
+	s := NewSender(Config{
+		Enabled: true, Host: host, Port: port,
+		From: "noreply@noplin.test", TLSMode: "starttls",
+	})
+	err := s.Send("user@example.com", "s", "b")
+	if !errors.Is(err, ErrNoSTARTTLS) {
+		t.Fatalf("err = %v, want ErrNoSTARTTLS", err)
+	}
+	var se *SendError
+	if !errors.As(err, &se) || se.Stage != StageTLS {
+		t.Fatalf("err = %v, want SendError at the tls stage", err)
 	}
 }

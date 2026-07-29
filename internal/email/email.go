@@ -9,7 +9,9 @@
 package email
 
 import (
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -20,6 +22,45 @@ import (
 
 // ErrDisabled is returned by a disabled sender's Send.
 var ErrDisabled = errors.New("email: SMTP is not configured")
+
+// ErrNoSTARTTLS is returned when tls_mode is "starttls" but the server does
+// not offer the STARTTLS extension (see the fail-closed rationale in dial).
+var ErrNoSTARTTLS = errors.New("server does not offer STARTTLS; " +
+	"set smtp.tls_mode to \"tls\" for implicit TLS, or to \"none\" to accept an unencrypted connection")
+
+// Stage identifies which step of the SMTP conversation a send failed at.
+type Stage string
+
+const (
+	StageDial     Stage = "dial"      // TCP connect, DNS, server greeting
+	StageTLS      Stage = "tls"       // implicit-TLS or STARTTLS handshake
+	StageAuth     Stage = "auth"      // AUTH
+	StageMailFrom Stage = "mail from" // MAIL FROM
+	StageRcptTo   Stage = "rcpt to"   // RCPT TO
+	StageData     Stage = "data"      // DATA, body write, close, QUIT
+)
+
+// SendError wraps a send failure with the conversation stage it occurred at,
+// so callers can turn raw transport errors into actionable diagnostics (see
+// Diagnose).
+type SendError struct {
+	Stage Stage
+	Err   error
+}
+
+func (e *SendError) Error() string { return "email: " + string(e.Stage) + ": " + e.Err.Error() }
+func (e *SendError) Unwrap() error { return e.Err }
+
+func sendErr(stage Stage, err error) error { return &SendError{Stage: stage, Err: err} }
+
+// Conversation time bounds. The sum of a worst-case send (dial + handshake +
+// whole SMTP exchange, ~18s) is deliberately kept under the admin test
+// page's 20s verdict budget (web smtpTestTimeout) so a slow failure reports
+// its real cause instead of a generic timeout.
+const (
+	dialTimeout         = 8 * time.Second  // TCP connect (+ TLS handshake for implicit TLS)
+	conversationTimeout = 10 * time.Second // absolute deadline after the connection is up
+)
 
 // Config is the [smtp] section.
 type Config struct {
@@ -41,13 +82,12 @@ type Sender interface {
 
 // SMTPSender is the production net/smtp implementation.
 type SMTPSender struct {
-	cfg     Config
-	timeout time.Duration
+	cfg Config
 }
 
 // NewSender returns an SMTPSender for cfg.
 func NewSender(cfg Config) *SMTPSender {
-	return &SMTPSender{cfg: cfg, timeout: 15 * time.Second}
+	return &SMTPSender{cfg: cfg}
 }
 
 // dynamicSender re-resolves its configuration on every send, so settings
@@ -95,62 +135,74 @@ func (s *SMTPSender) Send(to, subject, body string) error {
 	if s.cfg.Username != "" {
 		auth := smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("email: auth: %w", err)
+			return sendErr(StageAuth, err)
 		}
 	}
 	if err := client.Mail(s.cfg.From); err != nil {
-		return fmt.Errorf("email: MAIL FROM: %w", err)
+		return sendErr(StageMailFrom, err)
 	}
 	if err := client.Rcpt(to); err != nil {
-		return fmt.Errorf("email: RCPT TO: %w", err)
+		return sendErr(StageRcptTo, err)
 	}
 	wc, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("email: DATA: %w", err)
+		return sendErr(StageData, err)
 	}
 	if _, err := wc.Write(msg); err != nil {
 		wc.Close()
-		return fmt.Errorf("email: write body: %w", err)
+		return sendErr(StageData, err)
 	}
 	if err := wc.Close(); err != nil {
-		return fmt.Errorf("email: close body: %w", err)
+		return sendErr(StageData, err)
 	}
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return sendErr(StageData, err)
+	}
+	return nil
 }
 
 // dial establishes an SMTP client per the configured TLS mode. Every branch
 // puts an absolute deadline on the connection so the WHOLE conversation —
 // not just connection establishment — is bounded: a tarpit or hung relay
-// otherwise pins a goroutine and its TCP connection forever (the admin
-// test-send abandons its goroutine after its own shorter timeout).
+// otherwise pins a goroutine and its TCP connection forever.
 func (s *SMTPSender) dial(addr string) (*smtp.Client, error) {
-	d := net.Dialer{Timeout: s.timeout}
-	deadline := time.Now().Add(4 * s.timeout)
+	d := net.Dialer{Timeout: dialTimeout}
+	deadline := time.Now().Add(conversationTimeout)
 	switch strings.ToLower(s.cfg.TLSMode) {
 	case "tls":
 		conn, err := tls.DialWithDialer(&d, "tcp", addr, &tls.Config{ServerName: s.cfg.Host})
 		if err != nil {
-			return nil, fmt.Errorf("email: tls dial: %w", err)
-		}
-		_ = conn.SetDeadline(deadline)
-		return smtp.NewClient(conn, s.cfg.Host)
-	case "none":
-		conn, err := d.Dial("tcp", addr)
-		if err != nil {
-			return nil, fmt.Errorf("email: dial: %w", err)
-		}
-		_ = conn.SetDeadline(deadline)
-		return smtp.NewClient(conn, s.cfg.Host)
-	default: // "starttls" (and empty)
-		conn, err := d.Dial("tcp", addr)
-		if err != nil {
-			return nil, fmt.Errorf("email: dial: %w", err)
+			return nil, sendErr(StageTLS, err)
 		}
 		_ = conn.SetDeadline(deadline)
 		client, err := smtp.NewClient(conn, s.cfg.Host)
 		if err != nil {
 			conn.Close()
-			return nil, err
+			return nil, sendErr(StageDial, err)
+		}
+		return client, nil
+	case "none":
+		conn, err := d.Dial("tcp", addr)
+		if err != nil {
+			return nil, sendErr(StageDial, err)
+		}
+		_ = conn.SetDeadline(deadline)
+		client, err := smtp.NewClient(conn, s.cfg.Host)
+		if err != nil {
+			conn.Close()
+			return nil, sendErr(StageDial, err)
+		}
+		return client, nil
+	default: // "starttls" (and empty)
+		conn, err := d.Dial("tcp", addr)
+		if err != nil {
+			return nil, sendErr(StageDial, err)
+		}
+		_ = conn.SetDeadline(deadline)
+		client, err := smtp.NewClient(conn, s.cfg.Host)
+		if err != nil {
+			conn.Close()
+			return nil, sendErr(StageDial, err)
 		}
 		// Fail closed when the peer does not offer STARTTLS.
 		//
@@ -162,20 +214,24 @@ func (s *SMTPSender) dial(addr string) (*smtp.Client, error) {
 		// plaintext hop has to say so with tls_mode = "none".
 		if ok, _ := client.Extension("STARTTLS"); !ok {
 			client.Close()
-			return nil, fmt.Errorf("email: server %s does not offer STARTTLS; "+
-				"set smtp.tls_mode to \"tls\" for implicit TLS, or to \"none\" to accept an unencrypted connection", s.cfg.Host)
+			return nil, sendErr(StageTLS, fmt.Errorf("server %s: %w", s.cfg.Host, ErrNoSTARTTLS))
 		}
 		if err := client.StartTLS(&tls.Config{ServerName: s.cfg.Host}); err != nil {
 			client.Close()
-			return nil, fmt.Errorf("email: starttls: %w", err)
+			return nil, sendErr(StageTLS, err)
 		}
 		return client, nil
 	}
 }
 
 // buildMessage renders a minimal RFC 5322 message with CRLF line endings.
+// Date and Message-ID are required/expected by content filters — amavis
+// (Docker Mailserver's default) silently BOUNCES messages without a Date
+// header after the SMTP transaction has already reported success.
 func buildMessage(from, to, subject, body string) []byte {
 	var b strings.Builder
+	b.WriteString("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n")
+	b.WriteString("Message-ID: <" + messageID(from) + ">\r\n")
 	b.WriteString("From: " + from + "\r\n")
 	b.WriteString("To: " + to + "\r\n")
 	b.WriteString("Subject: " + subject + "\r\n")
@@ -186,4 +242,16 @@ func buildMessage(from, to, subject, body string) []byte {
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	b.WriteString(strings.ReplaceAll(body, "\n", "\r\n"))
 	return []byte(b.String())
+}
+
+// messageID builds a unique RFC 5322 Message-ID, domained to the From
+// address so it is plausible to spam filters.
+func messageID(from string) string {
+	var rnd [16]byte
+	_, _ = rand.Read(rnd[:])
+	domain := "noplin.local"
+	if i := strings.LastIndexByte(from, '@'); i >= 0 && i < len(from)-1 {
+		domain = from[i+1:]
+	}
+	return hex.EncodeToString(rnd[:]) + "@" + domain
 }

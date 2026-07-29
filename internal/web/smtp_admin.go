@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -38,6 +39,16 @@ const smtpTestTimeout = 20 * time.Second
 // settings, falling back to the config file only for keys the database has
 // never stored (i.e. before seeding).
 func (h *Handler) smtpRuntimeConfig() email.Config {
+	c, _ := h.smtpRuntimeConfigChecked()
+	return c
+}
+
+// smtpRuntimeConfigChecked is smtpRuntimeConfig plus a non-empty problem
+// string when the stored password exists but cannot be unsealed (rotated
+// server key) — a condition that otherwise surfaces only as a mystifying
+// downstream auth failure with an empty password.
+func (h *Handler) smtpRuntimeConfigChecked() (email.Config, string) {
+	problem := ""
 	c := email.Config{
 		Enabled:  h.settings.Bool(settings.FeatureSMTP, h.cfg.SMTP.Enabled),
 		Host:     h.settings.String(settings.SMTPHost, h.cfg.SMTP.Host),
@@ -62,6 +73,7 @@ func (h *Handler) smtpRuntimeConfig() email.Config {
 				// Wrong/rotated server key. Auth will fail loudly at send
 				// time; log the real cause once here.
 				h.log.Error("web: smtp password unsealing failed (server key changed?)", "err", err)
+				problem = "The stored SMTP password could not be decrypted (server key changed?) — re-enter the password and save it."
 			}
 			c.Password = plain
 		default:
@@ -70,7 +82,7 @@ func (h *Handler) smtpRuntimeConfig() email.Config {
 	} else {
 		c.Password = h.cfg.SMTP.Password
 	}
-	return c
+	return c, problem
 }
 
 // SeedSMTPFromConfig copies the config file's [smtp] section into the runtime
@@ -162,6 +174,49 @@ func validSMTPToken(s string) bool {
 	return true
 }
 
+// smtpForm is the validated non-secret part of the SMTP settings form.
+type smtpForm struct {
+	Host    string
+	Port    int
+	User    string
+	From    string
+	TLSMode string
+}
+
+// parseSMTPForm validates the host/port/username/from/tls_mode fields of a
+// posted SMTP form. On invalid input it returns a non-empty user-facing
+// message. Shared by the save handler and the test handler's override mode.
+func parseSMTPForm(r *http.Request) (smtpForm, string) {
+	var f smtpForm
+	f.Host = strings.TrimSpace(r.PostFormValue("host"))
+	if f.Host != "" && (!validSMTPToken(f.Host) || len(f.Host) > 255) {
+		return f, "SMTP host must be a plain host name without spaces."
+	}
+	f.Port = 587
+	if p := strings.TrimSpace(r.PostFormValue("port")); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return f, "SMTP port must be a number between 1 and 65535."
+		}
+		f.Port = n
+	}
+	f.User = strings.TrimSpace(r.PostFormValue("username"))
+	if !validSMTPToken(f.User) || len(f.User) > 255 {
+		return f, "SMTP username must not contain spaces or control characters."
+	}
+	f.From = strings.TrimSpace(r.PostFormValue("from"))
+	if f.From != "" && (!validSMTPToken(f.From) || !strings.Contains(f.From, "@") || len(f.From) > 254) {
+		return f, "From address must be a plain email address."
+	}
+	f.TLSMode = r.PostFormValue("tls_mode")
+	switch f.TLSMode {
+	case "starttls", "tls", "none":
+	default:
+		return f, "TLS mode must be starttls, tls or none."
+	}
+	return f, ""
+}
+
 // handleAdminSMTPSave (POST /admin/smtp) saves the whole SMTP form at once.
 // An empty password field means "unchanged"; the clear_password checkbox
 // removes the stored password.
@@ -171,37 +226,12 @@ func (h *Handler) handleAdminSMTPSave(w http.ResponseWriter, r *http.Request, us
 		http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
 	}
 
-	host := strings.TrimSpace(r.PostFormValue("host"))
-	if host != "" && (!validSMTPToken(host) || len(host) > 255) {
-		fail("SMTP host must be a plain host name without spaces.")
+	form, msg := parseSMTPForm(r)
+	if msg != "" {
+		fail(msg)
 		return
 	}
-	port := 587
-	if p := strings.TrimSpace(r.PostFormValue("port")); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 1 || n > 65535 {
-			fail("SMTP port must be a number between 1 and 65535.")
-			return
-		}
-		port = n
-	}
-	username := strings.TrimSpace(r.PostFormValue("username"))
-	if !validSMTPToken(username) || len(username) > 255 {
-		fail("SMTP username must not contain spaces or control characters.")
-		return
-	}
-	from := strings.TrimSpace(r.PostFormValue("from"))
-	if from != "" && (!validSMTPToken(from) || !strings.Contains(from, "@") || len(from) > 254) {
-		fail("From address must be a plain email address.")
-		return
-	}
-	tlsMode := r.PostFormValue("tls_mode")
-	switch tlsMode {
-	case "starttls", "tls", "none":
-	default:
-		fail("TLS mode must be starttls, tls or none.")
-		return
-	}
+	host, port, username, from, tlsMode := form.Host, form.Port, form.User, form.From, form.TLSMode
 
 	ctx := r.Context()
 	var errs []error
@@ -244,51 +274,138 @@ func (h *Handler) handleAdminSMTPSave(w http.ResponseWriter, r *http.Request, us
 	http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
 }
 
+// smtpTestResult is the JSON verdict of a test send. HTTP status is always
+// 200 for a completed diagnostic; ok carries the verdict.
+type smtpTestResult struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+	Detail  string `json:"detail,omitempty"` // raw error text for the technical-detail view
+	Stage   string `json:"stage,omitempty"`  // SMTP conversation stage, or "timeout"
+}
+
 // handleAdminSMTPTest (POST /admin/smtp/test) sends the diagnostic email —
 // app name and server version — to the given address, synchronously, and
-// reports the outcome in a flash. Rate-limited per admin.
+// reports the outcome. Rate-limited per admin.
+//
+// Two request shapes:
+//   - Plain form post (no JS): only "to" is sent; the SAVED settings are used
+//     and the outcome lands in a flash after a redirect, as always.
+//   - The admin page's fetch: posts the whole settings form (host present)
+//     with Accept: application/json. The test then uses the form's CURRENT
+//     values — a blank password falls back to the stored one — so settings
+//     can be probed without saving each attempt, and the verdict is returned
+//     as JSON with a Diagnose()d explanation.
 func (h *Handler) handleAdminSMTPTest(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
-	fail := func(msg string) {
-		h.setFlash(w, msg)
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json")
+	respond := func(res smtpTestResult) {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+			return
+		}
+		h.setFlash(w, res.Message)
 		http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
 	}
+	failMsg := func(msg string) { respond(smtpTestResult{OK: false, Message: msg}) }
+
 	if !h.limiter.Allow(ratelimit.SMTPTestActorKey(user.ID)) {
-		fail("Too many test emails. Please wait a few minutes and try again.")
+		failMsg("Too many test emails. Please wait a few minutes and try again.")
 		return
 	}
 	to := strings.TrimSpace(r.PostFormValue("to"))
 	if to == "" || len(to) > 254 || !validSMTPToken(to) || !strings.Contains(to, "@") {
-		fail("Enter a valid recipient email address.")
-		return
-	}
-	if !h.featureEnabled("smtp") {
-		fail("SMTP is not configured or the Email (SMTP) feature is disabled — save a host and From address first.")
+		failMsg("Enter a valid recipient email address.")
 		return
 	}
 
-	version := h.version
-	if version == "" {
-		version = "unknown"
+	// Resolve what to test: the posted form values (override mode, used by
+	// the admin page's fetch) or the saved settings (plain form post).
+	override := strings.TrimSpace(r.PostFormValue("host")) != ""
+	var send func() error
+	if override {
+		form, msg := parseSMTPForm(r)
+		if msg != "" {
+			failMsg(msg)
+			return
+		}
+		if form.From == "" {
+			failMsg("Enter a From address to test with.")
+			return
+		}
+		cfg := email.Config{
+			Enabled: true, Host: form.Host, Port: form.Port,
+			Username: form.User, From: form.From, TLSMode: form.TLSMode,
+		}
+		if cfg.Password = r.PostFormValue("password"); cfg.Password == "" && cfg.Username != "" {
+			stored, problem := h.smtpRuntimeConfigChecked()
+			if problem != "" {
+				failMsg(problem)
+				return
+			}
+			cfg.Password = stored.Password
+		}
+		send = func() error { return h.sendSMTPTest(cfg, to) }
+	} else {
+		if !h.featureEnabled("smtp") {
+			failMsg("SMTP is not configured or the Email (SMTP) feature is disabled — save a host and From address first.")
+			return
+		}
+		if _, problem := h.smtpRuntimeConfigChecked(); problem != "" {
+			failMsg(problem)
+			return
+		}
+		version := h.version
+		if version == "" {
+			version = "unknown"
+		}
+		send = func() error { return email.SendTestEmail(h.mailer, to, h.appName(), version) }
 	}
+
 	// Synchronous on purpose — the admin wants the verdict — but bounded:
 	// the SMTP client has no context plumbing, so a stuck conversation is
 	// abandoned to finish (or fail) in the background after the deadline.
 	errCh := make(chan error, 1)
-	go func() { errCh <- email.SendTestEmail(h.mailer, to, h.appName(), version) }()
+	go func() { errCh <- send() }()
 	var result string
 	select {
 	case err := <-errCh:
 		if err != nil {
 			result = "failed: " + err.Error()
-			fail("Test email failed: " + err.Error())
+			friendly, detail := email.Diagnose(err)
+			res := smtpTestResult{OK: false, Message: friendly, Detail: detail}
+			var se *email.SendError
+			if errors.As(err, &se) {
+				res.Stage = string(se.Stage)
+			}
+			if !wantsJSON {
+				res.Message = "Test email failed: " + err.Error()
+			}
+			respond(res)
 		} else {
 			result = "sent"
-			h.setFlash(w, "Test email sent to "+to+".")
-			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+			respond(smtpTestResult{OK: true, Message: "Test email sent to " + to + "."})
 		}
 	case <-time.After(smtpTestTimeout):
 		result = "timeout"
-		fail("Test email timed out after " + smtpTestTimeout.String() + " — check host, port and TLS mode.")
+		respond(smtpTestResult{
+			OK: false, Stage: "timeout",
+			Message: "Test email timed out after " + smtpTestTimeout.String() + " — check host, port and TLS mode.",
+		})
 	}
-	h.audit.Record(r.Context(), user, "", audit.SMTPTest, "smtp", "to="+to+" result="+result, h.clientIP(r))
+	h.audit.Record(r.Context(), user, "", audit.SMTPTest, "smtp",
+		"to="+to+" override="+strconv.FormatBool(override)+" result="+result, h.clientIP(r))
+}
+
+// sendSMTPTest delivers the diagnostic email with an ad-hoc configuration
+// (the test page's override mode). Swappable via the smtpTestSend field for
+// tests.
+func (h *Handler) sendSMTPTest(cfg email.Config, to string) error {
+	version := h.version
+	if version == "" {
+		version = "unknown"
+	}
+	if h.smtpTestSend != nil {
+		return h.smtpTestSend(cfg, to, h.appName(), version)
+	}
+	return email.SendTestEmail(email.NewSender(cfg), to, h.appName(), version)
 }
