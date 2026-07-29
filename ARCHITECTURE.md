@@ -2719,3 +2719,112 @@ subject line and body text (§12.6). Every branding change — app name, logo,
 or favicon, including a reset — is recorded via `audit.BrandingChange`
 (§13.5), with the asset name and, for uploads, the stored MIME type and byte
 size as the detail string.
+
+## 18. July 2026 sharing batch: person-to-person note shares, recipient publishing, anonymous editing, password policy
+
+Added in one feature train (migration `0009_sharing_and_account_policy.sql`
+in all three dialects). The full user-facing description is in README
+"Sharing & publishing" and "Admin dashboard"; this section records the
+invariants an implementer must not regress.
+
+### 18.1 Web-only note-user shares (`model.ShareNoteUser = 100`)
+
+A single note shared person-to-person, visible **only** in the web UI. The
+share reuses the `shares` + `share_users` tables with `type = 100`
+(deliberately far outside Joplin's ShareType values), `note_id` set,
+`folder_id` empty, and the membership created `ShareAccepted` (no invite
+step).
+
+**The never-on-the-wire invariant.** These shares must not be observable by
+or influence sync clients. That is enforced twice over:
+
+- *By construction*: `Shares.ShareNoteWithUser` creates **no `user_items`
+  rows, no item `share_id` stamps and no change-log rows** — nothing enters
+  any delta.
+- *By filter/hardening* (each site carries a comment and a test):
+  1. `Shares.SharesFor` drops type-100 rows (owned half of `GET /api/shares`).
+  2. `Shares.IncomingInvitations` skips non-folder shares — one filter
+     covering the participated half of `GET /api/shares`, `GET
+     /api/share_users`, and the web invitations panel.
+  3. `GET /api/shares/{id}` already answers 404 (PublicNoteShare is type-1
+     only); pinned by test.
+  4. `Shares.Respond` structurally refuses non-folder memberships.
+  5. The reconciler's repair pass skips non-folder shares (pre-existing).
+  6. **Stamping hardening**: `canWriteItem`, `canCreateInShare` and
+     `audienceForShare` treat any non-folder share as absent, so a malicious
+     sync client stamping items with a type-100 (or type-1) share id gains
+     neither write access nor a fan-out audience.
+
+Web access goes through `web.resolveNoteForViewer`: the normal access-scoped
+read first (unchanged), then the fallback — an accepted type-100 membership
+naming the note, with the item re-loaded under the *owner's* scope (fail
+closed on deletion) and encrypted notes excluded. Recipient writes are
+handler-authorized (`su.CanWrite`) and applied **as the owner** through
+`Items.Save`, so they sync normally and quota charges the owner. Recipient
+resource access (`/resources/{id}` fallback) is granted only for resources
+**referenced** (`:/<id>`) by a shared note. Empty type-100 shares are reaped
+when their last membership goes.
+
+### 18.2 Recipient publishing (`shares.allow_recipient_publish`)
+
+Folder-share opt-in letting accepted recipients publish the share's
+unencrypted notes. The publish row is owned by the recipient (idempotency via
+`ShareByNote` is per-publisher, so owner + recipient links coexist). The
+note's owner sees every link over their item (`ShareInfo.NoteShares`,
+ItemID-filtered — jop ids can collide across accounts) and may delete
+recipient links via the widened `DeleteShare`. `revokeRecipientPublishes`
+tears recipient links down on leave/removal/reject/unshare/opt-out; the
+public page fails closed regardless because both its note read and its
+resource meta resolution are access-scoped as the *publisher* (blob then
+streamed from the resource owner's namespace).
+
+### 18.3 Anonymous editing (`shares.allow_anonymous_edit` + `share_edit_backups`)
+
+Public publish links can opt into zero-JS body-only editing
+(`GET /shares/{id}/edit`, `POST /shares/{id}/save`; the strict no-script
+public CSP is unchanged). The save path re-runs every view gate, is
+rate-limited per IP and per share *before* any lookup, CAS-guards on
+`base_updated_time` (`Items.SaveIfUnchanged`), and applies the edit as the
+note's owner. The one-row-per-share undo slot (`share_edit_backups`) holds
+the last *owner-authored* content: a snapshot is taken only when the current
+`updated_time` differs from the slot's `source_updated_time` (= the stamp of
+the last anonymous edit), so consecutive anonymous edits preserve the
+owner's version. The slot cascades away on unpublish/revocation and is
+restorable via `POST /notes/{jopID}/restore_backup` (publish-owner-only via
+viewer-scoped `ShareByNote`; the write re-enters `Items.Save` under the
+session user, so normal write authorization applies).
+
+### 18.4 Password policy (`users.must_change_password`)
+
+Admin-issued temporary passwords (16 alphanumerics, crypto/rand, emailed —
+or flashed exactly once when SMTP is off; permanent passwords are never
+emailed). While the flag is set: the web `authed` middleware confines the
+session to `/account/password` (+ logout), running **before** the forced-2FA
+gate with overlapping exemptions so the two flags cannot redirect-loop; and
+`service.Auth.Login` (the sync-API path) returns
+`ErrPasswordChangeRequired`, mapped to a 403 telling the user to finish the
+web flow — the emailed credential can never mint sync sessions. The flag
+clears on any successful self-service change (`/account/password`, which
+also revokes other sessions and re-issues the current one) or emailed token
+reset. Failed current-password attempts on the change form draw on the same
+per-account limiter budget as login.
+
+### 18.5 Publish-password recoverability and link mailing
+
+`shares.password_plain` stores the publish password recoverably for
+owner-only reveal (`?reveal=1` on the note page — a safe GET: no state
+change, `no-store`, global `Referrer-Policy: strict-origin`). The bcrypt
+`password_hash` remains the verification credential and the unlock-cookie
+HMAC input; blank republish clears both. `POST /notes/{jopID}/send_link`
+mails the public URL (≤10 validated, deduped addresses per send; per-user
+`LinkSendActorKey` budget; fixed subject with title/password confined to the
+body; optional password inclusion only when `password_plain` exists;
+audited `publish.link_sent`).
+
+### 18.6 Note width settings
+
+`notes.max_width_default` (600–3840 px, default 1200) and
+`notes.max_width_allow_override` drive a `--textcap` CSS variable emitted as
+an inline style on `<main>` (always an integer — no user string reaches the
+attribute). `users.max_note_width` (0 = no override) applies only while the
+admin allows overrides; the public page always uses the server default.
