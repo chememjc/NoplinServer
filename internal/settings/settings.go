@@ -56,6 +56,15 @@ const (
 	// slot number).
 	BrandingLogoActive    = "branding.logo.active"
 	BrandingFaviconActive = "branding.favicon.active"
+
+	// NotesMaxWidthDefault is the system-wide maximum note text width in
+	// pixels (default 1200). NotesMaxWidthOverride, when true (the default),
+	// lets each user override it from their /account page; when false the
+	// account section is hidden and stored per-user values are ignored. This
+	// is a UI-behavior setting, NOT a feature gate — featureEnabled() must
+	// not be consulted for it.
+	NotesMaxWidthDefault  = "notes.max_width_default"
+	NotesMaxWidthOverride = "notes.max_width_allow_override"
 )
 
 // cacheTTL bounds how long a cached settings snapshot is served before a

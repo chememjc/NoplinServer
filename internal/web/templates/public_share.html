@@ -13,7 +13,9 @@
       font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       color: #1d2733; background: #f6f7f9;
     }
-    main { max-width: 760px; margin: 0 auto; background: #fff; padding: 2rem;
+    /* Width follows the admin default note width (notes.max_width_default);
+       no per-user override applies on this unauthenticated page. */
+    main { max-width: {{.NoteWidthPx}}px; margin: 0 auto; background: #fff; padding: 2rem;
            border: 1px solid #dde1e6; border-radius: 10px; }
     h1 { margin-top: 0; }
     .rendered img { max-width: 100%; height: auto; }
@@ -21,7 +23,7 @@
     .rendered code { background: #f0f2f5; padding: 0.1rem 0.3rem; border-radius: 4px; }
     .rendered pre code { background: none; padding: 0; }
     .rendered blockquote { margin: 0.5rem 0; padding-left: 1rem; border-left: 3px solid #dde1e6; color: #6b7684; }
-    .rendered table { border-collapse: collapse; }
+    .rendered table { border-collapse: collapse; display: block; overflow-x: auto; }
     .rendered th, .rendered td { border: 1px solid #dde1e6; padding: 0.3rem 0.6rem; }
     /* Math + highlighting: markup and CSS only, no script — keep in step with
        the matching block in static/site.css. */
@@ -35,8 +37,8 @@
     form.unlock { display: flex; flex-direction: column; gap: 0.75rem; max-width: 320px; }
     input[type=password] { padding: 0.5rem; border: 1px solid #dde1e6; border-radius: 6px; }
     button { padding: 0.5rem 1rem; border: 0; border-radius: 6px; background: #2f6fed; color: #fff; cursor: pointer; }
-    footer { max-width: 760px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
-    .brandbar { max-width: 760px; margin: 0 auto 1rem; }
+    footer { max-width: {{.NoteWidthPx}}px; margin: 1rem auto 0; color: #6b7684; font-size: 0.85rem; text-align: center; }
+    .brandbar { max-width: {{.NoteWidthPx}}px; margin: 0 auto 1rem; }
     .brandbar .brandlogo { height: 2rem; width: auto; display: block; }
   </style>
   <style>{{.ChromaCSS}}</style>

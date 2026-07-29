@@ -336,6 +336,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /account/2fa/setup", h.authed(h.handleAccount2FASetup))
 	h.mux.HandleFunc("POST /account/2fa/enable", h.authed(h.handleAccount2FAEnable))
 	h.mux.HandleFunc("POST /account/2fa/disable", h.authed(h.handleAccount2FADisable))
+	h.mux.HandleFunc("POST /account/note_width", h.authed(h.handleAccountNoteWidth))
 
 	h.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
@@ -675,6 +676,10 @@ type pageData struct {
 	// AssetVersion cache-busts embedded /static asset URLs (see
 	// staticAssetVersion).
 	AssetVersion string
+	// NoteWidthPx is the effective note text width for this viewer (system
+	// default, or the user's override when allowed); layout.html emits it as
+	// the --textcap CSS variable on <main>.
+	NoteWidthPx int64
 	// ImportMax is jex.max_import_bytes as a human-readable label, shown on
 	// the import form. A user who only learns the ceiling exists by uploading
 	// past it has already spent the upload.
@@ -774,7 +779,8 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, status int,
 		AppName:        h.appName(),
 		LogoVersion:    h.settings.String(settings.BrandingLogoVersion, "0"),
 		FaviconVersion: h.settings.String(settings.BrandingFaviconVersion, "0"),
-		AssetVersion:   staticAssetVersion}
+		AssetVersion:   staticAssetVersion,
+		NoteWidthPx:    h.effectiveNoteWidth(user)}
 	if sess != nil {
 		pd.CSRFToken = sess.CSRFToken
 	}

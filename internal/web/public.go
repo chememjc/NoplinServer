@@ -45,12 +45,16 @@ type publicShareData struct {
 	AppName        string
 	FaviconVersion string
 	LogoVersion    string
-	ShareID        string
-	Locked         bool // password required, not yet unlocked
-	BadPass        bool // last unlock attempt was wrong
-	Expired        bool
-	Encrypted      bool
-	NotFound       bool
+	// NoteWidthPx caps the page column. The public page has no user context,
+	// so this is always the admin system default (notes.max_width_default),
+	// never a per-user override; populated centrally in renderPublic.
+	NoteWidthPx int64
+	ShareID     string
+	Locked      bool // password required, not yet unlocked
+	BadPass     bool // last unlock attempt was wrong
+	Expired     bool
+	Encrypted   bool
+	NotFound    bool
 }
 
 // unlockToken is the HMAC binding a share id to its current password hash. It
@@ -347,6 +351,8 @@ func (h *Handler) renderPublic(w http.ResponseWriter, status int, data publicSha
 	data.AppName = h.appName()
 	data.FaviconVersion = h.settings.String(settings.BrandingFaviconVersion, "0")
 	data.LogoVersion = h.settings.String(settings.BrandingLogoVersion, "0")
+	// System default only: there is no user here to carry an override.
+	data.NoteWidthPx = h.effectiveNoteWidth(nil)
 	var buf bytes.Buffer
 	if err := t.ExecuteTemplate(&buf, "public_share.html", data); err != nil {
 		h.log.Error("web: public template render failed", "err", err)

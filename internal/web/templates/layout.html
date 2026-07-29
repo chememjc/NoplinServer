@@ -32,7 +32,7 @@
 
   {{if .Flash}}<div class="flash">{{.Flash}}</div>{{end}}
 
-  <main{{if .Sidebar}} class="withside"{{end}}>
+  <main{{if .Sidebar}} class="withside"{{end}} style="--textcap:{{.NoteWidthPx}}px">
     {{if .Sidebar}}<div class="split"><aside class="sidebar">{{template "sidebar" .}}</aside><section class="content">{{template "body" .}}</section></div>{{else}}{{template "body" .}}{{end}}
   </main>
   <script src="/static/app.js?v={{.AssetVersion}}" defer></script>
