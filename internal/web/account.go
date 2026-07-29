@@ -2,9 +2,13 @@ package web
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/settings"
+	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/twofa"
 )
 
@@ -15,13 +19,27 @@ type accountData struct {
 	Required       bool              // admin requires 2FA for this user
 	PendingSetup   bool              // a secret exists but is not yet confirmed
 	Enrollment     *twofa.Enrollment // shown while PendingSetup
+	// Note width preference. NoteWidthSection gates the whole card: when the
+	// admin disallows overrides the section is hidden entirely, not disabled.
+	NoteWidthSection bool
+	NoteWidthSet     bool  // user has a stored override
+	NoteWidthPx      int64 // value for the input: user override, else system default
+	SystemNoteWidth  int64
 }
 
 func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	sysWidth := h.effectiveNoteWidth(nil)
 	data := accountData{
-		TwoFAAvailable: h.featureEnabled("twofa"),
-		Enabled:        user.TOTPEnabled,
-		Required:       user.TOTPRequired,
+		TwoFAAvailable:   h.featureEnabled("twofa"),
+		Enabled:          user.TOTPEnabled,
+		Required:         user.TOTPRequired,
+		NoteWidthSection: h.settings.Bool(settings.NotesMaxWidthOverride, true),
+		NoteWidthSet:     user.MaxNoteWidth > 0,
+		NoteWidthPx:      sysWidth,
+		SystemNoteWidth:  sysWidth,
+	}
+	if user.MaxNoteWidth > 0 {
+		data.NoteWidthPx = clampNoteWidth(user.MaxNoteWidth)
 	}
 	// A stored-but-unconfirmed secret means enrollment is mid-flight: rebuild
 	// the QR so the user can finish. An enabled account never shows the QR.
@@ -133,5 +151,47 @@ func (h *Handler) handleAccount2FADisable(w http.ResponseWriter, r *http.Request
 	}
 	h.audit.Record(r.Context(), user, user.Email, audit.TwoFADisable, "", "", h.clientIP(r))
 	h.setFlash(w, "Two-factor authentication disabled.")
+	http.Redirect(w, r, "/account", http.StatusSeeOther)
+}
+
+// handleAccountNoteWidth stores (or clears) the user's note width override.
+// When the admin disallows overrides the route goes dark: 404, matching the
+// hidden account-page section.
+func (h *Handler) handleAccountNoteWidth(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if !h.settings.Bool(settings.NotesMaxWidthOverride, true) {
+		h.notFound(w, r, "Not found.")
+		return
+	}
+	var width int64 // unchecked box → 0 → no override
+	if r.PostFormValue("override") != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(r.PostFormValue("width")), 10, 64)
+		if err != nil || n <= 0 {
+			h.setFlash(w, "Note width must be a number of pixels between 600 and 3840.")
+			http.Redirect(w, r, "/account", http.StatusSeeOther)
+			return
+		}
+		width = clampNoteWidth(n)
+	}
+	err := h.st.WriteTx(r.Context(), func(q store.Q) error {
+		target, err := q.UserByID(r.Context(), user.ID)
+		if err != nil {
+			return err
+		}
+		if target == nil {
+			return nil
+		}
+		target.MaxNoteWidth = width
+		target.UpdatedTime = h.now()
+		return q.UpdateUser(r.Context(), target)
+	})
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if width > 0 {
+		h.setFlash(w, "Note width set to "+strconv.FormatInt(width, 10)+" px.")
+	} else {
+		h.setFlash(w, "Note width follows the system default.")
+	}
 	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }

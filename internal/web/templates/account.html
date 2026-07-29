@@ -51,4 +51,19 @@
     </form>
   {{end}}
 </section>
+
+{{if .Data.NoteWidthSection}}
+<section class="card">
+  <h2>Note display</h2>
+  <p class="muted">Notes are laid out at a maximum text width of {{.Data.SystemNoteWidth}} px (the server default). You can choose your own width instead.</p>
+  <form class="stack narrow" method="post" action="/account/note_width">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label class="inline"><input type="checkbox" name="override" value="1"{{if .Data.NoteWidthSet}} checked{{end}}> Override system default</label>
+    <label>Maximum note width (px)
+      <input type="number" name="width" min="600" max="3840" value="{{.Data.NoteWidthPx}}">
+    </label>
+    <button type="submit">Save</button>
+  </form>
+</section>
+{{end}}
 {{end}}
