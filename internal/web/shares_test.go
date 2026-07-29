@@ -519,6 +519,12 @@ func TestSharingPostsRequireCSRF(t *testing.T) {
 		"/share_users/anyid/leave",
 		"/share_users/anyid/remove",
 		"/share_users/anyid/access",
+		"/shares/anyid/recipient_publish",
+		"/notes/" + noteID + "/restore_backup",
+		"/notes/" + noteID + "/send_link",
+		"/notes/" + noteID + "/share_user",
+		"/account/password",
+		"/account/note_width",
 	} {
 		resp := e.postForm(path, url.Values{}) // no csrf
 		if resp.StatusCode != http.StatusForbidden {

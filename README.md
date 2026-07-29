@@ -782,6 +782,38 @@ recipients within a few seconds, nudged immediately on every write to a
 shared item rather than waiting for its periodic sweep. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for how it works.
 
+**Recipient rights can be changed after the fact.** Each row in the
+recipient table has a **Make read-only / Allow editing** toggle, enforced
+server-side on the next write exactly like the at-invite setting.
+
+**Recipient publishing is an opt-in.** By default only a notebook's owner can
+publish its notes to public links. Ticking **recipients may publish notes**
+(at share time, or later from the share panel) lets accepted recipients
+publish the notebook's unencrypted notes too. A recipient-created link
+belongs to that recipient, but the note's owner always sees it on the note's
+sharing panel ("Published by …") and can remove it — and every way a
+recipient's access ends (leaving, being removed, the share being deleted, the
+opt-in being withdrawn) automatically tears their links down. As a backstop,
+a recipient link also goes dark by itself the moment its publisher loses
+access to the note.
+
+### Sharing a single note
+
+Besides whole notebooks, you can hand another account on the server just one
+note: open the note's **Share with a person** panel, enter their email and
+optionally tick **can edit**. The note appears in the recipient's web
+interface immediately (no invite/accept step; they get a notification email
+when SMTP is on) under a **Shared with me** entry in their sidebar, and it
+links resources embedded in that note — nothing else of yours. The owner can
+flip each person's access or remove them; recipients can remove themselves.
+
+Single-note shares are deliberately **web-only**: they create none of the
+sync-protocol artifacts (no access rows, no share stamps, no change-log
+entries) and are filtered off every `/api/shares*` response, so Joplin
+desktop/mobile/CLI clients never see them and cannot be confused by them.
+Encrypted notes cannot be shared this way (the server cannot render them for
+the recipient).
+
 ### Publishing a note
 
 Any note can be published to a public, unauthenticated link:
@@ -791,6 +823,29 @@ Any note can be published to a public, unauthenticated link:
 2. The public URL is `<base_url>/shares/{id}` — share it with anyone; no
    Noplin account is required to view it.
 3. **Unpublish** at any time to take the link down immediately.
+
+A publish password is stored **recoverably** so you can reveal it later from
+the note's sharing panel (owner-only) — which also means anyone with database
+access could read it, so the form warns you not to reuse a password you use
+anywhere else. Links protected before this feature existed keep working but
+have nothing to reveal until you set a new password.
+
+With SMTP configured, the panel can also **email the link** to a
+comma-separated list of addresses (up to 10 per send, validated, per-user
+rate limited, audited), optionally including the password — with a warning
+that doing so makes the link no more secure than the email carrying it.
+
+**Anonymous editing (optional).** Ticking **allow anyone with the link to
+edit** puts a zero-JavaScript ✏️ Edit form on the public page: visitors can
+change the note's *body* (never its title) through a plain textarea, still
+behind the link's password if one is set — a password is recommended, though
+not required. Edits are applied as the owner and sync to their Joplin clients
+like any other change; they are rate limited per address and per link,
+size-capped, conflict-checked, and audited. The server also keeps a one-slot
+**pre-anonymous snapshot** — consecutive anonymous edits preserve the last
+version *you* wrote — restorable from the note's panel with **Restore
+pre-anonymous version**. Encrypted notes can never be opened for anonymous
+editing.
 
 The public page renders the note's Markdown (sanitized, no scripts, a
 deliberately tighter Content-Security-Policy than the authenticated UI) —
@@ -947,8 +1002,9 @@ never in plaintext, and shown to the user only once at enrollment time.
 
 ## Email / SMTP
 
-Outbound email (**password-reset links** and **folder-share invitations**) is
-disabled by default. Configure it live from **Settings > Email (SMTP)** in
+Outbound email (**password-reset links**, **folder-share invitations**,
+**single-note share notices**, **new-user invites** and **published-link
+mails**) is disabled by default. Configure it live from **Settings > Email (SMTP)** in
 the admin web UI — server, port, TLS mode, credentials and From address —
 and verify it with **Send test email**, which delivers a diagnostic message
 that includes the running server version. The password is write-only: it is
@@ -1005,6 +1061,17 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
 - **Users** (`/admin/users`) — create/enable/disable/reset-password, plus
   Round 2 additions: set a per-user storage quota, and reset/require 2FA (see
   [Two-factor authentication](#two-factor-authentication-2fa)).
+  Creating a user defaults to **Require password change at first login**: the
+  server generates a strong temporary password and emails it in a "You have
+  been invited" message (with SMTP off it is shown to you exactly once
+  instead). Until the user completes their first web sign-in and chooses
+  their own password, the web UI confines them to the change-password page
+  and the sync API refuses the temporary credential outright — so an emailed
+  password can never become a long-lived one. Untick the box to set a
+  permanent password yourself; **permanent passwords are never emailed** (the
+  invite email then tells the user you'll provide it directly). The same
+  checkbox is available on the per-user password reset. Users can also change
+  their own password any time under **Account → Change password**.
 - **Settings** (`/admin/settings`) — live toggles for the eight
   `[features]`/`[metrics]`/`[quota]` settings listed in the [Configuration
   reference](#configuration): publishing, folder sharing, web JEX import, web
@@ -1017,8 +1084,13 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
   requests within a few seconds (no restart) — the settings service caches
   reads for up to 5 seconds and refreshes immediately after its own writes.
   The same page also has a **Branding** card (app name, logo, favicon) — see
-  [Branding](#branding); those aren't `config.toml`-backed feature toggles, so
-  they don't appear in the effective-value/source table above.
+  [Branding](#branding) — and a **Note display** card: the default maximum
+  note text width in pixels (600–3840, default 1200) and whether users may
+  override it for themselves under **Account → Note display** (when
+  disallowed, the account-page control disappears and stored overrides are
+  ignored). Notes, images and code lay out to that width; images always scale
+  to fit, and long code lines scroll instead of stretching the page. The
+  public share page always uses the server default.
 - **Database** (`/admin/database`) — the same health data as `noplin db
   status` (driver, reachability, schema version, table row counts), plus a
   button to run pending migrations from the browser.

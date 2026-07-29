@@ -63,14 +63,14 @@ func newPostgresStore(t *testing.T, dsn string) store.Store {
 	}
 	// Drop any leftover tables from a prior run so reruns are idempotent,
 	// then migrate a fresh schema.
-	dropTables(t, d, `DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations CASCADE`)
+	dropTables(t, d, `DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_edit_backups, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations CASCADE`)
 	if err := d.Migrate(context.Background()); err != nil {
 		d.Close()
 		t.Fatalf("migrate postgres: %v", err)
 	}
 	s := New(d)
 	t.Cleanup(func() {
-		dropTables(t, d, `DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations CASCADE`)
+		dropTables(t, d, `DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_edit_backups, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations CASCADE`)
 		s.Close()
 	})
 	return s
@@ -122,7 +122,7 @@ func dropMySQLTables(t *testing.T, d *db.DB) {
 	ctx := context.Background()
 	for _, stmt := range []string{
 		`SET FOREIGN_KEY_CHECKS=0`,
-		`DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations`,
+		`DROP TABLE IF EXISTS audit_log, setting_blobs, settings, password_reset_tokens, recovery_codes, share_edit_backups, share_users, shares, user_items, key_values, changes, items, sessions, locks, users, schema_migrations`,
 		`SET FOREIGN_KEY_CHECKS=1`,
 	} {
 		if _, err := d.Writer.ExecContext(ctx, stmt); err != nil {
