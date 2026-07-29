@@ -1,5 +1,30 @@
 {{define "body"}}
-{{if .Data.SelectedID}}
+{{if .Data.Virtual}}
+  <h1>{{.Data.Virtual.Title}}</h1>
+  {{if .Data.Virtual.Rows}}
+    {{$slug := .Data.Virtual.Slug}}
+    <table class="grid virtuallist">
+      <thead><tr>
+        <th>Note</th>
+        {{if eq $slug "shared-with-me"}}<th>Owner</th><th>Access</th>{{end}}
+        {{if eq $slug "shared-by-me"}}<th>Recipients</th>{{end}}
+        {{if eq $slug "published"}}<th>Public link</th>{{end}}
+      </tr></thead>
+      <tbody>
+      {{range .Data.Virtual.Rows}}
+        <tr>
+          <td><a href="/notes/{{.NoteJopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</a></td>
+          {{if eq $slug "shared-with-me"}}<td>{{.OwnerEmail}}</td><td>{{accessLabel .CanWrite}}</td>{{end}}
+          {{if eq $slug "shared-by-me"}}<td>{{.RecipientCount}}</td>{{end}}
+          {{if eq $slug "published"}}<td class="publiclink"><input type="text" readonly value="{{.PublicURL}}" onclick="this.select()" size="60"></td>{{end}}
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p class="muted">Nothing here right now.</p>
+  {{end}}
+{{else if .Data.SelectedID}}
   <h1>{{if .Data.SelectedTitle}}{{.Data.SelectedTitle}}{{else}}(untitled){{end}}</h1>
   {{if .Data.Notes}}
     <ul class="notelist">
