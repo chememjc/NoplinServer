@@ -45,7 +45,7 @@ func TestRecipientPublishRequiresOptInAndAcceptance(t *testing.T) {
 	}
 
 	// Accepted (even read-only) recipient may now publish; the link is THEIRS.
-	sh, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false)
+	sh, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false, true)
 	if err != nil {
 		t.Fatalf("recipient publish with opt-in: %v", err)
 	}
@@ -57,10 +57,10 @@ func TestRecipientPublishRequiresOptInAndAcceptance(t *testing.T) {
 	// lookup itself misses — even better than a 403 (no oracle about the
 	// note's existence). The accepted-status check in PublishNote remains as
 	// defense in depth behind it.
-	if _, err := shares.PublishNote(ctx, waiting, "notejopn1", "", 0, false); !errors.Is(err, ErrNotFound) {
+	if _, err := shares.PublishNote(ctx, waiting, "notejopn1", "", 0, false, true); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("waiting invitee publish: err = %v, want ErrNotFound", err)
 	}
-	if _, err := shares.PublishNote(ctx, stranger, "notejopn1", "", 0, false); !errors.Is(err, ErrNotFound) {
+	if _, err := shares.PublishNote(ctx, stranger, "notejopn1", "", 0, false, true); !errors.Is(err, ErrNotFound) {
 		// The stranger has no access at all, so the note itself is not found.
 		t.Fatalf("stranger publish: err = %v, want ErrNotFound", err)
 	}
@@ -68,8 +68,94 @@ func TestRecipientPublishRequiresOptInAndAcceptance(t *testing.T) {
 	// Encrypted notes are refused for recipients even with the opt-in.
 	encNote := items[1]
 	setItemEncrypted(t, st, encNote)
-	if _, err := shares.PublishNote(ctx, recipient, encNote.JopID, "", 0, false); !errors.Is(err, ErrShareNotAllowed) {
+	if _, err := shares.PublishNote(ctx, recipient, encNote.JopID, "", 0, false, true); !errors.Is(err, ErrShareNotAllowed) {
 		t.Fatalf("recipient publish of encrypted note: err = %v, want ErrShareNotAllowed", err)
+	}
+}
+
+// TestOnlyOwnerMayEnableAnonymousEdit pins the write-boundary: recipients (of
+// any access level) may publish for read, but only the note's OWNER may enable
+// anonymous editing — otherwise a recipient could delegate public write access
+// to a note the owner only opted to let them read-publish.
+func TestOnlyOwnerMayEnableAnonymousEdit(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	owner := itemsTestUser(t, st, 0)
+	ro := itemsTestUser(t, st, 0)
+	rw := itemsTestUser(t, st, 0)
+	shares := NewShares(st)
+
+	// One folder shared to a read-only AND a read-write recipient.
+	fs, _ := acceptedFolderShare(t, st, owner, ro, false, "n1")
+	suRW, err := shares.AddRecipient(ctx, owner, fs.ID, rw.Email, true, "mk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shares.Respond(ctx, rw, suRW.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := shares.SetAllowRecipientPublish(ctx, owner, fs.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both recipients may publish (read exposure) but neither may enable
+	// anonymous editing — not even the write-capable one.
+	if _, err := shares.PublishNote(ctx, ro, "notejopn1", "", 0, false, true); err != nil {
+		t.Fatalf("read-only recipient plain publish: %v", err)
+	}
+	if _, err := shares.PublishNote(ctx, ro, "notejopn1", "", 0, true, true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read-only recipient anonymous-edit publish: err = %v, want ErrForbidden", err)
+	}
+	if _, err := shares.PublishNote(ctx, rw, "notejopn1", "", 0, true, true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read-write recipient anonymous-edit publish: err = %v, want ErrForbidden", err)
+	}
+	// The owner always may.
+	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0, true, true); err != nil {
+		t.Fatalf("owner anonymous-edit publish: %v", err)
+	}
+}
+
+// TestServableNoteCannotDriftToAnotherOwner pins the fix for the publish-link
+// re-targeting IDOR: serving must key off the share's immutable ItemID, never
+// re-resolve by (owner, jop_id) — which is access-scoped and could drift onto
+// a different owner's note once the publisher removes a colliding decoy item.
+func TestServableNoteCannotDriftToAnotherOwner(t *testing.T) {
+	st := itemsTestStore(t)
+	ctx := context.Background()
+	bob := itemsTestUser(t, st, 0)   // the victim: owns the real note
+	alice := itemsTestUser(t, st, 0) // the attacker: a read-only recipient
+	shares := NewShares(st)
+
+	const jop = "colliderjopidcolliderjopid000001"
+	bobItem := makeItem(t, st, bob, "bob-note", jop, "", model.JopNote, "")
+	// Alice fabricates her OWN item with the SAME jop id, and separately has
+	// read access to Bob's item (as a folder-share recipient would).
+	aliceDecoy := makeItem(t, st, alice, "alice-decoy", jop, "", model.JopNote, "")
+	mustWriteSvc(t, st, func(q store.Q) error {
+		_, err := q.CreateUserItem(ctx, alice.ID, bobItem.ID, 1)
+		return err
+	})
+
+	// A publish share Alice created "over her decoy" (ItemID = her item),
+	// anonymous-edit on — exactly what the bypass produced before the fix.
+	share := &model.Share{ID: model.NewID(), OwnerID: alice.ID, ItemID: aliceDecoy.ID,
+		Type: model.ShareNote, NoteID: jop, AllowAnonymousEdit: true, CreatedTime: 1, UpdatedTime: 1}
+	mustWriteSvc(t, st, func(q store.Q) error { return q.CreateShare(ctx, share) })
+
+	// While the decoy exists, the link serves ALICE'S OWN note — never Bob's.
+	if it, err := shares.ServableNote(ctx, share); err != nil || it == nil || it.ID != aliceDecoy.ID {
+		t.Fatalf("ServableNote should serve the publisher's own item, got %+v err=%v", it, err)
+	}
+
+	// Alice deletes her decoy to try to make the old (owner, jop_id) lookup
+	// drift onto Bob's note. Bound to ItemID, the link now 404s instead.
+	mustWriteSvc(t, st, func(q store.Q) error { return q.DeleteItemByID(ctx, aliceDecoy.ID) })
+	if it, err := shares.ServableNote(ctx, share); err != nil || it != nil {
+		t.Fatalf("after decoy deletion ServableNote must be nil (404), got %+v err=%v", it, err)
+	}
+	// Bob's note is untouched and was never exposed.
+	if it, _ := st.Read().ItemByID(ctx, bobItem.ID); it == nil || it.UserID != bob.ID {
+		t.Fatal("victim's note must be intact")
 	}
 }
 
@@ -84,10 +170,10 @@ func TestOwnerAndRecipientPublishCoexistAndOwnerSeesBoth(t *testing.T) {
 	if err := shares.SetAllowRecipientPublish(ctx, owner, fs.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0, false); err != nil {
+	if _, err := shares.PublishNote(ctx, owner, "notejopn1", "", 0, false, true); err != nil {
 		t.Fatal(err)
 	}
-	recShare, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false)
+	recShare, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +271,7 @@ func TestRecipientPublishRevocation(t *testing.T) {
 			if err := shares.SetAllowRecipientPublish(ctx, owner, fs.ID, true); err != nil {
 				t.Fatal(err)
 			}
-			recShare, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false)
+			recShare, err := shares.PublishNote(ctx, recipient, "notejopn1", "", 0, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -193,7 +279,7 @@ func TestRecipientPublishRevocation(t *testing.T) {
 			// (created via write access), published — that link must survive.
 			ownNote := makeItem(t, st, recipient, "own", "notejopown", fs.ID, model.JopNote, "folderjop")
 			_ = ownNote
-			ownShare, err := shares.PublishNote(ctx, recipient, "notejopown", "", 0, false)
+			ownShare, err := shares.PublishNote(ctx, recipient, "notejopown", "", 0, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}

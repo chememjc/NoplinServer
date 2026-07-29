@@ -93,7 +93,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 	if d, ok := publishDurations[r.PostFormValue("expiry")]; ok && d > 0 {
 		expires = h.now() + d.Milliseconds()
 	}
-	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires, r.PostFormValue("allow_edit") != ""); err != nil {
+	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires, r.PostFormValue("allow_edit") != "", true); err != nil {
 		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
 		return
 	}
@@ -463,6 +463,8 @@ func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, 
 		h.setFlash(w, "That item could not be found.")
 	case errors.Is(err, service.ErrForbidden):
 		h.setFlash(w, "You are not permitted to do that.")
+	case errors.Is(err, service.ErrReadOnlyItem):
+		h.setFlash(w, "You have read-only access to this note.")
 	case errors.Is(err, service.ErrShareNotAllowed):
 		h.setFlash(w, "That sharing action is not allowed.")
 	case errors.Is(err, service.ErrDuplicate):

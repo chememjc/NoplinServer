@@ -189,7 +189,7 @@ func TestAnonEditEncryptedRefused(t *testing.T) {
 	}
 	// Force the state anyway (defense in depth): the edit page shows the
 	// encrypted notice and a save writes nothing.
-	if _, err := e.shares.PublishNote(context.Background(), e.user, noteID, "", 0, false); err != nil {
+	if _, err := e.shares.PublishNote(context.Background(), e.user, noteID, "", 0, false, true); err != nil {
 		t.Fatal(err)
 	}
 	sh, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
@@ -235,6 +235,48 @@ func TestAnonEditConflictCAS(t *testing.T) {
 	}
 	if b := noteBody(t, e, noteID); !strings.Contains(b, "owner interleaved") {
 		t.Fatal("stale save must not overwrite")
+	}
+}
+
+// TestAnonEditCannotInjectResourceRef: an anonymous editor cannot add a new
+// `:/id` reference to pull an unrelated owner resource through the public
+// resource route (the reference check is only an authorization boundary if the
+// editor can't expand the reference set).
+func TestAnonEditCannotInjectResourceRef(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Wiki", token)
+	// The note references resA (public); resB exists but is NOT referenced.
+	resA, resB := model.NewID(), model.NewID()
+	noteID := e.createNote(folderID, "Page", "see ![a](:/"+resA+")", token)
+	seedResource(t, e, e.user, resA, "a.png", "image/png", []byte("A-BLOB"))
+	seedResource(t, e, e.user, resB, "b.png", "image/png", []byte("SECRET-B"))
+	if resp := e.postForm("/notes/"+noteID+"/publish", url.Values{
+		"csrf": {token}, "expiry": {"never"}, "allow_edit": {"1"}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("publish = %d", resp.StatusCode)
+	}
+	share, _ := e.st.Read().ShareByNote(context.Background(), e.userID, noteID)
+	pub := e.publicClient()
+
+	// resB is not fetchable to begin with (not referenced).
+	if presp, _ := e.publicGet(pub, "/shares/"+share.ID+"/resource/"+resB); presp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unreferenced resource = %d, want 404", presp.StatusCode)
+	}
+	// An anonymous edit that injects a reference to resB is refused.
+	_, pbody := e.publicGet(pub, "/shares/"+share.ID+"/edit")
+	base := regexpMustFind(t, pbody, `name="base_updated_time" value="(\d+)"`)
+	presp, _ := e.publicPost(pub, "/shares/"+share.ID+"/save", url.Values{
+		"body": {"see ![a](:/" + resA + ") and ![b](:/" + resB + ")"}, "base_updated_time": {base}})
+	if presp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("injecting a resource ref = %d, want 400", presp.StatusCode)
+	}
+	if b := noteBody(t, e, noteID); strings.Contains(b, resB) {
+		t.Fatal("the injected reference must not have been saved")
+	}
+	// resB still unreachable.
+	if presp, _ := e.publicGet(pub, "/shares/"+share.ID+"/resource/"+resB); presp.StatusCode != http.StatusNotFound {
+		t.Fatalf("resB after injection attempt = %d, want 404", presp.StatusCode)
 	}
 }
 

@@ -27,6 +27,13 @@ func (q *queries) ShareEditBackupGet(ctx context.Context, shareID string) (*mode
 }
 
 func (q *queries) ShareEditBackupUpsert(ctx context.Context, b *model.ShareEditBackup) error {
+	// body is NOT NULL in every dialect, but database/sql maps a nil []byte to
+	// SQL NULL; normalize so a future caller with an empty body can't turn
+	// this into a constraint-violation 500.
+	body := b.Body
+	if body == nil {
+		body = []byte{}
+	}
 	// Portable delete-then-insert upsert: always runs inside the caller's
 	// write transaction, so the pair is atomic on every dialect without
 	// ON CONFLICT / ON DUPLICATE KEY divergence.
@@ -36,7 +43,7 @@ func (q *queries) ShareEditBackupUpsert(ctx context.Context, b *model.ShareEditB
 	_, err := q.exec(ctx,
 		`INSERT INTO share_edit_backups (share_id, body, source_updated_time, created_time)
 		 VALUES (?,?,?,?)`,
-		b.ShareID, b.Body, b.SourceUpdatedTime, b.CreatedTime)
+		b.ShareID, body, b.SourceUpdatedTime, b.CreatedTime)
 	return q.mapErr(err)
 }
 

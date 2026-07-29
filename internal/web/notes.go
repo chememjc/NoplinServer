@@ -567,7 +567,10 @@ type noteViewData struct {
 	OtherShares []otherShareView
 	// CanPublish: the publish form renders (owner always; an accepted
 	// folder-share recipient when the share allows recipient publishing).
-	CanPublish       bool
+	CanPublish bool
+	// OwnedByViewer: the viewer owns this note (not merely a recipient
+	// publisher). Only the owner may enable anonymous editing.
+	OwnedByViewer    bool
 	FolderShared     bool // the note's parent notebook is shared
 	FolderRecipients int  // number of recipients on that folder share
 	// SharedView: the viewer reaches this note only through a note-user
@@ -651,6 +654,7 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 			}
 		}
 	}
+	data.OwnedByViewer = it.UserID == user.ID
 	if can, err := h.shares.MayPublish(r.Context(), user, jopID); err != nil {
 		h.serverError(w, r, err)
 		return
@@ -754,9 +758,19 @@ func (h *Handler) handleNoteSave(w http.ResponseWriter, r *http.Request, user *m
 		h.serverError(w, r, err)
 		return
 	}
+	newBody := normalizeBody(r.PostFormValue("body"))
+	// A note-user-share recipient edits the OWNER's note but is not the owner:
+	// like the anonymous-edit path, they must not be able to introduce a new
+	// `:/id` resource reference, which would make an unrelated resource of the
+	// owner fetchable through /resources/{id}'s reference check. Prose edits
+	// are unrestricted; the owner's own edits (ViaShare == nil) are unaffected.
+	if rn.ViaShare != nil && addsResourceRef(newBody, doc.Body) {
+		h.forbidden(w, r, "You can edit the text of this shared note, but cannot add new attachments or images to it.")
+		return
+	}
 	doc.HasTitle = true
 	doc.Title = r.PostFormValue("title")
-	doc.Body = normalizeBody(r.PostFormValue("body"))
+	doc.Body = newBody
 	doc.SetProp("updated_time", serial.FormatTime(h.now()))
 
 	// A note-share write is applied AS THE OWNER: the CanWrite check above is

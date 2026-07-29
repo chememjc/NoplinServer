@@ -175,6 +175,16 @@ func (h *Handler) handleReset(w http.ResponseWriter, r *http.Request) {
 			resetData{Token: raw, Error: "Choose a password of at least 8 characters."})
 		return
 	}
+	// Reject reuse of the current password, so an emailed reset (which also
+	// clears any must_change_password flag) cannot re-set a temporary
+	// password to itself. Benign TOCTOU against the tx below: worst case is a
+	// reuse slipping through an impossibly narrow race on the user's own row.
+	if cur, _ := h.st.Read().UserByID(r.Context(), tok.UserID); cur != nil &&
+		bcrypt.CompareHashAndPassword([]byte(cur.PasswordHash), []byte(password)) == nil {
+		h.render(w, r, http.StatusOK, "reset.html", "Reset password", nil, nil,
+			resetData{Token: raw, Error: "Choose a password different from your current one."})
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		h.serverError(w, r, err)

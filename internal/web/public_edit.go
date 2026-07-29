@@ -47,14 +47,16 @@ func (h *Handler) editableShare(w http.ResponseWriter, r *http.Request) (*model.
 		h.renderPublic(w, http.StatusOK, publicShareData{Locked: true, ShareID: share.ID})
 		return nil, nil
 	}
-	// Access-scoped as the publisher: the moment the publisher loses access
-	// the link (and with it, editing) fails closed.
-	it, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	// Resolve by the share's immutable ItemID with a recipient-permission
+	// re-check (Shares.ServableNote): the link fails closed the moment the
+	// item is gone, its jop id drifts, or the publisher's access lapses, and
+	// it can never be steered onto another owner's note.
+	it, err := h.shares.ServableNote(r.Context(), share)
 	if err != nil {
 		h.publicServerError(w, err)
 		return nil, nil
 	}
-	if it == nil || it.JopType != model.JopNote {
+	if it == nil {
 		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
 		return nil, nil
 	}
@@ -130,6 +132,19 @@ func (h *Handler) handlePublicSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if base != cur {
 		conflictPage()
+		return
+	}
+	// An anonymous editor authors the body but is not the note's owner, so the
+	// "resource is referenced by the note" check that gates /shares/{id}/
+	// resource/{id} would otherwise let them pull ANY of the owner's resources
+	// by injecting a `:/id` link. Refuse a body that adds a reference the
+	// current one lacks.
+	if addsResourceRef(body, doc.Body) {
+		h.renderPublic(w, http.StatusBadRequest, publicShareData{
+			Title: doc.Title, ShareID: share.ID, EditMode: true,
+			EditBody: body, BaseUpdatedTime: cur,
+			EditError: "You can edit the text, but cannot add new attachments or images here.",
+		})
 		return
 	}
 

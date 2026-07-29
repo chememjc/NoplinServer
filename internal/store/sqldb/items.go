@@ -100,6 +100,14 @@ func (q *queries) ItemMetaByID(ctx context.Context, id string) (*model.Item, err
 		`SELECT `+itemMetaCols+` FROM items WHERE id = ?`, id))
 }
 
+// ItemByID fetches an item WITH its content by server id, no access scoping.
+// Used by the publish serve paths, which authorize via the share row and its
+// stored ItemID rather than by re-resolving a (possibly ambiguous) jop id.
+func (q *queries) ItemByID(ctx context.Context, id string) (*model.Item, error) {
+	return scanItem(q.queryRow(ctx,
+		`SELECT `+itemCols+` FROM items WHERE id = ?`, id))
+}
+
 func (q *queries) CreateItem(ctx context.Context, it *model.Item) error {
 	_, err := q.exec(ctx,
 		`INSERT INTO items (`+itemCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,

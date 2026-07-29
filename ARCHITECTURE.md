@@ -2760,23 +2760,40 @@ read first (unchanged), then the fallback — an accepted type-100 membership
 naming the note, with the item re-loaded under the *owner's* scope (fail
 closed on deletion) and encrypted notes excluded. Recipient writes are
 handler-authorized (`su.CanWrite`) and applied **as the owner** through
-`Items.Save`, so they sync normally and quota charges the owner. Recipient
-resource access (`/resources/{id}` fallback) is granted only for resources
-**referenced** (`:/<id>`) by a shared note. Empty type-100 shares are reaped
-when their last membership goes.
+`Items.Save`, so they sync normally and quota charges the owner. A
+write-capable recipient may only edit prose: `handleNoteSave` rejects an edit
+that introduces a `:/<id>` resource reference the note did not already carry
+(`addsResourceRef`), so a recipient cannot pull an unrelated owner resource
+through the reference-gated `/resources/{id}` route. Recipient resource access
+(the `/resources/{id}` fallback, `noteShareResource`) is granted only for
+resources **referenced** by a shared note. Empty type-100 shares are reaped
+when their last membership goes, and `Items.Delete` drops the share (and its
+memberships) when the note itself is deleted.
 
 ### 18.2 Recipient publishing (`shares.allow_recipient_publish`)
 
 Folder-share opt-in letting accepted recipients publish the share's
-unencrypted notes. The publish row is owned by the recipient (idempotency via
-`ShareByNote` is per-publisher, so owner + recipient links coexist). The
-note's owner sees every link over their item (`ShareInfo.NoteShares`,
-ItemID-filtered — jop ids can collide across accounts) and may delete
-recipient links via the widened `DeleteShare`. `revokeRecipientPublishes`
-tears recipient links down on leave/removal/reject/unshare/opt-out; the
-public page fails closed regardless because both its note read and its
-resource meta resolution are access-scoped as the *publisher* (blob then
-streamed from the resource owner's namespace).
+unencrypted notes for **reading**. The publish row is owned by the recipient
+(idempotency via `ShareByNote` is per-publisher, so owner + recipient links
+coexist). Only the note's OWNER may enable anonymous editing on a link —
+`PublishNote` refuses `allowAnonymousEdit` from any non-owner publisher, so a
+recipient (even a write-capable one) cannot delegate public write access the
+owner never opted into. The note's owner sees every link over their item
+(`ShareInfo.NoteShares`, ItemID-filtered — jop ids can collide across
+accounts) and may delete recipient links via the widened `DeleteShare`.
+`revokeRecipientPublishes` tears recipient links down on
+leave/removal/reject/unshare/opt-out.
+
+Serving is bound to the share's immutable `ItemID`, never a re-resolution by
+`(owner, jop_id)`: `Shares.ServableNote` loads the item by `ItemByID(ItemID)`,
+guards `it.JopID == share.NoteID`, and for a recipient publish re-checks the
+live permission (`mayPublishItem`). This is what makes revocation continuous
+AND blocks a publisher from steering a link onto another owner's note by
+publishing a colliding decoy item and then deleting it — `ItemByJopID` is
+access-scoped and ambiguous across owners, so re-resolving by jop id would
+drift; keying on the primary-key `ItemID` cannot. The resource route resolves
+the served note the same way, then the resource under the note owner's
+namespace, streaming the blob from the resource owner's namespace.
 
 ### 18.3 Anonymous editing (`shares.allow_anonymous_edit` + `share_edit_backups`)
 

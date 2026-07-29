@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"html/template"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -122,12 +123,12 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	it, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	it, err := h.shares.ServableNote(r.Context(), share)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
 	}
-	if it == nil || it.JopType != model.JopNote {
+	if it == nil {
 		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
 		return
 	}
@@ -239,29 +240,30 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// The resource id is only shape-checked (32 hex); confirm it is actually
-	// referenced by the published note before streaming it. Otherwise a valid
-	// share id could be used to read ANY of the owner's resources by guessing or
-	// enumerating ids. A resource is referenced when its Joplin link form
-	// (`:/<resID>`) appears in the note body.
-	//
-	// Both reads here are access-scoped AS THE PUBLISHER (share.OwnerID, who
-	// for a recipient-created publish is the recipient, not the note's
-	// owner). That is the fail-closed property: the moment the publisher
-	// loses access to the note or the resource, this 404s — and a
-	// write-capable recipient cannot exfiltrate arbitrary owner resources by
-	// editing `:/<id>` references into a shared note, because the resource
-	// itself must also be granted to them.
-	note, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, share.NoteID)
+	// Resolve the served note the same way the page does — by the share's
+	// immutable ItemID, re-validating a recipient publisher's permission —
+	// so the resource route cannot be steered onto a different owner's note
+	// (see Shares.ServableNote).
+	note, err := h.shares.ServableNote(r.Context(), share)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
 	}
+	// The resource id is only shape-checked (32 hex); confirm it is actually
+	// referenced by the served note before streaming it. Otherwise a valid
+	// share id could be used to read ANY of the owner's resources by guessing
+	// or enumerating ids. A resource is referenced when its Joplin link form
+	// (`:/<resID>`) appears in the note body; anonymous and note-share edits
+	// are constrained (see the reference-subset check on the save paths) so a
+	// non-owner cannot inject a reference to exfiltrate an unrelated resource.
 	if note == nil || !noteReferencesResource(note, resID) {
 		http.NotFound(w, r)
 		return
 	}
-	meta, err := h.st.Read().ItemByJopID(r.Context(), share.OwnerID, resID)
+	// Resolve the resource under the NOTE OWNER's namespace (note.UserID) —
+	// the note is authoritative now, and its resources belong to its owner
+	// (for a recipient publish that is the sharer, not the publisher).
+	meta, err := h.st.Read().ItemByJopID(r.Context(), note.UserID, resID)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
@@ -272,7 +274,7 @@ func (h *Handler) handlePublicResource(w http.ResponseWriter, r *http.Request) {
 	}
 	// The blob is stored under the resource OWNER's namespace (meta.UserID),
 	// which for shared-notebook resources is the uploader, not necessarily
-	// the publisher.
+	// the note owner.
 	blob, err := h.st.Read().ItemContentByOwnerName(r.Context(), meta.UserID, ".resource/"+resID)
 	if err != nil {
 		h.publicServerError(w, err)
@@ -368,6 +370,35 @@ func noteReferencesResource(note *model.Item, resID string) bool {
 		return false
 	}
 	return strings.Contains(doc.Body, ":/"+resID)
+}
+
+// resourceRefRe matches Joplin `:/<32hex>` resource links in a note body.
+var resourceRefRe = regexp.MustCompile(`:/([0-9a-f]{32})`)
+
+// bodyResourceRefs is the set of resource ids a note body links to.
+func bodyResourceRefs(body string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range resourceRefRe.FindAllStringSubmatch(body, -1) {
+		out[m[1]] = true
+	}
+	return out
+}
+
+// addsResourceRef reports whether newBody references a resource oldBody did
+// not. It is the guard that keeps the resource sub-route's "referenced by the
+// note" check an authorization boundary even when the party doing the edit is
+// not the note's owner (an anonymous public editor, or a write-capable
+// note-user-share recipient): they may rewrite prose freely, but may not
+// introduce a `:/id` reference to pull an unrelated resource out of the
+// owner's account.
+func addsResourceRef(newBody, oldBody string) bool {
+	old := bodyResourceRefs(oldBody)
+	for id := range bodyResourceRefs(newBody) {
+		if !old[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // renderPublic writes the standalone public page with its tight CSP. It never

@@ -133,6 +133,14 @@ func (q *queries) NoteSharesByJopID(ctx context.Context, noteJopID string) ([]mo
 		noteJopID, model.ShareNote)
 }
 
+// SharesByItemID returns every share pointing at a server item id, across all
+// owners (a recipient-created publish link has a different owner_id than the
+// item). Used to tear publish/note-user links down when their item is deleted.
+func (q *queries) SharesByItemID(ctx context.Context, itemID string) ([]model.Share, error) {
+	return q.scanShares(ctx,
+		`SELECT `+shareCols+` FROM shares WHERE item_id = ? ORDER BY created_time, id`, itemID)
+}
+
 // prefixedShareCols qualifies shareCols with a table alias for JOIN queries.
 func prefixedShareCols(alias string) string {
 	parts := strings.Split(shareCols, ",")
@@ -150,7 +158,8 @@ func (q *queries) NoteShareForViewer(ctx context.Context, viewerID, noteJopID st
 		`SELECT `+prefixedShareCols("s")+`, su.id, su.share_id, su.user_id, su.status,
 		        su.master_key, su.can_write, su.created_time, su.updated_time
 		 FROM share_users su JOIN shares s ON s.id = su.share_id
-		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.note_id = ? LIMIT 1`,
+		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.note_id = ?
+		 ORDER BY s.created_time, s.id LIMIT 1`,
 		viewerID, model.ShareAccepted, model.ShareNoteUser, noteJopID)
 	var s model.Share
 	var su model.ShareUser
@@ -178,7 +187,7 @@ func (q *queries) NoteUserSharesForViewer(ctx context.Context, viewerID string) 
 		`SELECT `+prefixedShareCols("s")+`, su.can_write
 		 FROM share_users su
 		 JOIN shares s ON s.id = su.share_id
-		 JOIN items i  ON i.user_id = s.owner_id AND i.jop_id = s.note_id
+		 JOIN items i  ON i.id = s.item_id
 		 WHERE su.user_id = ? AND su.status = ? AND s.type = ?
 		 ORDER BY s.created_time`,
 		viewerID, model.ShareAccepted, model.ShareNoteUser)
@@ -202,22 +211,26 @@ func (q *queries) NoteUserSharesForViewer(ctx context.Context, viewerID string) 
 }
 
 // NoteUserSharesByOwner lists the owner's note-user shares (type 100) whose
-// note still exists.
+// note still exists. Joining on the immutable items.id (= shares.item_id)
+// rather than (owner_id, jop_id) both survives a recipient-owned share row
+// and cannot multiply rows, since items.id is a primary key.
 func (q *queries) NoteUserSharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error) {
 	return q.scanShares(ctx,
 		`SELECT `+prefixedShareCols("s")+`
-		 FROM shares s JOIN items i ON i.user_id = s.owner_id AND i.jop_id = s.note_id
-		 WHERE s.owner_id = ? AND s.type = ? ORDER BY s.created_time`,
+		 FROM shares s JOIN items i ON i.id = s.item_id
+		 WHERE s.owner_id = ? AND s.type = ? ORDER BY s.created_time, s.id`,
 		ownerID, model.ShareNoteUser)
 }
 
 // PublishedSharesByOwner lists the owner's publish shares (type 1) whose note
-// still exists.
+// still exists. See NoteUserSharesByOwner for why the join keys on items.id;
+// here it also makes a recipient-created publish link (owner_id = recipient,
+// item owned by the note's owner) correctly appear in the owner's list.
 func (q *queries) PublishedSharesByOwner(ctx context.Context, ownerID string) ([]model.Share, error) {
 	return q.scanShares(ctx,
 		`SELECT `+prefixedShareCols("s")+`
-		 FROM shares s JOIN items i ON i.user_id = s.owner_id AND i.jop_id = s.note_id
-		 WHERE s.owner_id = ? AND s.type = ? ORDER BY s.created_time`,
+		 FROM shares s JOIN items i ON i.id = s.item_id
+		 WHERE s.owner_id = ? AND s.type = ? ORDER BY s.created_time, s.id`,
 		ownerID, model.ShareNote)
 }
 
@@ -234,7 +247,7 @@ func (q *queries) CountNoteSharesToViewer(ctx context.Context, viewerID string) 
 	return q.countShares(ctx,
 		`SELECT COUNT(*) FROM share_users su
 		 JOIN shares s ON s.id = su.share_id
-		 JOIN items i  ON i.user_id = s.owner_id AND i.jop_id = s.note_id
+		 JOIN items i  ON i.id = s.item_id
 		 WHERE su.user_id = ? AND su.status = ? AND s.type = ?`,
 		viewerID, model.ShareAccepted, model.ShareNoteUser)
 }
@@ -243,7 +256,7 @@ func (q *queries) CountNoteSharesToViewer(ctx context.Context, viewerID string) 
 func (q *queries) CountNoteSharesByOwner(ctx context.Context, ownerID string) (int64, error) {
 	return q.countShares(ctx,
 		`SELECT COUNT(*) FROM shares s
-		 JOIN items i ON i.user_id = s.owner_id AND i.jop_id = s.note_id
+		 JOIN items i ON i.id = s.item_id
 		 WHERE s.owner_id = ? AND s.type = ?`,
 		ownerID, model.ShareNoteUser)
 }
@@ -252,7 +265,7 @@ func (q *queries) CountNoteSharesByOwner(ctx context.Context, ownerID string) (i
 func (q *queries) CountPublishedSharesByOwner(ctx context.Context, ownerID string) (int64, error) {
 	return q.countShares(ctx,
 		`SELECT COUNT(*) FROM shares s
-		 JOIN items i ON i.user_id = s.owner_id AND i.jop_id = s.note_id
+		 JOIN items i ON i.id = s.item_id
 		 WHERE s.owner_id = ? AND s.type = ?`,
 		ownerID, model.ShareNote)
 }

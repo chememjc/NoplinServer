@@ -109,6 +109,14 @@ func (h *Handler) handleAccountPassword(w http.ResponseWriter, r *http.Request, 
 		back("The new passwords do not match.")
 		return
 	}
+	// Reject reuse of the current password. This is what makes the forced
+	// change meaningful: otherwise a user could "reset" an admin-issued
+	// temporary password to itself, clearing must_change_password while
+	// leaving the emailed credential fully live for sync.
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) == nil {
+		back("Choose a password different from your current one.")
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		h.serverError(w, r, err)

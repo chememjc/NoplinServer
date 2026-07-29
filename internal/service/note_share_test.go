@@ -157,13 +157,17 @@ func TestStampingHardening(t *testing.T) {
 		t.Fatalf("stamped upload into a type-100 share: err = %v, want ErrReadOnlyItem", err)
 	}
 
-	// The owner CAN store an item carrying that stamp (imported data), but
-	// its change audience stays owner-only — nothing fans out to the
-	// note-share membership.
+	// Even the OWNER cannot stamp their own item with a non-folder share id:
+	// canCreateInShare's type check precedes the owner short-circuit, so the
+	// write is refused rather than stored. This prevents a self-inflicted
+	// orphan share_id (which GET /api/shares omits) from reaching a Joplin
+	// client, whose consistency checker would delete the item locally AND
+	// remotely. No legitimate path ever stamps a non-folder id.
 	if _, err := items.Save(ctx, owner, "cafebabecafebabecafebabecafebabe.md",
-		[]byte("mine\n\nid: cafebabecafebabecafebabecafebabe\nparent_id: \nshare_id: "+ns.ID+"\ntype_: 1"), ""); err != nil {
-		t.Fatal(err)
+		[]byte("mine\n\nid: cafebabecafebabecafebabecafebabe\nparent_id: \nshare_id: "+ns.ID+"\ntype_: 1"), ""); !errors.Is(err, ErrReadOnlyItem) {
+		t.Fatalf("owner stamping a non-folder share id: err = %v, want ErrReadOnlyItem", err)
 	}
+	// And nothing fanned out to the note-share member.
 	if got := countChangesForUser(t, st, recipient.ID, model.ChangeCreate); got != 0 {
 		t.Fatalf("type-100 stamp fanned out %d changes to the member, want 0", got)
 	}

@@ -129,9 +129,11 @@
         </label>
         <p class="muted">You can reveal this password here later, so it is stored readably on the
         server — do not reuse a password you use anywhere else.</p>
+        {{if .Data.OwnedByViewer}}
         <label class="check"><input type="checkbox" name="allow_edit" value="1"> Allow anyone with the link to edit this note</label>
         <p class="muted">Editable links work best with a password set (recommended, not required):
         without one, anyone who obtains the link can change the note's content.</p>
+        {{end}}
         <label>Expires
           <select name="expiry">
             <option value="never">Never</option>

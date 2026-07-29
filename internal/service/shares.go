@@ -159,7 +159,11 @@ func (s *Shares) CreateFolderShare(ctx context.Context, owner *model.User, folde
 // per note: re-publishing updates the password/expiry. A non-empty password is
 // stored as a bcrypt hash. Type-1 shares set no jop_share_id and create no
 // user_items rows.
-func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, password string, expiresTime int64, allowAnonymousEdit bool) (*model.Share, error) {
+// storePlaintext controls whether the password is retained recoverably (for
+// the web owner's later "reveal"). The web publish path passes true; the sync
+// API passes false, so a Joplin client that publishes with a password keeps
+// only the bcrypt hash and is never silently opted into cleartext-at-rest.
+func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, password string, expiresTime int64, allowAnonymousEdit, storePlaintext bool) (*model.Share, error) {
 	var hash string
 	if password != "" {
 		h, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
@@ -167,6 +171,10 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 			return nil, err
 		}
 		hash = string(h)
+	}
+	plain := ""
+	if storePlaintext {
+		plain = password
 	}
 	var out *model.Share
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
@@ -211,6 +219,16 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 			if su == nil || su.Status != model.ShareAccepted {
 				return fmt.Errorf("%w: only accepted recipients may publish", ErrForbidden)
 			}
+			// Exposing a note to anonymous PUBLIC writes is a decision only the
+			// note's owner may make — it turns "recipients may publish" (a read
+			// exposure the owner opted into) into "any anonymous visitor may
+			// rewrite my note", which the owner never opted into, and it would
+			// let even a read-only recipient obtain writes to the owner's note.
+			// Recipients may publish (read); only the owner may allow anonymous
+			// editing.
+			if allowAnonymousEdit {
+				return fmt.Errorf("%w: only the note's owner may allow anonymous editing", ErrForbidden)
+			}
 		}
 		if item.JopType != model.JopNote {
 			return fmt.Errorf("%w: item is not a note", ErrShareNotAllowed)
@@ -230,7 +248,7 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 			// PasswordPlain mirrors the credential for owner display only; an
 			// empty password clears both, so "republish without password"
 			// still removes protection entirely.
-			existing.PasswordPlain = password
+			existing.PasswordPlain = plain
 			existing.ExpiresTime = expiresTime
 			existing.AllowAnonymousEdit = allowAnonymousEdit
 			existing.UpdatedTime = now
@@ -242,7 +260,7 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 		}
 		share := &model.Share{
 			ID: model.NewID(), OwnerID: owner.ID, ItemID: item.ID, Type: model.ShareNote,
-			NoteID: noteJopID, PasswordHash: hash, PasswordPlain: password,
+			NoteID: noteJopID, PasswordHash: hash, PasswordPlain: plain,
 			ExpiresTime: expiresTime, AllowAnonymousEdit: allowAnonymousEdit,
 			CreatedTime: now, UpdatedTime: now,
 		}
@@ -752,8 +770,23 @@ func (s *Shares) SharesFor(ctx context.Context, owner *model.User) ([]model.Shar
 	return out, nil
 }
 
-// Recipients returns the memberships of a folder share (owner-only), each with
-// its recipient email.
+// FolderRecipients is Recipients restricted to FOLDER shares, for the sync
+// API: a non-folder (web-only note-user) share id returns ErrNotFound so its
+// membership never crosses the wire, matching how an unknown id answers.
+func (s *Shares) FolderRecipients(ctx context.Context, owner *model.User, shareID string) ([]ShareUserView, error) {
+	sh, err := s.st.Read().ShareByID(ctx, shareID)
+	if err != nil {
+		return nil, err
+	}
+	if sh == nil || sh.Type != model.ShareFolder {
+		return nil, fmt.Errorf("%w: share %q", ErrNotFound, shareID)
+	}
+	return s.Recipients(ctx, owner, shareID)
+}
+
+// Recipients returns the memberships of a share (owner-only), each with its
+// recipient email. Type-agnostic: the web UI uses it for both folder and
+// note-user shares. The sync API must use FolderRecipients instead.
 func (s *Shares) Recipients(ctx context.Context, owner *model.User, shareID string) ([]ShareUserView, error) {
 	q := s.st.Read()
 	share, err := q.ShareByID(ctx, shareID)
@@ -884,10 +917,19 @@ func (s *Shares) MayPublish(ctx context.Context, user *model.User, jopID string)
 	if err != nil || item == nil {
 		return false, err
 	}
+	return s.mayPublishItem(ctx, q, user.ID, item)
+}
+
+// mayPublishItem is MayPublish given an already-resolved item: the owner may
+// always; an accepted recipient of the covering folder share may when it opts
+// in and the note is unencrypted. Taking the item (rather than re-resolving a
+// jop id) lets the serve path re-check permission against the exact item a
+// publish share points at.
+func (s *Shares) mayPublishItem(ctx context.Context, q store.Q, userID string, item *model.Item) (bool, error) {
 	if item.JopType != model.JopNote {
 		return false, nil
 	}
-	if item.UserID == user.ID {
+	if item.UserID == userID {
 		return true, nil
 	}
 	if item.JopEncryptionApplied || item.JopShareID == "" {
@@ -900,11 +942,37 @@ func (s *Shares) MayPublish(ctx context.Context, user *model.User, jopID string)
 	if fs == nil || fs.Type != model.ShareFolder || !fs.AllowRecipientPublish {
 		return false, nil
 	}
-	su, err := q.ShareUserByShareAndUser(ctx, fs.ID, user.ID)
+	su, err := q.ShareUserByShareAndUser(ctx, fs.ID, userID)
 	if err != nil {
 		return false, err
 	}
 	return su != nil && su.Status == model.ShareAccepted, nil
+}
+
+// ServableNote resolves the note a publish (type-1) share currently serves,
+// re-validating the share's right to serve it, or (nil, nil) if the link must
+// 404. It keys off the share's IMMUTABLE ItemID — never a re-resolution by jop
+// id, which is access-scoped and ambiguous across accounts (a publisher owning
+// a decoy item with the same jop id could otherwise steer the link onto
+// another owner's note). The jop-id-match guard invalidates a link whose item
+// was later re-stamped, and recipient publishes are re-checked against the
+// live permission so a link cannot outlive the access that justified it.
+func (s *Shares) ServableNote(ctx context.Context, share *model.Share) (*model.Item, error) {
+	q := s.st.Read()
+	it, err := q.ItemByID(ctx, share.ItemID)
+	if err != nil || it == nil {
+		return nil, err
+	}
+	if it.JopType != model.JopNote || it.JopID != share.NoteID {
+		return nil, nil
+	}
+	if it.UserID != share.OwnerID {
+		ok, err := s.mayPublishItem(ctx, q, share.OwnerID, it)
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+	return it, nil
 }
 
 // ShareNoteWithUser shares a single note with another account (web-only,

@@ -803,6 +803,21 @@ func testSharingExtensions(t *testing.T, s store.Store) {
 		t.Fatalf("NoteSharesByJopID = %+v err=%v, want [pub, otherPub]", all, err)
 	}
 
+	// ItemByID returns content by primary key, no access scoping.
+	if it, err := s.Read().ItemByID(ctx, ownerItem); err != nil || it == nil ||
+		it.JopID != jopID || string(it.Content) != "x" {
+		t.Fatalf("ItemByID = %+v err=%v", it, err)
+	}
+	if it, _ := s.Read().ItemByID(ctx, "nope"); it != nil {
+		t.Fatal("ItemByID of a missing id should be nil")
+	}
+
+	// SharesByItemID returns every share pointing at an item, across owners.
+	byItem, err := s.Read().SharesByItemID(ctx, ownerItem)
+	if err != nil || len(byItem) != 1 || byItem[0].ID != pub.ID {
+		t.Fatalf("SharesByItemID(ownerItem) = %+v err=%v, want [pub]", byItem, err)
+	}
+
 	// Note-user (type 100) share machinery.
 	ns := &model.Share{ID: model.NewID(), OwnerID: owner.ID, ItemID: ownerItem,
 		Type: model.ShareNoteUser, NoteID: jopID, CreatedTime: 4, UpdatedTime: 4}

@@ -197,7 +197,13 @@ func (s *Server) authed(next func(http.ResponseWriter, *http.Request, *model.Use
 			s.writeError(w, r, err)
 			return
 		}
-		if user == nil {
+		// A must-change (temporary) password must not sync even via an
+		// already-minted session. Today every writer of the flag also revokes
+		// sessions in the same transaction, so this is belt-and-suspenders —
+		// but it makes the guarantee structural rather than a convention three
+		// call sites have to remember. The message matches the no-session case
+		// so a held session id learns nothing new.
+		if user == nil || user.MustChangePassword {
 			s.writeError(w, r, errForbidden("Your session has expired. Please login again."))
 			return
 		}

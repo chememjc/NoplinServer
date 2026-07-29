@@ -79,6 +79,9 @@ type Q interface {
 	ItemMetaByName(ctx context.Context, userID, name string) (*model.Item, error)
 	ItemMetaByNameLocked(ctx context.Context, userID, name string) (*model.Item, error)
 	ItemMetaByID(ctx context.Context, id string) (*model.Item, error)
+	// ItemByID fetches an item with content by server id, NOT access-scoped.
+	// For the publish serve paths, which key off the share's stored ItemID.
+	ItemByID(ctx context.Context, id string) (*model.Item, error)
 	CreateItem(ctx context.Context, it *model.Item) error
 	UpdateItem(ctx context.Context, it *model.Item) error
 	DeleteItemByID(ctx context.Context, id string) error
@@ -120,6 +123,9 @@ type Q interface {
 	// id, across owners. Jop ids can collide across accounts, so callers MUST
 	// authorization-filter the result by the underlying ItemID.
 	NoteSharesByJopID(ctx context.Context, noteJopID string) ([]model.Share, error)
+	// SharesByItemID returns every share (any owner) pointing at a server item
+	// id, for tearing down publish/note-user links when their item is deleted.
+	SharesByItemID(ctx context.Context, itemID string) ([]model.Share, error)
 	// Note-user shares (type 100, web-only — see model.ShareNoteUser). The
 	// list/count variants join items so grants whose note was deleted confer
 	// nothing.
