@@ -160,6 +160,9 @@ func (h *Handler) handleShareInvite(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
+	// Deliberate divergence: web invites default to read-only (unchecked box),
+	// while the sync-API invite defaults to read-write for Joplin client
+	// compatibility (api/shares.go). Do not change either default.
 	canWrite := r.PostFormValue("can_write") != ""
 	// masterKey is the E2EE folder key sealed to the recipient's public key by
 	// the owner's browser (app-share-e2ee.js). The server stores it verbatim.
@@ -257,6 +260,26 @@ func (h *Handler) handleShareUserSetMasterKey(w http.ResponseWriter, r *http.Req
 	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
+// handleShareUserAccess (POST /share_users/{id}/access) lets the share owner
+// flip an existing recipient between read-only and read/write.
+func (h *Handler) handleShareUserAccess(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	canWrite := r.PostFormValue("can_write") != ""
+	// Only same-site absolute paths may be redirect targets ("//host" and
+	// absolute URLs would be open redirects).
+	back := r.PostFormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/notebooks?sharing=1"
+	}
+	if err := h.shares.SetRecipientCanWrite(r.Context(), user, id, canWrite); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareAccessChange, id, "can_write="+boolStr(canWrite), h.clientIP(r))
+	h.setFlash(w, "Recipient access updated.")
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
 func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	if err := h.shares.RemoveShareUser(r.Context(), user, r.PathValue("id")); err != nil {
 		h.shareError(w, r, err, "/notebooks?sharing=1")
@@ -270,6 +293,8 @@ func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, 
 // domain errors flash a message and redirect back; anything else is a 500.
 func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, back string) {
 	switch {
+	case errors.Is(err, service.ErrUnknownRecipient):
+		h.setFlash(w, "No user with that email exists on this server.")
 	case errors.Is(err, service.ErrNotFound):
 		h.setFlash(w, "That item could not be found.")
 	case errors.Is(err, service.ErrForbidden):

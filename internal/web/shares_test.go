@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/store"
 )
 
 // createNote posts a new note into folderID and returns its jop id.
@@ -519,6 +521,7 @@ func TestSharingPostsRequireCSRF(t *testing.T) {
 		"/share_users/anyid/reject",
 		"/share_users/anyid/leave",
 		"/share_users/anyid/remove",
+		"/share_users/anyid/access",
 	} {
 		resp := e.postForm(path, url.Values{}) // no csrf
 		if resp.StatusCode != http.StatusForbidden {
@@ -886,5 +889,143 @@ func TestInvitationsPanelOpensForPendingInvite(t *testing.T) {
 	_, body := e2.get("/notebooks")
 	if !strings.Contains(body, `<details class="invitations" open>`) {
 		t.Fatalf("invitations panel should be open for a pending invite:\n%s", body)
+	}
+}
+
+// TestShareUserAccessChange: the owner flips an existing recipient from
+// read-only to read/write on the notebooks page; the flip renders, persists
+// and is audited.
+func TestShareUserAccessChange(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+	e.shareFolderWithAccepted(folderID, adminEmail, adminPass, token, false)
+
+	ctx := context.Background()
+	share, _ := e.st.Read().ShareByFolder(ctx, e.userID, folderID)
+	adminUser, _ := e.st.Read().UserByEmail(ctx, adminEmail)
+	su, _ := e.st.Read().ShareUserByShareAndUser(ctx, share.ID, adminUser.ID)
+
+	// Precondition: listed read-only, with the flip-to-writable button.
+	_, body := e.get("/notebooks")
+	if !strings.Contains(body, "read-only") || !strings.Contains(body, "Allow editing") {
+		t.Fatalf("recipient row missing read-only state or toggle:\n%s", body)
+	}
+
+	resp := e.postForm("/share_users/"+su.ID+"/access", url.Values{
+		"csrf": {token}, "can_write": {"1"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("access change status %d", resp.StatusCode)
+	}
+
+	_, body = e.get("/notebooks")
+	if !strings.Contains(body, "Recipient access updated.") {
+		t.Fatalf("flash missing after access change:\n%s", body)
+	}
+	if !strings.Contains(body, "read/write") || !strings.Contains(body, "Make read-only") {
+		t.Fatalf("recipient row not flipped to read/write:\n%s", body)
+	}
+	got, _ := e.st.Read().ShareUserByID(ctx, su.ID)
+	if got == nil || !got.CanWrite {
+		t.Fatalf("can_write not persisted: %+v", got)
+	}
+
+	// The change is audited.
+	rows, err := e.st.Read().AuditPage(ctx,
+		store.AuditFilter{Action: audit.ShareAccessChange, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("expected a share.access_change audit row")
+	}
+	if !strings.Contains(rows[0].Detail, "can_write=true") {
+		t.Fatalf("audit detail = %q, want can_write=true", rows[0].Detail)
+	}
+}
+
+// TestShareUserAccessChangeForbiddenForRecipient: a recipient must not be able
+// to grant themselves write access to their own membership.
+func TestShareUserAccessChangeForbiddenForRecipient(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+	e2 := e.shareFolderWithAccepted(folderID, adminEmail, adminPass, token, false)
+
+	ctx := context.Background()
+	share, _ := e.st.Read().ShareByFolder(ctx, e.userID, folderID)
+	adminUser, _ := e.st.Read().UserByEmail(ctx, adminEmail)
+	su, _ := e.st.Read().ShareUserByShareAndUser(ctx, share.ID, adminUser.ID)
+
+	resp := e2.postForm("/share_users/"+su.ID+"/access", url.Values{
+		"csrf": {e2.csrf()}, "can_write": {"1"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("recipient access change status %d", resp.StatusCode)
+	}
+	_, body := e2.get("/notebooks")
+	if !strings.Contains(body, "You are not permitted to do that.") {
+		t.Fatalf("forbidden flash missing:\n%s", body)
+	}
+	got, _ := e.st.Read().ShareUserByID(ctx, su.ID)
+	if got == nil || got.CanWrite {
+		t.Fatalf("recipient self-upgrade must not persist: %+v", got)
+	}
+}
+
+// TestShareUserAccessChangeBackValidation: only same-site absolute paths may
+// be redirect targets; an absolute URL falls back to the default.
+func TestShareUserAccessChangeBackValidation(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+	e.shareFolderWithAccepted(folderID, adminEmail, adminPass, token, false)
+
+	ctx := context.Background()
+	share, _ := e.st.Read().ShareByFolder(ctx, e.userID, folderID)
+	adminUser, _ := e.st.Read().UserByEmail(ctx, adminEmail)
+	su, _ := e.st.Read().ShareUserByShareAndUser(ctx, share.ID, adminUser.ID)
+
+	resp := e.postForm("/share_users/"+su.ID+"/access", url.Values{
+		"csrf": {token}, "can_write": {"1"}, "back": {"https://evil.example"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("access change status %d", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/notebooks?sharing=1" {
+		t.Fatalf("open redirect: Location = %q, want /notebooks?sharing=1", loc)
+	}
+}
+
+// TestShareInviteUnknownEmailFlash: inviting an email with no account flashes
+// the descriptive message instead of the generic not-found wording.
+func TestShareInviteUnknownEmailFlash(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(userEmail, userPass)
+	token := e.csrf()
+	folderID := e.createFolder("Team", token)
+
+	resp := e.postForm("/notebooks/"+folderID+"/share", url.Values{"csrf": {token}})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("share notebook status %d", resp.StatusCode)
+	}
+	share, err := e.st.Read().ShareByFolder(context.Background(), e.userID, folderID)
+	if err != nil || share == nil {
+		t.Fatalf("folder share not created: %v", err)
+	}
+
+	resp = e.postForm("/shares/"+share.ID+"/invite", url.Values{
+		"csrf": {token}, "email": {"ghost@nowhere.example"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("invite status %d", resp.StatusCode)
+	}
+	_, body := e.get("/notebooks")
+	if !strings.Contains(body, "No user with that email exists on this server.") {
+		t.Fatalf("unknown-recipient flash missing:\n%s", body)
 	}
 }
