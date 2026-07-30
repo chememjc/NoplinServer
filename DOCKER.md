@@ -128,10 +128,10 @@ VERSION=1.2.3 ./docker/build.sh
 - `VERSION` — the version stamped into the binary and the tags.
 
 **Version stamping.** With `VERSION` unset the build derives it from
-`git describe --tags --always --dirty`. With the `v1.0.0` tag present, that
-yields `v1.0.0` on the tagged commit, or `v1.0.0-<n>-g<hash>` for later
-commits. A tagless bare-hash checkout is normalized to `v1.0.0-g<hash>[-dirty]`,
-and if git is unavailable the build falls back to `v1.0.0`.
+`git describe --tags --always --dirty`. With the `v1.0.1` tag present, that
+yields `v1.0.1` on the tagged commit, or `v1.0.1-<n>-g<hash>` for later
+commits. A tagless bare-hash checkout is normalized to `v1.0.1-g<hash>[-dirty]`,
+and if git is unavailable the build falls back to `v1.0.1`.
 
 ### One critical warning about tags
 

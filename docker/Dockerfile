@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
 
-ARG TARGETOS TARGETARCH VERSION=v1.0.0
+ARG TARGETOS TARGETARCH VERSION=v1.0.1
 
 # Mirrors `make release` (-trimpath -s -w) plus the version stamp.
 # noplin-healthcheck is the shell-less HEALTHCHECK probe (docker/healthcheck).
