@@ -2,8 +2,11 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -381,6 +384,114 @@ func (h *Handler) handleAdminAudit(w http.ResponseWriter, r *http.Request, user 
 		data.NextBefore = entries[len(entries)-1].ID
 	}
 	h.render(w, r, http.StatusOK, "admin_audit.html", "Audit log", user, sess, data)
+}
+
+// Trim-age bounds: the 7-day floor is a product guarantee (recent activity
+// always stays queryable); the ceiling only rejects nonsense.
+const (
+	auditTrimMinDays = 7
+	auditTrimMaxDays = 36500
+)
+
+// createAuditArchive creates <dir>/<UTC yyyymmdd-hhmm>.auditlog exclusively
+// (0600). The name is built only from the server clock; a same-minute
+// collision retries with a -1, -2… suffix. O_EXCL means an existing file —
+// or a planted symlink — is never opened, only skipped.
+func createAuditArchive(dir string, now time.Time) (*os.File, string, error) {
+	base := now.UTC().Format("20060102-1504")
+	for i := 0; ; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		name += ".auditlog"
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, name, nil
+		}
+		if !os.IsExist(err) || i >= 10 {
+			return nil, "", err
+		}
+	}
+}
+
+// syncDir fsyncs a directory so a freshly created file's directory entry is
+// as durable as the file's contents.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// handleAdminAuditTrim archives audit entries older than a chosen number of
+// days into the backup directory, then deletes them. The ordering is the
+// safety invariant: the archive must be durably on disk (fsync + close)
+// before any row is deleted, and the delete is bounded by the highest id the
+// export saw, so nothing appended mid-trim can be deleted un-archived.
+func (h *Handler) handleAdminAuditTrim(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	days, err := strconv.ParseInt(r.PostFormValue("days"), 10, 64)
+	if err != nil || days < auditTrimMinDays || days > auditTrimMaxDays {
+		h.setFlash(w, fmt.Sprintf("Trim age must be a whole number of days, %d or more.", auditTrimMinDays))
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+	cutoff := h.now() - days*86_400_000
+
+	dir := h.cfg.Backup.Dir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		h.setFlash(w, "Audit archive failed, nothing deleted: "+err.Error())
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+	f, name, err := createAuditArchive(dir, time.Now())
+	if err != nil {
+		h.setFlash(w, "Audit archive failed, nothing deleted: "+err.Error())
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+	path := filepath.Join(dir, name)
+
+	count, maxID, exportErr := h.audit.Export(r.Context(), cutoff, f)
+	if exportErr == nil && count == 0 {
+		f.Close()
+		os.Remove(path)
+		h.setFlash(w, fmt.Sprintf("No audit entries older than %d days; nothing to trim.", days))
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+	if exportErr == nil {
+		exportErr = f.Sync()
+	}
+	if cerr := f.Close(); exportErr == nil {
+		exportErr = cerr
+	}
+	if exportErr == nil {
+		// The file's data is durable; its directory entry is not until the
+		// directory itself is synced. Without this, a power loss after the
+		// delete could leave the archive unreachable — the rows' only copy.
+		exportErr = syncDir(dir)
+	}
+	if exportErr != nil {
+		os.Remove(path)
+		h.setFlash(w, "Audit archive failed, nothing deleted: "+exportErr.Error())
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+
+	n, delErr := h.audit.DeleteThrough(r.Context(), cutoff, maxID)
+	if delErr != nil {
+		// The archive is durable; re-running the trim re-archives the same
+		// rows (harmless duplication, never loss).
+		h.setFlash(w, fmt.Sprintf("Archive %s written, but deleting rows failed: %s. Run the trim again.", name, delErr.Error()))
+		http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.AuditTrim, name, fmt.Sprintf("count=%d cutoff_days=%d", n, days), h.clientIP(r))
+	h.setFlash(w, fmt.Sprintf("Archived and removed %d audit entries older than %d days to %s.", n, days, name))
+	http.Redirect(w, r, "/admin/audit", http.StatusSeeOther)
 }
 
 func (h *Handler) handleAdminUserQuota(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {

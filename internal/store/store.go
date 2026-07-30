@@ -182,10 +182,18 @@ type Q interface {
 	SettingBlobSet(ctx context.Context, b *model.SettingBlob) error
 	SettingBlobDelete(ctx context.Context, key string) error
 
-	// Audit log (append-only). AuditPage returns rows newest-first, filtered by
-	// the non-empty fields of AuditFilter and paginated by an id cursor.
+	// Audit log (append-only, except for explicit admin trims). AuditPage
+	// returns rows newest-first, filtered by the non-empty fields of
+	// AuditFilter and paginated by an id cursor. AuditBefore is the trim
+	// export cursor: up to limit rows with created_time < cutoff and
+	// id > afterID, ordered by id ascending. DeleteAuditBefore removes rows
+	// with created_time < cutoff AND id <= maxID and reports how many; the
+	// maxID bound (captured at export time) guarantees rows appended during
+	// an export are never deleted un-archived.
 	AppendAudit(ctx context.Context, e *model.AuditEntry) error
 	AuditPage(ctx context.Context, f AuditFilter) ([]model.AuditEntry, error)
+	AuditBefore(ctx context.Context, cutoff, afterID int64, limit int) ([]model.AuditEntry, error)
+	DeleteAuditBefore(ctx context.Context, cutoff, maxID int64) (int64, error)
 
 	// Locks
 	Locks(ctx context.Context, userID string, activeSince int64) ([]model.Lock, error)

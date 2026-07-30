@@ -7,14 +7,18 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/backup"
 	// Aliased: several handlers here bind "email" as a local variable.
 	mail "curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 )
 
@@ -28,6 +32,7 @@ type adminUserRow struct {
 	model.User
 	TotalSizeMB    string
 	MaxTotalSizeMB string
+	Created        string
 }
 
 type adminUsersData struct {
@@ -51,6 +56,7 @@ func (h *Handler) handleAdminUsers(w http.ResponseWriter, r *http.Request, user 
 			User:           u,
 			TotalSizeMB:    formatMB(u.TotalSize),
 			MaxTotalSizeMB: formatMB(u.MaxTotalSize),
+			Created:        formatTimeMS(u.CreatedTime),
 		})
 	}
 	h.render(w, r, http.StatusOK, "admin_users.html", "Users", user, sess,
@@ -314,10 +320,70 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
+// backupScheduleInfo is the one source of truth for schedule display, shared
+// by the admin backup page and the account page. LastStatus is admin-only
+// detail — account rendering must never emit it (nor Dir, nor any path).
+type backupScheduleInfo struct {
+	Available     bool
+	Enabled       bool
+	IntervalValue int64
+	IntervalUnit  string // "hours" | "days"
+	AnchorTime    string // "HH:MM"
+	LastRun       string // formatted; "" = never
+	NextRun       string // formatted; "" = disabled/unavailable
+	LastStatus    string
+}
+
+// backupScheduleInfo resolves the effective schedule the same way the
+// scheduler's provider does (settings over config defaults), so what the
+// pages show is exactly what the running loop will do.
+func (h *Handler) backupScheduleInfo() backupScheduleInfo {
+	info := backupScheduleInfo{Available: h.backupNow != nil}
+	if !info.Available {
+		return info
+	}
+	fallback, err := h.cfg.BackupInterval()
+	if err != nil || fallback <= 0 {
+		fallback = 24 * time.Hour
+	}
+	enabled := h.settings.Bool(settings.BackupEnabled, h.cfg.Backup.Enabled)
+	s, err := backup.ScheduleFromValues(
+		enabled,
+		h.settings.Int(settings.BackupIntervalValue, 0),
+		h.settings.String(settings.BackupIntervalUnit, ""),
+		h.settings.String(settings.BackupAnchorTime, ""),
+		fallback)
+	if err != nil {
+		// Fall back to the config interval but honor the stored enabled flag:
+		// bad interval rows must never silently re-arm scheduling an admin
+		// turned off.
+		s = backup.Schedule{Enabled: enabled, Interval: fallback, AnchorHour: 2}
+	}
+	info.Enabled = s.Enabled
+	info.AnchorTime = fmt.Sprintf("%02d:%02d", s.AnchorHour, s.AnchorMin)
+	// Present the interval in the largest whole unit. Admin-saved schedules
+	// round-trip exactly; a config-fallback interval that isn't a whole
+	// number of hours (e.g. "90m") displays rounded up and would persist as
+	// the rounded value if re-saved.
+	if s.Interval%(24*time.Hour) == 0 {
+		info.IntervalValue, info.IntervalUnit = int64(s.Interval/(24*time.Hour)), "days"
+	} else {
+		info.IntervalValue, info.IntervalUnit = int64((s.Interval+time.Hour-1)/time.Hour), "hours"
+	}
+	info.LastRun = formatTimeMS(h.settings.Int(settings.BackupLastRunMS, 0))
+	if s.Enabled {
+		if next := backup.NextRun(time.Now(), s); !next.IsZero() {
+			info.NextRun = formatTimeMS(next.UnixMilli())
+		}
+	}
+	info.LastStatus = h.settings.String(settings.BackupLastStatus, "")
+	return info
+}
+
 type adminBackupData struct {
-	Dir     string
-	CanRun  bool
-	Enabled bool
+	Dir      string
+	CanRun   bool
+	Schedule backupScheduleInfo
 }
 
 func (h *Handler) handleAdminBackup(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -326,7 +392,7 @@ func (h *Handler) handleAdminBackup(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	h.render(w, r, http.StatusOK, "admin_backup.html", "Backup", user, sess,
-		adminBackupData{Dir: h.cfg.Backup.Dir, CanRun: true, Enabled: h.cfg.Backup.Enabled})
+		adminBackupData{Dir: h.cfg.Backup.Dir, CanRun: true, Schedule: h.backupScheduleInfo()})
 }
 
 func (h *Handler) handleAdminBackupRun(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -336,9 +402,56 @@ func (h *Handler) handleAdminBackupRun(w http.ResponseWriter, r *http.Request, u
 	}
 	path, err := h.backupNow(r.Context())
 	if err != nil {
+		h.audit.Record(r.Context(), user, "", audit.BackupRun, "", "result=error "+err.Error(), h.clientIP(r))
 		h.setFlash(w, "Backup failed: "+err.Error())
 	} else {
+		h.audit.Record(r.Context(), user, "", audit.BackupRun, path, "result=ok", h.clientIP(r))
 		h.setFlash(w, "Backup written to "+path)
 	}
+	http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
+}
+
+// handleAdminBackupSchedule validates and persists the runtime backup
+// schedule. The four keys are written only here — validated together, never
+// through the generic settings handler — and reject-not-clamp: any invalid
+// field leaves every stored value untouched.
+func (h *Handler) handleAdminBackupSchedule(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if h.backupNow == nil {
+		h.notFound(w, r, "Backups are not configured.")
+		return
+	}
+	enabled := r.PostFormValue("enabled") != ""
+	unit := r.PostFormValue("interval_unit")
+	value, err := strconv.ParseInt(r.PostFormValue("interval_value"), 10, 64)
+	if err != nil {
+		h.setFlash(w, "Backup interval must be a whole number.")
+		http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
+		return
+	}
+	anchor := r.PostFormValue("anchor_time")
+	// Validate the whole tuple through the same code the scheduler uses.
+	if _, err := backup.ScheduleFromValues(enabled, value, unit, anchor, 0); err != nil {
+		h.setFlash(w, "Invalid backup schedule: interval must be 1–744 hours or 1–31 days, time must be HH:MM.")
+		http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
+		return
+	}
+	if anchor == "" {
+		anchor = "02:00"
+	}
+	ctx := r.Context()
+	// One transaction: a mid-sequence failure must not persist a torn tuple
+	// (e.g. a new value with the old unit — a schedule nobody chose).
+	if err := h.settings.SetMany(ctx, map[string]string{
+		settings.BackupEnabled:       strconv.FormatBool(enabled),
+		settings.BackupIntervalValue: strconv.FormatInt(value, 10),
+		settings.BackupIntervalUnit:  unit,
+		settings.BackupAnchorTime:    anchor,
+	}); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	detail := fmt.Sprintf("enabled=%t interval=%d %s anchor=%s", enabled, value, unit, anchor)
+	h.audit.Record(ctx, user, "", audit.BackupScheduleChange, "backup", detail, h.clientIP(r))
+	h.setFlash(w, "Backup schedule updated.")
 	http.Redirect(w, r, "/admin/backup", http.StatusSeeOther)
 }

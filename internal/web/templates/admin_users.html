@@ -24,7 +24,7 @@
             <button type="submit" class="linkbtn">Set</button>
           </form>
         </td>
-        <td>{{.CreatedTime}}</td>
+        <td>{{if .Created}}{{.Created}}{{else}}&mdash;{{end}}</td>
         <td class="rowactions">
           {{if ne .ID $.Data.Self}}
             <form class="inline" method="post" action="/admin/users/{{.ID}}/toggle">

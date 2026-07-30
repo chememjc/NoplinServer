@@ -69,6 +69,11 @@ func Run(ctx context.Context, conn *sql.DB, opts Options) (string, error) {
 	// modernc.org/sqlite supports parameter binding for VACUUM INTO, so no
 	// manual quoting/escaping of the path is needed.
 	if _, err := conn.ExecContext(ctx, `VACUUM INTO ?`, rawPath); err != nil {
+		// A failed or canceled VACUUM INTO can leave a partial output file —
+		// real database pages, at SQLite's default 0666&^umask, matching the
+		// snapshot naming (so it would even consume a retention slot). Remove
+		// it; it must never linger.
+		os.Remove(rawPath)
 		return "", fmt.Errorf("backup: vacuum into %s: %w", rawPath, err)
 	}
 	// SQLite creates this file itself, at 0666 &^ umask — so with a default
@@ -76,6 +81,7 @@ func Run(ctx context.Context, conn *sql.DB, opts Options) (string, error) {
 	// locked down, leaving the raw snapshot exposed for the whole compression
 	// window, and permanently when backup.gzip is off.
 	if err := os.Chmod(rawPath, 0o600); err != nil {
+		os.Remove(rawPath)
 		return "", fmt.Errorf("backup: tighten snapshot %s: %w", rawPath, err)
 	}
 

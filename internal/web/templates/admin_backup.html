@@ -2,11 +2,30 @@
 <h1>Backup</h1>
 <div class="card">
   <p><strong>Backup directory:</strong> {{.Data.Dir}}</p>
-  <p><strong>Scheduled backups:</strong> {{if .Data.Enabled}}enabled{{else}}disabled{{end}}</p>
-  <p class="muted">Last run status is reported below after you trigger a manual backup.</p>
+  <p><strong>Last backup:</strong> {{if .Data.Schedule.LastRun}}{{.Data.Schedule.LastRun}}{{else}}never{{end}}
+    {{if .Data.Schedule.LastStatus}}<span class="muted">({{.Data.Schedule.LastStatus}})</span>{{end}}</p>
+  <p><strong>Next scheduled backup:</strong> {{if .Data.Schedule.NextRun}}{{.Data.Schedule.NextRun}}{{else}}&mdash; scheduled backups are disabled{{end}}</p>
   <form class="inline" method="post" action="/admin/backup/run">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
     <button type="submit">Run backup now</button>
+  </form>
+</div>
+<div class="card">
+  <h2>Schedule</h2>
+  <p class="muted">Backups run on a fixed grid phased by the time below (server-local),
+    so they can be kept to low-use hours. Interval range: 1 hour to 1 month.</p>
+  <form method="post" action="/admin/backup/schedule">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <p><label><input type="checkbox" name="enabled" value="1" {{if .Data.Schedule.Enabled}}checked{{end}}> Scheduled backups enabled</label></p>
+    <p>
+      <label>Every <input type="number" name="interval_value" min="1" max="744" step="1" value="{{.Data.Schedule.IntervalValue}}" required></label>
+      <select name="interval_unit">
+        <option value="hours" {{if eq .Data.Schedule.IntervalUnit "hours"}}selected{{end}}>hours</option>
+        <option value="days" {{if eq .Data.Schedule.IntervalUnit "days"}}selected{{end}}>days</option>
+      </select>
+      <label>at <input type="time" name="anchor_time" value="{{.Data.Schedule.AnchorTime}}" required></label>
+    </p>
+    <button type="submit">Save schedule</button>
   </form>
 </div>
 {{end}}

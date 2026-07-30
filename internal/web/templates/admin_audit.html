@@ -25,4 +25,14 @@
 {{if .Data.NextBefore}}
   <p><a href="/admin/audit?actor={{.Data.Actor}}&action={{.Data.Action}}&before={{.Data.NextBefore}}">Older &raquo;</a></p>
 {{end}}
+<div class="card">
+  <h2>Trim log</h2>
+  <p class="muted">Entries older than the chosen age (minimum 7 days) are archived to a
+    <code>.auditlog</code> file (JSON Lines) in the backup directory, then deleted from the database.</p>
+  <form class="inline" method="post" action="/admin/audit/trim">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Older than <input type="number" name="days" min="7" step="1" value="90" required> days</label>
+    <button type="submit">Trim &amp; archive</button>
+  </form>
+</div>
 {{end}}

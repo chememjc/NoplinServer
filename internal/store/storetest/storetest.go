@@ -36,6 +36,7 @@ func RunConformance(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("Settings", func(t *testing.T) { testSettings(t, newStore(t)) })
 	t.Run("SettingBlobs", func(t *testing.T) { testSettingBlobs(t, newStore(t)) })
 	t.Run("AuditLog", func(t *testing.T) { testAuditLog(t, newStore(t)) })
+	t.Run("AuditTrim", func(t *testing.T) { testAuditTrim(t, newStore(t)) })
 	t.Run("QuotaColumns", func(t *testing.T) { testQuotaColumns(t, newStore(t)) })
 	t.Run("ConsumeTOTPStep", func(t *testing.T) { testConsumeTOTPStep(t, newStore(t)) })
 }
@@ -196,6 +197,57 @@ func testAuditLog(t *testing.T, s store.Store) {
 	page2, _ := s.Read().AuditPage(ctx, store.AuditFilter{Limit: 2, BeforeID: page1[len(page1)-1].ID})
 	if len(page2) != 1 || page2[0].CreatedTime != 100 {
 		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+// testAuditTrim exercises the export cursor and the doubly-bounded delete.
+func testAuditTrim(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	// Five rows: three older than cutoff 500, two newer.
+	for _, ct := range []int64{100, 200, 300, 500, 900} {
+		e := model.AuditEntry{ActorUserID: "u1", Action: "login.success", CreatedTime: ct}
+		mustWrite(t, s, func(q store.Q) error { return q.AppendAudit(ctx, &e) })
+	}
+
+	// Cursor walk in batches of 2: id-ascending, only rows < cutoff.
+	old1, err := s.Read().AuditBefore(ctx, 500, 0, 2)
+	if err != nil || len(old1) != 2 || old1[0].CreatedTime != 100 || old1[1].CreatedTime != 200 {
+		t.Fatalf("AuditBefore batch1 = %+v err=%v", old1, err)
+	}
+	if old1[0].ID >= old1[1].ID {
+		t.Fatalf("cursor not id-ascending: %+v", old1)
+	}
+	old2, err := s.Read().AuditBefore(ctx, 500, old1[1].ID, 2)
+	if err != nil || len(old2) != 1 || old2[0].CreatedTime != 300 {
+		t.Fatalf("AuditBefore batch2 = %+v err=%v", old2, err)
+	}
+	if rest, _ := s.Read().AuditBefore(ctx, 500, old2[0].ID, 2); len(rest) != 0 {
+		t.Fatalf("cursor exhausted, got %+v", rest)
+	}
+	maxID := old2[0].ID
+
+	// A row appended mid-export with a backdated time but a higher id must
+	// survive the delete: the maxID bound protects it.
+	late := model.AuditEntry{ActorUserID: "u1", Action: "login.success", CreatedTime: 150}
+	mustWrite(t, s, func(q store.Q) error { return q.AppendAudit(ctx, &late) })
+
+	var n int64
+	mustWrite(t, s, func(q store.Q) error {
+		var derr error
+		n, derr = q.DeleteAuditBefore(ctx, 500, maxID)
+		return derr
+	})
+	if n != 3 {
+		t.Fatalf("DeleteAuditBefore count = %d, want 3", n)
+	}
+	left, err := s.Read().AuditPage(ctx, store.AuditFilter{Limit: 10})
+	if err != nil || len(left) != 3 {
+		t.Fatalf("survivors = %+v err=%v", left, err)
+	}
+	for _, e := range left {
+		if e.CreatedTime < 500 && e.ID <= maxID {
+			t.Fatalf("row should have been deleted: %+v", e)
+		}
 	}
 }
 

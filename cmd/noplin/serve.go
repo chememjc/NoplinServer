@@ -188,7 +188,7 @@ func cmdServe(args []string) error {
 	}
 
 	// backupNow doubles as the scheduler's job and the web UI's
-	// "backup now" action; nil when backups are disabled.
+	// "backup now" action; nil when backups are unavailable (non-SQLite).
 	var backupNow func(context.Context) (string, error)
 	// The built-in scheduler snapshots via SQLite's VACUUM INTO, which only
 	// applies to the SQLite backend. For PostgreSQL/MySQL, use that database's
@@ -200,8 +200,12 @@ func cmdServe(args []string) error {
 		logger.Warn("built-in backup scheduler is SQLite-only; disable it and use pg_dump/mysqldump for external databases",
 			"driver", cfg.DB.Driver)
 	}
-	if cfg.Backup.Enabled && backupIsSQLite {
-		interval, err := cfg.BackupInterval()
+	if backupIsSQLite {
+		// The runner and manual "backup now" exist whenever the backend
+		// supports snapshots; the enabled flag only governs *scheduled* runs
+		// and is read live from settings (config value as the default), so
+		// an admin can toggle scheduling without a restart.
+		fallbackInterval, err := cfg.BackupInterval()
 		if err != nil {
 			return err
 		}
@@ -209,6 +213,18 @@ func cmdServe(args []string) error {
 		runner := backup.NewRunner(func(ctx context.Context) (string, error) {
 			path, err := backup.Run(ctx, d.Reader, opts)
 			met.BackupResult(time.Now(), err == nil)
+			// Persist the outcome for the web UI (account + admin pages).
+			// Best-effort: a settings write failure never fails the backup.
+			if serr := set.SetInt(ctx, settings.BackupLastRunMS, time.Now().UnixMilli()); serr != nil {
+				logger.Warn("backup: recording last-run time failed", "error", serr)
+			}
+			status := "ok"
+			if err != nil {
+				status = "error: " + err.Error()
+			}
+			if serr := set.SetString(ctx, settings.BackupLastStatus, status); serr != nil {
+				logger.Warn("backup: recording last-run status failed", "error", serr)
+			}
 			return path, err
 		})
 		backupNow = func(ctx context.Context) (string, error) {
@@ -217,8 +233,26 @@ func cmdServe(args []string) error {
 			}
 			return runner.Status().LastPath, nil
 		}
-		go backup.Schedule(ctx, logger, interval, runner.Do)
-		logger.Info("backup schedule enabled", "interval", interval, "dir", cfg.Backup.Dir, "retain", cfg.Backup.Retain)
+		provider := func() backup.Schedule {
+			enabled := set.Bool(settings.BackupEnabled, cfg.Backup.Enabled)
+			s, err := backup.ScheduleFromValues(
+				enabled,
+				set.Int(settings.BackupIntervalValue, 0),
+				set.String(settings.BackupIntervalUnit, ""),
+				set.String(settings.BackupAnchorTime, ""),
+				fallbackInterval)
+			if err != nil {
+				// Unreachable via the validated admin handler; guard against
+				// hand-edited rows by falling back to the config interval —
+				// but honor the stored enabled flag so a bad interval row
+				// never re-arms scheduling an admin turned off.
+				logger.Warn("backup: invalid stored schedule, using config interval", "error", err)
+				return backup.Schedule{Enabled: enabled, Interval: fallbackInterval, AnchorHour: 2}
+			}
+			return s
+		}
+		go backup.ScheduleLoop(ctx, logger, provider, runner.Do)
+		logger.Info("backup scheduler ready", "default_interval", fallbackInterval, "dir", cfg.Backup.Dir, "retain", cfg.Backup.Retain)
 	}
 
 	retention := service.NewRetention(st, cfg.ChangeTTL(), cfg.SessionTTL(), logger)

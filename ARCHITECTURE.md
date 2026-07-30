@@ -556,7 +556,9 @@ matching config default; absence means "use config". See §13.1.
 
 `id` (autoincrement PK), `actor_user_id`, `actor_email`, `action`, `target`,
 `detail`, `ip`, `created_time`; indexed on `created_time`, `actor_user_id`,
-`action`. Append-only, keyset-paginated by `id` (`before` cursor). See §13.5.
+`action`. Append-only in normal operation (the one exception is the admin
+audit trim, which archives-then-deletes old rows — §13.5), keyset-paginated
+by `id` (`before` cursor). See §13.5.
 
 ### 3.13 `key_values`
 
@@ -601,13 +603,20 @@ admin-uploaded logo/favicon. See §17.1.
   command or missing args exit 2; a returned error exits 1.
 - **`serve.go`** — Wires the whole server. Loads config, opens the DB, runs
   migrations, builds the sqlite store, installs a SIGINT/SIGTERM cancel
-  context, optionally starts the backup scheduler and always starts the hourly
-  retention loop, then mounts `/api/` (`api.New`) and, if enabled, `/`
-  (`web.New`) on a root mux and serves with a 15 s read-header timeout and a
-  15 s graceful-shutdown budget. **Gotcha:** `backupNow` is a single closure
+  context, starts the backup scheduler (sqlite driver only) and always starts
+  the hourly retention loop, then mounts `/api/` (`api.New`) and, if enabled,
+  `/` (`web.New`) on a root mux and serves with a 15 s read-header timeout and
+  a 15 s graceful-shutdown budget. **Gotcha:** `backupNow` is a single closure
   used *both* as the scheduler's job and the web UI's "backup now" button; it's
-  `nil` when backups are disabled, which is exactly how the web layer decides
-  to hide the backup page. `ReadHeaderTimeout` is set but no full read/write
+  `nil` only when the driver isn't sqlite, which is exactly how the web layer
+  decides to hide the backup page — `[backup] enabled` no longer gates it,
+  because that flag only governs *scheduled* runs and is read live:
+  `ScheduleLoop`'s provider layers the `backup.*` settings keys over the
+  config-file defaults (§13.1), so an admin toggles scheduling without a
+  restart. The runner closure also persists each attempt's outcome to
+  `backup.last_run_ms`/`backup.last_status` (best-effort — a settings-write
+  failure never fails the backup) for the admin and account pages.
+  `ReadHeaderTimeout` is set but no full read/write
   timeout, because sync uploads can legitimately be large and slow.
 - **`user.go`** — `noplin user add|list|enable|disable|reset-password`.
   `bcryptCost = 12` (kept identical to the web UI's cost so hashes are
@@ -1057,15 +1066,27 @@ record change rows and sync to Joplin apps like any other client.
   the fixtures; items get `source="noplin"` / `source_application=
   "com.curtisanalytical.noplin"` for visible provenance.
 - **`admin.go`** — User admin (list/create/toggle-enabled/reset-password;
-  can't disable yourself; `bcryptCost = 12` matching the CLI), the backup
-  admin page (visible only when `backupNow != nil`), whose "run now" invokes
-  the injected backup closure and flashes the resulting path or error, and
+  can't disable yourself; `bcryptCost = 12` matching the CLI; the Created
+  column renders through `formatTimeMS` in `times.go` — human-readable UTC,
+  not raw epoch millis), the backup
+  admin page (visible only when `backupNow != nil`, i.e. sqlite — even with
+  scheduling disabled): "run now" invokes the injected backup closure and
+  flashes the resulting path or error (audit `backup.run`), and
+  `handleAdminBackupSchedule` validates-and-persists the four `backup.*`
+  schedule keys as a unit (reject-not-clamp: any invalid field leaves every
+  stored value untouched; audit `backup.schedule_change`).
+  `backupScheduleInfo` is the single source of truth for schedule display —
+  it resolves settings-over-config exactly like the scheduler's provider, so
+  the pages show what the loop will do — shared by the admin page and the
+  account page's read-only "Server backups" card, which must never receive
+  `LastStatus` or `Dir` (times only). Also
   (Round 2) `handleAdminUserQuota` (set a user's `max_total_size`),
   `handleAdminUser2FAReset`/`handleAdminUser2FARequire` (§12.5).
 - **`admin_platform.go`** (Round 2) — the settings dashboard
   (`handleAdminSettings`/`handleAdminSettingSet`, §13.1), the database health
   page (`handleAdminDatabase`/`handleAdminDatabaseMigrate`), and the audit
-  log viewer (`handleAdminAudit`, keyset-paginated by `before` id, §13.5).
+  log viewer (`handleAdminAudit`, keyset-paginated by `before` id, §13.5)
+  plus `handleAdminAuditTrim` (archive-then-delete of old rows, §13.5).
 - **`shares.go`** (Round 2, extended in Round 3) — the web-form share/publish
   handlers (`handleNotebookShare`, `handleShareInvite`, `handleShareUnshare`,
   `handleShareUserAccept/Reject/Leave/Remove`, `handleNotePublish`,
@@ -1192,11 +1213,11 @@ record change rows and sync to Joplin apps like any other client.
 ### `internal/backup` — SQLite snapshots
 
 **Round 2 caveat:** this package is SQLite-specific end to end (`VACUUM INTO`
-is not portable SQL); it is wired in unconditionally regardless of `[db]
-driver` (`cmd/noplin/serve.go`, `cmd/noplin/backup.go`), so running it against
-a PostgreSQL/MySQL backend fails at execution time rather than being refused
-up front. Operationally: set `backup.enabled = false` and use the external
-database's own backup tooling when not on SQLite. See README's
+is not portable SQL). `cmd/noplin/serve.go` only wires it up when the driver
+is sqlite (a non-sqlite driver logs a warning and skips it, which is what
+hides the admin backup page), but the CLI `noplin backup` is unconditional
+and fails at execution time against PostgreSQL/MySQL. Operationally: use the
+external database's own backup tooling when not on SQLite. See README's
 [Backups](README.md#backups) section.
 
 - **`backup.go`** — `Run` takes a consistent snapshot via **`VACUUM INTO ?`**,
@@ -1214,8 +1235,23 @@ database's own backup tooling when not on SQLite. See README's
   on the *reader* pool (`d.Reader`) — safe under WAL — so the single writer
   connection is never blocked while a snapshot is taken.
 - **`scheduler.go`** — `Runner` (mutex-guarded last-run `Status` for the web
-  UI) and `Schedule` (ticker; **first run after one full interval**, not at
-  boot, so startup pays no snapshot cost; errors logged, loop continues).
+  UI) plus the runtime-schedule machinery: `Schedule`
+  (enabled/interval/anchor time-of-day), `ScheduleFromValues` (builds one
+  from raw settings values — interval 1–744 hours or 1–31 days, anchor
+  `"HH:MM"` defaulting to 02:00; a never-set value falls back to the config
+  interval, honored even outside those bounds so pre-existing deployments
+  keep working), `NextRun` (runs sit on a **deterministic grid**: a fixed
+  2020-01-01 reference date at the anchor time plus whole multiples of the
+  interval, so the schedule is restart-invariant — 6 h anchored at 03:00
+  always fires at 03/09/15/21:00 — and a run missed while the server was
+  down is skipped, never made up; grid arithmetic is absolute time, so a DST
+  shift moves the wall-clock firing time by the offset change), and
+  `ScheduleLoop` (replaces the old fixed-interval ticker: re-consults its
+  `Schedule` provider at least every 30 s so an admin's change takes effect
+  without a restart; a disabled schedule idles rather than exiting; the next
+  run is computed from the current time *after* the job returns, so a run
+  outlasting its interval never double-fires; errors logged, loop
+  continues).
 
 ### `internal/jex` — JEX import/export
 
@@ -2247,6 +2283,14 @@ bumped on every upload/reset, §17.2). These are written by `branding.go`'s
 handlers, not `admin_platform.go`, and — being asset metadata rather than a
 `config.toml`-backed toggle — deliberately don't appear in the Settings
 page's feature-flag table.
+The runtime backup schedule follows the same outside-the-allowlist pattern:
+`backup.enabled`, `backup.interval_value`, `backup.interval_unit` and
+`backup.anchor_time` are written only by `admin.go`'s
+`handleAdminBackupSchedule`, which validates the tuple as a unit through
+`backup.ScheduleFromValues` — they must never join the generic settings
+allowlist. `backup.last_run_ms`/`backup.last_status` are display-only:
+written by the backup runner after every attempt (scheduled or manual),
+never scheduling input, never writable from any HTTP surface.
 
 ### 13.2 `internal/setup`: the first-run wizard and bootstrap encryption
 
@@ -2333,13 +2377,31 @@ unshare/publish/unpublish) plus the July-2026 additions
 password-reset, plus `admin.user.invite_sent`, `admin.user.force_reset`, and
 the self-service `user.password_change`), settings/quota changes, SMTP
 config/test, branding changes (Round 4, `BrandingChange`, §17.4), migration
-runs, and JEX imports.
+runs, JEX imports, and the backup/audit maintenance trio (`backup.run`,
+`backup.schedule_change`, `audit.trim`).
 (`SetupConfigured` is declared but never actually called anywhere — the setup
 wizard itself doesn't audit-log its own completion; a minor gap.) Schema is
 append-only (§3.12), and `handleAdminAudit` (`internal/web/admin_platform.go`)
 paginates it with a keyset `before`-id cursor rather than `OFFSET`, so
 pagination stays correct (and cheap) even as new rows are appended between
 page loads.
+
+The one deliberate exception to append-only is `handleAdminAuditTrim`
+(`admin_platform.go`), which **archives-then-deletes** entries older than an
+admin-chosen age (floor 7 days, server-enforced — recent activity always
+stays queryable). `Logger.Export` streams every row older than the cutoff
+(batches of 500, oldest-id first) as JSON Lines — one `model.AuditEntry` per
+line — into a `<UTC yyyymmdd-hhmm>.auditlog` file created `O_EXCL` mode 0600
+in `backup.dir` (a same-minute collision retries with a numeric suffix;
+`O_EXCL` also defeats planted symlinks), and returns the highest exported
+id. Only after fsync+close does `Logger.DeleteThrough(cutoff, maxID)` remove
+rows, bounded to the archived id range so rows appended mid-trim can never
+be deleted un-archived; a delete failure after a durable archive is safe to
+re-run (duplicate archive rows, never loss). The trim records `audit.trim`
+with the archive filename as target. It works on every backend
+(`AuditBefore`/`DeleteAuditBefore` are portable SQL), and `backup.Prune`
+only matches `noplin-*.sqlite[.gz]`, so `.auditlog` archives are never
+retention-pruned.
 
 ### 13.6 `internal/clientip`: trusted-proxy client-IP resolution
 

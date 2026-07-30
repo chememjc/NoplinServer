@@ -31,6 +31,12 @@ type accountData struct {
 	NoteWidthSet     bool  // user has a stored override
 	NoteWidthPx      int64 // value for the input: user override, else system default
 	SystemNoteWidth  int64
+	// Server backup status, shown read-only so users can see their content
+	// is being backed up. Times only — status detail and paths are admin-only.
+	BackupsAvailable bool
+	BackupEnabled    bool
+	LastBackup       string
+	NextBackup       string
 }
 
 func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -47,6 +53,13 @@ func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *mo
 	if user.MaxNoteWidth > 0 {
 		data.NoteWidthPx = clampNoteWidth(user.MaxNoteWidth)
 	}
+	// Read-only backup visibility. Only Available/Enabled/LastRun/NextRun may
+	// reach this page: LastStatus and directory paths stay admin-only.
+	bk := h.backupScheduleInfo()
+	data.BackupsAvailable = bk.Available
+	data.BackupEnabled = bk.Enabled
+	data.LastBackup = bk.LastRun
+	data.NextBackup = bk.NextRun
 	// A stored-but-unconfirmed secret means enrollment is mid-flight: rebuild
 	// the QR so the user can finish. An enabled account never shows the QR.
 	if data.TwoFAAvailable && !user.TOTPEnabled && user.TOTPSecret != "" {

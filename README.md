@@ -65,7 +65,8 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
   decrypted export for E2EE accounts that assembles the archive entirely in
   your browser, so the server stays key-blind. See [Web JEX
   import/export](#web-jex-importexport).
-- **Built-in backup scheduler** with retention and optional gzip.
+- **Built-in backup scheduler** with a runtime-editable schedule, retention
+  and optional gzip.
 - **Faster sync (delta-with-items).** The sync change feed can inline each
   changed item's content, so an up-to-date client skips the per-item content
   downloads a plain delta would require. On by default, with an admin kill
@@ -273,7 +274,10 @@ default without a restart. The `[smtp]` section is different: it is a
 one-time *seed* — copied into the database on the first boot where no SMTP
 setting has ever been stored, after which the admin settings page is
 authoritative, edits apply live, and config-file changes are ignored (see
-[Email / SMTP](#email--smtp)). Everything else is fixed at process start.
+[Email / SMTP](#email--smtp)). `[backup] enabled` and `interval` follow the
+same default-until-overridden pattern as the feature flags: they apply until
+an admin saves a schedule on `/admin/backup`, after which the stored schedule
+wins (see [Backups](#backups)). Everything else is fixed at process start.
 
 | Option | Env override | Default | Meaning |
 | --- | --- | --- | --- |
@@ -292,8 +296,8 @@ authoritative, edits apply live, and config-file changes are ignored (see
 | `secret_key` | `NOPLIN_SECRET_KEY` | *(empty)* | Seeds the server key that encrypts TOTP secrets at rest and the setup wizard's `bootstrap.json.enc`. Empty = a random key is generated once and persisted to `<data_dir>/secret.key` (mode 0600); a non-empty value is SHA-256-stretched into the same 32-byte key deterministically, which lets you fix the key across redeploys/restores instead of relying on the generated file. Keep it secret; losing it makes stored TOTP secrets and the bootstrap file undecryptable. |
 | `[web] enabled` | `NOPLIN_WEB_ENABLED` | `true` | Serve the web UI; when false only `/api` is served. |
 | `[web] secure_cookies` | `NOPLIN_WEB_SECURE_COOKIES` | `true` | Set `Secure` on cookies. Keep true behind TLS; required (`true`) when `env = "prod"`. |
-| `[backup] enabled` | `NOPLIN_BACKUP_ENABLED` | `true` | Enable the periodic backup scheduler. **SQLite only** — see [Backups](#backups). |
-| `[backup] interval` | `NOPLIN_BACKUP_INTERVAL` | `24h` | Go duration between snapshots; must be positive. |
+| `[backup] enabled` | `NOPLIN_BACKUP_ENABLED` | `true` | **Default** for the scheduled-backups toggle; applies until an admin saves a schedule on `/admin/backup`, after which the database value wins. **SQLite only** — see [Backups](#backups). |
+| `[backup] interval` | `NOPLIN_BACKUP_INTERVAL` | `24h` | **Default** snapshot interval (Go duration; must be positive). Like `enabled`, overridden once an admin saves a runtime schedule. |
 | `[backup] dir` | `NOPLIN_BACKUP_DIR` | `<data_dir>/backups` | Snapshot directory. |
 | `[backup] retain` | `NOPLIN_BACKUP_RETAIN` | `14` | Snapshots to keep; must be positive. |
 | `[backup] gzip` | `NOPLIN_BACKUP_GZIP` | `true` | Gzip-compress snapshots. |
@@ -521,8 +525,8 @@ PostgreSQL/MySQL database ahead of time).
 noplin serve --config /etc/noplin/config.toml
 ```
 
-Starts the HTTP server (sync API + web UI), the backup scheduler (if enabled
-and the driver is sqlite), the hourly retention sweep, and the share
+Starts the HTTP server (sync API + web UI), the backup scheduler (when the
+driver is sqlite), the hourly retention sweep, and the share
 reconciler. Also starts a second listener on `metrics.listen` when metrics
 are enabled (see [Metrics](#metrics)). If `[db] driver` is `postgres`/`mysql`
 with no DSN configured yet, `serve` runs the [setup
@@ -655,9 +659,9 @@ The UI lets you:
   `.jex` archive (choose a scope; E2EE accounts can decrypt in the browser) —
   see [Web JEX import/export](#web-jex-importexport).
 - **Admin only:** manage users (create, enable/disable, reset password, set a
-  per-user storage quota, reset/require 2FA), run a backup on demand ("backup
-  now"), toggle feature settings, inspect database health, and browse the
-  audit log — see [Admin dashboard](#admin-dashboard).
+  per-user storage quota, reset/require 2FA), run a backup on demand and edit
+  the backup schedule, toggle feature settings, inspect database health, and
+  browse (and trim) the audit log — see [Admin dashboard](#admin-dashboard).
 
 Sessions use secure, HttpOnly cookies with CSRF protection and a
 Content-Security-Policy; login is rate-limited.
@@ -1112,8 +1116,19 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
 - **Database** (`/admin/database`) — the same health data as `noplin db
   status` (driver, reachability, schema version, table row counts), plus a
   button to run pending migrations from the browser.
-- **Backup** (`/admin/backup`, when backups are enabled) — run a snapshot on
-  demand and see the last scheduled run's outcome.
+- **Backup** (`/admin/backup`, sqlite driver only) — shows the snapshot
+  directory, the last backup's time and outcome, and the next scheduled run;
+  a "Run backup now" button takes a snapshot on demand; and a schedule form
+  edits the schedule at runtime: an enable/disable toggle, an interval from
+  1 hour to 1 month (entered as 1–744 hours or 1–31 days), and an anchor
+  time-of-day ("at HH:MM", server-local) that phases runs into low-use
+  hours — see [Backups](#backups) for the exact semantics. The saved
+  schedule is stored in the settings table and takes effect within seconds,
+  no restart; the config file's `[backup] enabled`/`interval` values are only
+  the defaults until the first save. Manual runs and schedule changes are
+  recorded in the audit log (`backup.run`, `backup.schedule_change`). The
+  page (and manual backup) stays available even when scheduled backups are
+  disabled; only on PostgreSQL/MySQL is it absent.
 - **Audit log** (`/admin/audit`) — a paginated, filterable
   (by actor / action) log of security-relevant events: logins
   (success/failure), logouts, 2FA enroll/disable/admin-reset/admin-require,
@@ -1123,8 +1138,17 @@ Admin-only pages under `/admin/*` (visible to any user with `is_admin`):
   notes, published-link emails, user create/disable/enable/password-reset,
   new-user invites sent, forced-password-change flags, self-service password
   changes, settings/quota changes, branding changes, SMTP config/test,
-  first-run setup, migrations run, and JEX imports/exports. Every row records
+  first-run setup, migrations run, JEX imports/exports, manual backups,
+  backup-schedule changes, and audit-log trims. Every row records
   actor, action, target, a short detail string, client IP, and timestamp.
+  The page's **Trim log** action prunes old entries: rows older than a
+  chosen number of days (minimum 7, server-enforced) are first archived to a
+  `<UTC yyyymmdd-hhmm>.auditlog` file (JSON Lines, one entry per line, mode
+  0600) in the backup directory (`backup.dir`), then deleted from the
+  database — the archive is fsynced to disk before any row is removed, and
+  the delete is bounded to the archived id range, so no entry is ever lost.
+  The trim itself is audit-logged (`audit.trim`). Works on all database
+  backends.
 
 ### Per-user quotas
 
@@ -1298,10 +1322,13 @@ blob files to back up.
 
 If you've switched `[db] driver` to `postgres` or `mysql`, this mechanism
 does not apply — `VACUUM INTO` is SQLite-specific SQL and will fail against
-those backends. Set `backup.enabled = false` and use your database server's
+those backends. The `/admin/backup` page is not available there. Set
+`backup.enabled = false` and use your database server's
 own backup tooling instead (`pg_dump`/`pg_basebackup`/continuous archiving
 for PostgreSQL; `mysqldump`/`mariabackup`/binlog-based tooling for
 MySQL/MariaDB) — see [Multi-database support](#multi-database-support).
+(The [audit-log trim](#admin-dashboard) still works on every backend; its
+`.auditlog` archives go to `backup.dir` regardless of driver.)
 
 ### Automatic snapshots
 
@@ -1310,13 +1337,40 @@ defaults, the running server writes one snapshot per 24h to
 `<data_dir>/backups`, keeps the newest 14, and gzips them. Snapshots are named
 `noplin-<UTC-timestamp>.sqlite` (or `.sqlite.gz`).
 
+The schedule is editable at runtime from `/admin/backup` (admin-only):
+enable/disable, an interval from 1 hour to 1 month (1–744 hours or 1–31
+days), and an anchor time-of-day (server-local) that phases runs into
+low-use hours. Runs sit on a deterministic grid — a fixed reference date at
+the anchor time plus whole multiples of the interval — so a 6-hour interval
+anchored at 03:00 always fires at 03:00/09:00/15:00/21:00, the schedule
+survives restarts unchanged, and a run missed while the server was down is
+skipped, not made up. A saved schedule is stored in the settings table and
+from then on overrides the config file's `[backup] enabled`/`interval`
+values, which serve only as defaults until that first save (the same
+precedence as SMTP settings); changes take effect within seconds, no
+restart. The page shows the last backup's time and outcome and the next
+scheduled run; both persist across restarts.
+
+Every user can see (but not change) the backup state: the account page shows
+a read-only **Server backups** card with the last and next backup times —
+no paths or error details — hidden entirely when backups are unavailable.
+
 ### Manual snapshot
 
 ```sh
 noplin backup --config /etc/noplin/config.toml
 ```
 
-Admins can also trigger one from the web UI's backup page.
+Admins can also trigger one from the web UI's backup page (available whenever
+the driver is sqlite, even with scheduled backups disabled).
+
+### Audit-log archives
+
+The admin audit page's **Trim log** action (see [Admin
+dashboard](#admin-dashboard)) writes its `<UTC yyyymmdd-hhmm>.auditlog`
+archives to the same `backup.dir`. Snapshot retention only ever prunes
+`noplin-*.sqlite[.gz]` files, so archives accumulate until you remove them
+yourself.
 
 ### Restore procedure
 

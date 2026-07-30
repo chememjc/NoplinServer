@@ -6,6 +6,8 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"time"
 
@@ -35,8 +37,8 @@ const (
 	// ShareNoteUserAdd/Remove record web-only single-note sharing (type 100).
 	ShareNoteUserAdd    = "share.note_user.invite"
 	ShareNoteUserRemove = "share.note_user.remove"
-	Publish   = "publish"
-	Unpublish = "unpublish"
+	Publish             = "publish"
+	Unpublish           = "unpublish"
 	// PublishAnonEdit records an anonymous edit through a public link (nil
 	// actor; the share id is the target). PublishRestore records the owner
 	// restoring the pre-anonymous undo snapshot.
@@ -63,6 +65,12 @@ const (
 	JEXImport          = "jex.import"
 	JEXExport          = "jex.export"
 	SetupConfigured    = "setup.configured"
+	// AuditTrim records an admin archiving-and-deleting old audit rows; the
+	// target is the archive filename. BackupRun records a manual "backup now";
+	// BackupScheduleChange records edits to the runtime backup schedule.
+	AuditTrim            = "audit.trim"
+	BackupRun            = "backup.run"
+	BackupScheduleChange = "backup.schedule_change"
 )
 
 // Logger appends and queries audit rows.
@@ -114,4 +122,81 @@ func (a *Logger) Query(ctx context.Context, f store.AuditFilter) ([]model.AuditE
 		return nil, nil
 	}
 	return a.st.Read().AuditPage(ctx, f)
+}
+
+// exportBatch bounds how many rows Export loads per store round-trip.
+const exportBatch = 500
+
+// Export streams every entry older than cutoff to w as JSON Lines (one
+// model.AuditEntry per line), oldest-id first, and returns the row count and
+// the highest exported id. Callers pass maxID to DeleteThrough so a delete
+// covers exactly the archived set — never rows appended mid-export.
+func (a *Logger) Export(ctx context.Context, cutoff int64, w io.Writer) (count, maxID int64, err error) {
+	if a == nil || a.st == nil {
+		return 0, 0, nil
+	}
+	enc := json.NewEncoder(w)
+	for {
+		batch, err := a.st.Read().AuditBefore(ctx, cutoff, maxID, exportBatch)
+		if err != nil {
+			return count, maxID, err
+		}
+		for i := range batch {
+			if err := enc.Encode(&batch[i]); err != nil {
+				return count, maxID, err
+			}
+			count++
+			maxID = batch[i].ID
+		}
+		if len(batch) < exportBatch {
+			return count, maxID, nil
+		}
+	}
+}
+
+// deleteBatch bounds how many rows one DeleteThrough transaction removes, so
+// a huge trim never monopolizes the single write connection: other writers
+// interleave between batches. A var so tests can shrink it.
+var deleteBatch = 5000
+
+// DeleteThrough removes entries older than cutoff with id <= maxID,
+// returning the count. Call only after the corresponding Export output is
+// durably written. Deletion runs in bounded batches; a failure mid-way
+// leaves the remainder for a retry (the archive already holds every row, so
+// partial deletion only means harmless re-archival on the next trim).
+func (a *Logger) DeleteThrough(ctx context.Context, cutoff, maxID int64) (int64, error) {
+	if a == nil || a.st == nil {
+		return 0, nil
+	}
+	var total int64
+	for {
+		// Find this batch's id boundary; rows are re-read from the low end
+		// because earlier batches have already been deleted.
+		batch, err := a.st.Read().AuditBefore(ctx, cutoff, 0, deleteBatch)
+		if err != nil {
+			return total, err
+		}
+		if len(batch) == 0 {
+			return total, nil
+		}
+		bound := batch[len(batch)-1].ID
+		if bound > maxID {
+			bound = maxID
+		}
+		var n int64
+		if err := a.st.WriteTx(ctx, func(q store.Q) error {
+			var derr error
+			n, derr = q.DeleteAuditBefore(ctx, cutoff, bound)
+			return derr
+		}); err != nil {
+			return total, err
+		}
+		total += n
+		// Either the boundary reached the export ceiling, or the last batch
+		// was short (nothing left below cutoff): both mean done. n == 0
+		// guards against a stall when all remaining rows sit above maxID.
+		if bound >= maxID || len(batch) < deleteBatch || n == 0 {
+			return total, nil
+		}
+	}
 }

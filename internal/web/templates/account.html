@@ -71,4 +71,16 @@
   </form>
 </section>
 {{end}}
+
+{{if .Data.BackupsAvailable}}
+<section class="card">
+  <h2>Server backups</h2>
+  <p>Last backup: {{if .Data.LastBackup}}{{.Data.LastBackup}}{{else}}no backup has completed yet{{end}}</p>
+  {{if .Data.BackupEnabled}}
+    <p>Next scheduled backup: {{if .Data.NextBackup}}{{.Data.NextBackup}}{{else}}&mdash;{{end}}</p>
+  {{else}}
+    <p class="muted">Scheduled backups are currently disabled.</p>
+  {{end}}
+</section>
+{{end}}
 {{end}}

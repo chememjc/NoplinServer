@@ -483,6 +483,11 @@ for example, `docker/backups/noplin-20260726-031337.sqlite.gz`, owned by uid
 `65532`, mode `0600`. The filename pattern is
 `noplin-<YYYYMMDD-HHMMSS>.sqlite[.gz]` (timestamp in UTC).
 
+The admin audit page's **Trim log** archives land in the same mount:
+`<UTC yyyymmdd-hhmm>.auditlog` files (JSON Lines, mode `0600`), visible on
+the host under `docker/backups/`. Snapshot retention never prunes them —
+rotate or remove them from the host yourself.
+
 **Reverting to the old single-directory layout.** To put backups back inside the
 data directory (`<data>/backups`, the pre-dedicated-mount behaviour), delete
 both the `./backups:/backups` mount **and** the `NOPLIN_BACKUP_DIR: /backups`
@@ -508,7 +513,10 @@ The scheduler runs **inside** the container (default: every 24h, retain 14,
 gzip) and writes to `/backups`, visible on the host at `docker/backups/`. Tune
 it with the `NOPLIN_BACKUP_*` environment variables (see the
 [config reference](README.md#configuration)) for a different interval or
-retention.
+retention — or edit the schedule at runtime from `/admin/backup` (interval,
+anchor time-of-day, enable/disable): the env values are only the defaults
+until an admin saves a schedule, which is then stored in the database and
+survives container restarts (see [Backups](README.md#backups)).
 
 ```sh
 # Take a snapshot right now:

@@ -65,6 +65,24 @@ const (
 	// not be consulted for it.
 	NotesMaxWidthDefault  = "notes.max_width_default"
 	NotesMaxWidthOverride = "notes.max_width_allow_override"
+
+	// Backup schedule, editable at runtime from /admin/backup. The [backup]
+	// config-file section supplies the defaults when these keys are absent.
+	// BackupIntervalValue and BackupIntervalUnit ("hours" or "days") together
+	// express the interval; BackupAnchorTime ("HH:MM", server-local) phases
+	// the run grid so snapshots land in low-use hours. The four schedule keys
+	// are written ONLY by the dedicated /admin/backup/schedule handler, which
+	// validates them as a unit — they must never join the generic
+	// /admin/settings allowlist.
+	BackupEnabled       = "backup.enabled"
+	BackupIntervalValue = "backup.interval_value"
+	BackupIntervalUnit  = "backup.interval_unit"
+	BackupAnchorTime    = "backup.anchor_time"
+	// BackupLastRunMS / BackupLastStatus are written by the backup runner
+	// after every attempt (scheduled or manual) — display/diagnostics only,
+	// never scheduling input, and never writable from any HTTP surface.
+	BackupLastRunMS  = "backup.last_run_ms"
+	BackupLastStatus = "backup.last_status"
 )
 
 // cacheTTL bounds how long a cached settings snapshot is served before a
@@ -167,6 +185,25 @@ func (s *Service) Int(key string, def int64) int64 {
 func (s *Service) SetString(ctx context.Context, key, value string) error {
 	if err := s.st.WriteTx(ctx, func(q store.Q) error {
 		return q.SettingSet(ctx, key, value, s.now())
+	}); err != nil {
+		return err
+	}
+	s.reload()
+	return nil
+}
+
+// SetMany writes several overrides in one transaction — all land or none do
+// — then refreshes the cache. Use for values that must stay consistent as a
+// tuple (e.g. the backup schedule), where independent writes could persist a
+// torn combination nobody configured.
+func (s *Service) SetMany(ctx context.Context, kv map[string]string) error {
+	if err := s.st.WriteTx(ctx, func(q store.Q) error {
+		for k, v := range kv {
+			if err := q.SettingSet(ctx, k, v, s.now()); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

@@ -405,6 +405,7 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /admin/backup", h.adminOnly(h.handleAdminBackup))
 	h.mux.HandleFunc("POST /admin/backup/run", h.adminOnly(h.handleAdminBackupRun))
+	h.mux.HandleFunc("POST /admin/backup/schedule", h.adminOnly(h.handleAdminBackupSchedule))
 
 	// Phase 11 admin platform: runtime settings, database health, audit log.
 	h.mux.HandleFunc("GET /admin/settings", h.adminOnly(h.handleAdminSettings))
@@ -418,6 +419,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /admin/database", h.adminOnly(h.handleAdminDatabase))
 	h.mux.HandleFunc("POST /admin/database/migrate", h.adminOnly(h.handleAdminDatabaseMigrate))
 	h.mux.HandleFunc("GET /admin/audit", h.adminOnly(h.handleAdminAudit))
+	h.mux.HandleFunc("POST /admin/audit/trim", h.adminOnly(h.handleAdminAuditTrim))
 
 	// Web JEX import: any logged-in user, into their own account (gated).
 	h.mux.HandleFunc("GET /import", h.authed(h.handleImportForm))
