@@ -665,7 +665,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "7"
+const staticAssetVersion = "8"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {

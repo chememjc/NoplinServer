@@ -79,13 +79,15 @@
       <p>This note is <strong>published</strong>. Anyone with the link can {{if .Data.Share.AllowAnonymousEdit}}<strong>view and edit</strong>{{else}}view{{end}} it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>
       <p class="publiclink">
         <label>Public link
-          <input type="text" readonly value="{{.Data.Share.PublicURL}}" onclick="this.select()" size="60">
+          <span class="copyfield">
+            <input type="text" readonly value="{{.Data.Share.PublicURL}}" onclick="this.select()" size="60">
+            {{template "copybtn" .Data.Share.PublicURL}}
+          </span>
         </label>
-        <span class="muted">Copy this link to share it.</span>
       </p>
       <ul class="sharemeta">
         <li>Password protection: {{if .Data.Share.PasswordProtected}}<strong>on</strong>
-          {{- if .Data.Share.Password}} — password: <code>{{.Data.Share.Password}}</code> <a href="/notes/{{.Data.JopID}}?sharing=1">Hide</a>
+          {{- if .Data.Share.Password}} — password: <code>{{.Data.Share.Password}}</code> {{template "copybtn" .Data.Share.Password}} <a href="/notes/{{.Data.JopID}}?sharing=1">Hide</a>
           {{- else if .Data.Share.PasswordAvailable}} — <a href="/notes/{{.Data.JopID}}?sharing=1&reveal=1">Reveal password</a>
           {{- else}} <span class="muted">(set before password viewing existed — publish again with a new password to be able to view it)</span>
           {{- end}}{{else}}off{{end}}</li>
@@ -150,7 +152,10 @@
       <div class="othershare">
         <p>Published by <strong>{{.PublisherEmail}}</strong>{{if .View.PasswordProtected}} (password protected){{end}}{{if .View.Expired}} <strong class="danger">(expired)</strong>{{end}}:</p>
         <p class="publiclink">
-          <input type="text" readonly value="{{.View.PublicURL}}" onclick="this.select()" size="60">
+          <span class="copyfield">
+            <input type="text" readonly value="{{.View.PublicURL}}" onclick="this.select()" size="60">
+            {{template "copybtn" .View.PublicURL}}
+          </span>
         </p>
         <form class="inline" method="post" action="/shares/{{.View.ID}}/unshare" data-confirm="Remove this public link created by {{.PublisherEmail}}?">
           <input type="hidden" name="csrf" value="{{$.CSRFToken}}">

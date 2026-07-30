@@ -63,6 +63,52 @@
     }
   } catch (err) { /* best-effort */ }
 
+  // Copy-to-clipboard buttons next to public links and revealed passwords.
+  // The text lives in the button's data-copy attribute (already present in
+  // the DOM as the adjacent input/code, so no new exposure). Uses the async
+  // Clipboard API where available, falling back to a hidden-textarea
+  // execCommand for non-secure contexts (a plain-HTTP deployment, where
+  // navigator.clipboard is undefined). Purely additive: without JS the
+  // adjacent input stays click-to-select as before.
+  var copyText = function (text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-1000px";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        ok ? resolve() : reject(new Error("copy failed"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  };
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest ? e.target.closest(".copybtn") : null;
+    if (!btn) return;
+    e.preventDefault();
+    copyText(btn.getAttribute("data-copy") || "").then(
+      function () {
+        btn.classList.add("copied");
+        var prev = btn.getAttribute("title");
+        btn.setAttribute("title", "Copied!");
+        window.setTimeout(function () {
+          btn.classList.remove("copied");
+          btn.setAttribute("title", prev || "Copy to clipboard");
+        }, 1200);
+      },
+      function () { /* clipboard blocked; the input remains selectable */ }
+    );
+  });
+
   // Upgrade the note body textarea to the live-preview editor when the
   // vendored bundle is present (see vendor/noplin-editor/BUILD.md). Falls
   // back to a plain, fully functional textarea otherwise — the form never

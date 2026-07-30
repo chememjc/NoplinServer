@@ -35,12 +35,13 @@
             </td>
           {{end}}
           {{if eq $slug "published"}}
-            <td class="publiclink"><input type="text" readonly value="{{.PublicURL}}" onclick="this.select()" size="48"></td>
+            <td class="publiclink"><span class="copyfield"><input type="text" readonly value="{{.PublicURL}}" onclick="this.select()" size="48">{{template "copybtn" .PublicURL}}</span></td>
             <td>{{if .HasExpiry}}{{if .Expired}}<span class="badge badge-expired">Expired</span> {{end}}{{.ExpiresLabel}}{{else}}Never{{end}}</td>
             <td>
               {{if .PasswordProtected}}
                 {{if .RevealedPassword}}
                   <code>{{.RevealedPassword}}</code>
+                  {{template "copybtn" .RevealedPassword}}
                   <a href="/notebooks?virtual=published">hide</a>
                 {{else if .PasswordAvailable}}
                   <a href="/notebooks?virtual=published&amp;reveal={{.ShareID}}" data-preserve-scroll>reveal</a>

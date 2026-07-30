@@ -298,6 +298,18 @@ td.rowactions button.danger { background: none; color: var(--danger); border-col
 .sharemeta li { padding: 0.15rem 0; }
 .publiclink input[type=text] { width: 100%; max-width: 520px; padding: 0.4rem; }
 
+/* Copy-to-clipboard icon button next to links and revealed passwords. */
+.copyfield { display: inline-flex; align-items: center; gap: 0.35rem; max-width: 100%; }
+.copyfield input[type=text] { flex: 1 1 auto; }
+.copybtn {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0.3rem; line-height: 0; cursor: pointer;
+  background: none; border: 1px solid var(--line); border-radius: 4px;
+  color: var(--muted); vertical-align: middle;
+}
+.copybtn:hover { color: var(--accent); border-color: var(--accent); }
+.copybtn.copied { color: #1f7a3d; border-color: #1f7a3d; }
+
 /* notebooks sharing sections */
 .sharing, .invitations { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .sharing summary, .invitations summary { font-size: 1.1rem; font-weight: 600; color: var(--accent); }
