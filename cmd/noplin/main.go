@@ -7,8 +7,9 @@ import (
 	"os"
 )
 
-// version is stamped at build time via -ldflags "-X main.version=...".
-var version = "0.1.0-dev"
+// version is stamped at build time via -ldflags "-X main.version=..."; this
+// default applies to a plain `go build` with no stamp (from-source runs).
+var version = "v1.0.0"
 
 const usage = `Noplin Server - Joplin-compatible sync server
 
