@@ -310,6 +310,10 @@ func cmdServe(args []string) error {
 			}
 		}
 		twoFA := service.NewTwoFA(st, mgr, issuer)
+		// Seal recoverable publish-link passwords with the server key, reusing
+		// the 2FA cipher. Only the web Shares stores plaintext; the sync API's
+		// Shares never does, so it is deliberately left without a sealer.
+		shares.SetSecretSealer(twoFA)
 
 		// Email delivery reads the runtime SMTP settings on every send (nil
 		// mailer => the handler builds a dynamic settings-backed sender). The

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/serial"
@@ -336,10 +337,24 @@ type virtualRow struct {
 	// shared-with-me extras.
 	OwnerEmail string
 	CanWrite   bool
+	// shared-by-me + published extras. ShareID drives the row's action forms
+	// (suspend/unshare/unpublish); Suspended drives the pause/resume toggle.
+	ShareID   string
+	Suspended bool
 	// shared-by-me extra.
 	RecipientCount int
-	// published extra.
-	PublicURL string
+	// published extras.
+	PublicURL         string
+	HasExpiry         bool
+	ExpiresLabel      string
+	Expired           bool
+	PasswordProtected bool
+	// PasswordAvailable: stored recoverably, so a reveal link is offered.
+	// False for legacy hash-only links (published from a sync client).
+	PasswordAvailable bool
+	// RevealedPassword is non-empty only for the single row the owner is
+	// currently revealing (?reveal=<shareID>); never populated otherwise.
+	RevealedPassword string
 }
 
 // virtualPageData is the main-pane listing for one phantom notebook.
@@ -347,6 +362,9 @@ type virtualPageData struct {
 	Slug  string
 	Title string
 	Rows  []virtualRow
+	// Back is the same-site return target the row action forms post, so the
+	// user lands back on this listing (with the sharing panel marker).
+	Back string
 }
 
 // noteTitle loads a note's title under ownerID's scope. ok=false when the
@@ -367,8 +385,8 @@ func (h *Handler) noteTitle(ctx context.Context, ownerID, jopID string) (title s
 // active page pays for its list (the sidebar shows counts only). Titles are
 // resolved per row via ItemByJopID + ParseDoc — a bounded N+1, same pattern
 // as notesInFolder; rows whose note fails to load are skipped.
-func (h *Handler) virtualPage(ctx context.Context, user *model.User, slug, title string) (*virtualPageData, error) {
-	vp := &virtualPageData{Slug: slug, Title: title}
+func (h *Handler) virtualPage(ctx context.Context, user *model.User, slug, title, revealID string) (*virtualPageData, error) {
+	vp := &virtualPageData{Slug: slug, Title: title, Back: "/notebooks?virtual=" + slug}
 	q := h.st.Read()
 	switch slug {
 	case "shared-with-me":
@@ -404,7 +422,8 @@ func (h *Handler) virtualPage(ctx context.Context, user *model.User, slug, title
 			if recips, err := h.shares.Recipients(ctx, user, s.ID); err == nil {
 				count = len(recips)
 			}
-			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: s.NoteID, Title: noteTitle, RecipientCount: count})
+			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: s.NoteID, Title: noteTitle,
+				ShareID: s.ID, Suspended: s.Suspended, RecipientCount: count})
 		}
 	case "published":
 		shares, err := q.PublishedSharesByOwner(ctx, user.ID)
@@ -417,7 +436,25 @@ func (h *Handler) virtualPage(ctx context.Context, user *model.User, slug, title
 			if !ok {
 				continue
 			}
-			vp.Rows = append(vp.Rows, virtualRow{NoteJopID: s.NoteID, Title: noteTitle, PublicURL: h.publicURL(s.ID)})
+			row := virtualRow{NoteJopID: s.NoteID, Title: noteTitle, ShareID: s.ID,
+				Suspended: s.Suspended, PublicURL: h.publicURL(s.ID),
+				PasswordProtected: s.PasswordHash != "", PasswordAvailable: s.PasswordPlain != ""}
+			if s.ExpiresTime > 0 {
+				row.HasExpiry = true
+				row.ExpiresLabel = time.UnixMilli(s.ExpiresTime).UTC().Format("2006-01-02 15:04 UTC")
+				row.Expired = h.now() > s.ExpiresTime
+			}
+			// Per-row reveal: revealID can only match a share already in this
+			// owner-scoped list, so a forged id for someone else's link finds
+			// no row and reveals nothing.
+			if revealID != "" && s.ID == revealID && s.PasswordPlain != "" {
+				pw, err := h.shares.RevealPassword(s.PasswordPlain)
+				if err != nil {
+					return nil, err
+				}
+				row.RevealedPassword = pw
+			}
+			vp.Rows = append(vp.Rows, row)
 		}
 	}
 	sort.Slice(vp.Rows, func(i, j int) bool {
@@ -439,7 +476,7 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 	// falls through to the plain notebooks page — no error, no leak.
 	if slug := r.URL.Query().Get("virtual"); slug != "" {
 		if title, ok := virtualTitle(slug); ok {
-			vp, err := h.virtualPage(r.Context(), user, slug, title)
+			vp, err := h.virtualPage(r.Context(), user, slug, title, r.URL.Query().Get("reveal"))
 			if err != nil {
 				h.serverError(w, r, err)
 				return
@@ -642,7 +679,12 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 		// is safe — no state changes, the page is no-store, and the global
 		// Referrer-Policy keeps the ?reveal URL out of outbound Referers.
 		if data.Share != nil && r.URL.Query().Get("reveal") == "1" {
-			data.Share.Password = info.NoteShare.PasswordPlain
+			pw, err := h.shares.RevealPassword(info.NoteShare.PasswordPlain)
+			if err != nil {
+				h.serverError(w, r, err)
+				return
+			}
+			data.Share.Password = pw
 			data.ShareOpen = true
 		}
 		if data.Share != nil {

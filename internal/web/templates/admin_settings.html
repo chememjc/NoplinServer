@@ -2,7 +2,7 @@
 <h1>Settings</h1>
 <p class="muted">Server version <code>{{.Data.Version}}</code></p>
 <p class="muted">A stored value overrides the config default. Toggling takes effect within a few seconds, no restart required.</p>
-<table class="grid">
+<table class="grid" id="features">
   <thead><tr><th>Feature</th><th>Effective</th><th>Source</th><th>Change</th></tr></thead>
   <tbody>
   {{range .Data.Features}}
@@ -27,7 +27,7 @@
   </tbody>
 </table>
 
-<h2>Default storage quota</h2>
+<h2 id="quota">Default storage quota</h2>
 <div class="card">
   <p><strong>Current default:</strong> {{.Data.QuotaMB}} MB ({{.Data.QuotaSrc}}) &mdash; 0 means unlimited.</p>
   <form method="post" action="/admin/settings/quota.default_max_total_size">
@@ -44,7 +44,7 @@
   </form>
 </div>
 
-<h2>Note display</h2>
+<h2 id="notes">Note display</h2>
 <div class="card">
   <p><strong>Default note width:</strong> {{.Data.NoteWidth}} px ({{.Data.NoteWidthSrc}})</p>
   <form method="post" action="/admin/settings/notes.max_width_default">
@@ -69,7 +69,7 @@
   </form>
 </div>
 
-<h2>Email (SMTP)</h2>
+<h2 id="smtp">Email (SMTP)</h2>
 <div class="card">
   <p>
     <strong>Status:</strong>
@@ -122,7 +122,7 @@
     it to verify which build is running.</p>
 </div>
 
-<h2>Branding</h2>
+<h2 id="branding">Branding</h2>
 <div class="card">
   <p><strong>App name:</strong> {{.Data.AppName}} ({{.Data.AppNameSrc}})</p>
   <form method="post" action="/admin/settings/branding.app_name">

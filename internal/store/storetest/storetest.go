@@ -841,11 +841,12 @@ func testSharingExtensions(t *testing.T, s store.Store) {
 		pub.PasswordPlain = ""
 		pub.AllowAnonymousEdit = false
 		pub.AllowRecipientPublish = true
+		pub.Suspended = true
 		pub.UpdatedTime = 3
 		return q.UpdateShare(ctx, pub)
 	})
 	if got, _ := s.Read().ShareByID(ctx, pub.ID); got == nil ||
-		got.PasswordPlain != "" || got.AllowAnonymousEdit || !got.AllowRecipientPublish {
+		got.PasswordPlain != "" || got.AllowAnonymousEdit || !got.AllowRecipientPublish || !got.Suspended {
 		t.Fatalf("publish extension update not persisted: %+v", got)
 	}
 

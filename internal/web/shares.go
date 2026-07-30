@@ -85,7 +85,7 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 	// admin and users tear existing links down, not freeze them in place.
 	if !h.featureEnabled("publishing") {
 		h.setFlash(w, "Note publishing is disabled on this server.")
-		http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
+		http.Redirect(w, r, "/notes/"+jopID+"?sharing=1#share", http.StatusSeeOther)
 		return
 	}
 	password := r.PostFormValue("password")
@@ -94,30 +94,30 @@ func (h *Handler) handleNotePublish(w http.ResponseWriter, r *http.Request, user
 		expires = h.now() + d.Milliseconds()
 	}
 	if _, err := h.shares.PublishNote(r.Context(), user, jopID, password, expires, r.PostFormValue("allow_edit") != "", true); err != nil {
-		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
+		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1#share")
 		return
 	}
 	h.audit.Record(r.Context(), user, "", audit.Publish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note published.")
-	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
+	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1#share", http.StatusSeeOther)
 }
 
 func (h *Handler) handleNoteUnpublish(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
 	info, err := h.shares.ShareInfoByJopID(r.Context(), user, jopID)
 	if err != nil {
-		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
+		h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1#share")
 		return
 	}
 	if info.NoteShare != nil {
 		if err := h.shares.DeleteShare(r.Context(), user, info.NoteShare.ID); err != nil {
-			h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1")
+			h.shareError(w, r, err, "/notes/"+jopID+"?sharing=1#share")
 			return
 		}
 	}
 	h.audit.Record(r.Context(), user, "", audit.Unpublish, jopID, "", h.clientIP(r))
 	h.setFlash(w, "Note unpublished.")
-	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1", http.StatusSeeOther)
+	http.Redirect(w, r, "/notes/"+jopID+"?sharing=1#share", http.StatusSeeOther)
 }
 
 func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -151,7 +151,7 @@ func (h *Handler) handleNotebookShare(w http.ResponseWriter, r *http.Request, us
 // Items.Save under the session user, so normal write authorization applies.
 func (h *Handler) handleNoteRestoreBackup(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	back := "/notes/" + jopID + "?sharing=1"
+	back := "/notes/" + jopID + "?sharing=1#share"
 	share, err := h.st.Read().ShareByNote(r.Context(), user.ID, jopID)
 	if err != nil {
 		h.serverError(w, r, err)
@@ -212,6 +212,27 @@ func (h *Handler) handleShareRecipientPublish(w http.ResponseWriter, r *http.Req
 	http.Redirect(w, r, "/notebooks?sharing=1", http.StatusSeeOther)
 }
 
+// handleShareSuspend (POST /shares/{shareID}/suspend) pauses or resumes a
+// note-user share (type 100) or publish link (type 1) without deleting it.
+// The `suspend` field is "1" to pause, anything else to resume; authorization
+// and type restrictions live in Shares.SetSuspended.
+func (h *Handler) handleShareSuspend(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	shareID := r.PathValue("shareID")
+	back := safeBack(r.PostFormValue("back"), "/notebooks?sharing=1")
+	suspend := r.PostFormValue("suspend") == "1"
+	if err := h.shares.SetSuspended(r.Context(), user, shareID, suspend); err != nil {
+		h.shareError(w, r, err, back)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.ShareSuspend, shareID, "suspended="+boolStr(suspend), h.clientIP(r))
+	if suspend {
+		h.setFlash(w, "Sharing paused. Recipients lose access until you resume it.")
+	} else {
+		h.setFlash(w, "Sharing resumed.")
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+
 // folderMasterKeyID best-effort reads a root folder item's master_key_id prop
 // for a web-initiated share, so E2EE folders shared from the browser carry
 // their key id like client-created shares do. Encrypted folders' props tail
@@ -236,10 +257,7 @@ func (h *Handler) handleShareUnshare(w http.ResponseWriter, r *http.Request, use
 	// The note page reuses this route to tear down publish links (including
 	// recipient-created ones the note's owner may delete); `back` returns
 	// there. Same-site absolute paths only (open-redirect guard).
-	back := r.PostFormValue("back")
-	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
-		back = "/notebooks?sharing=1"
-	}
+	back := safeBack(r.PostFormValue("back"), "/notebooks?sharing=1")
 	if err := h.shares.DeleteShare(r.Context(), user, shareID); err != nil {
 		h.shareError(w, r, err, back)
 		return
@@ -327,16 +345,13 @@ func (h *Handler) handleShareUserReject(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	// Note-share recipients leave from the note page; `back` returns there
 	// (same-site absolute paths only — open-redirect guard).
-	back := r.PostFormValue("back")
-	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
-		back = "/notebooks?sharing=1"
-	}
+	back := safeBack(r.PostFormValue("back"), "/notebooks?sharing=1")
 	if err := h.shares.Leave(r.Context(), user, r.PathValue("id")); err != nil {
 		h.shareError(w, r, err, back)
 		return
 	}
 	h.setFlash(w, "You left the share.")
-	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 // handleNoteShareUser (POST /notes/{jopID}/share_user) shares a single note
@@ -345,7 +360,7 @@ func (h *Handler) handleShareUserLeave(w http.ResponseWriter, r *http.Request, u
 // throttled per inviter like folder invites (same account-oracle reasoning).
 func (h *Handler) handleNoteShareUser(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	back := "/notes/" + jopID + "?sharing=1"
+	back := "/notes/" + jopID + "?sharing=1#share"
 	if !h.featureEnabled("folder_sharing") {
 		h.setFlash(w, "Sharing is disabled on this server.")
 		http.Redirect(w, r, back, http.StatusSeeOther)
@@ -412,10 +427,7 @@ func (h *Handler) handleShareUserAccess(w http.ResponseWriter, r *http.Request, 
 	canWrite := r.PostFormValue("can_write") != ""
 	// Only same-site absolute paths may be redirect targets ("//host" and
 	// absolute URLs would be open redirects).
-	back := r.PostFormValue("back")
-	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
-		back = "/notebooks?sharing=1"
-	}
+	back := safeBack(r.PostFormValue("back"), "/notebooks?sharing=1")
 	if err := h.shares.SetRecipientCanWrite(r.Context(), user, id, canWrite); err != nil {
 		h.shareError(w, r, err, back)
 		return
@@ -428,10 +440,7 @@ func (h *Handler) handleShareUserAccess(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	// The note page's person-sharing table reuses this route; `back` returns
 	// there (same-site absolute paths only — open-redirect guard).
-	back := r.PostFormValue("back")
-	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
-		back = "/notebooks?sharing=1"
-	}
+	back := safeBack(r.PostFormValue("back"), "/notebooks?sharing=1")
 	// Identify note-user-share removals for the audit trail before the row
 	// disappears (the route also serves folder-share recipient removal,
 	// which keeps its historical no-audit behavior).
@@ -455,6 +464,27 @@ func (h *Handler) handleShareUserRemove(w http.ResponseWriter, r *http.Request, 
 
 // shareError maps a Shares service error to a user-facing status. Known
 // domain errors flash a message and redirect back; anything else is a 500.
+// safeBack validates a caller-supplied post-action redirect target. It admits
+// only same-site absolute paths, rejecting: anything not starting with "/";
+// protocol-relative "//host" and the "/\host" backslash variant some browsers
+// normalize into it; and any control character (CR/LF header-injection into
+// Location). Anything else falls back to def. This is the single open-redirect
+// chokepoint for every share/publish action that honors a `back` field.
+func safeBack(raw, def string) string {
+	if len(raw) < 1 || raw[0] != '/' {
+		return def
+	}
+	if len(raw) >= 2 && (raw[1] == '/' || raw[1] == '\\') {
+		return def
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return def
+		}
+	}
+	return raw
+}
+
 func (h *Handler) shareError(w http.ResponseWriter, r *http.Request, err error, back string) {
 	switch {
 	case errors.Is(err, service.ErrUnknownRecipient):

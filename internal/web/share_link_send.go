@@ -29,7 +29,7 @@ const auditDetailMax = 200
 // unpublished notes are indistinguishable (both 404).
 func (h *Handler) handleNoteSendLink(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
 	jopID := r.PathValue("jopID")
-	back := "/notes/" + jopID + "?sharing=1"
+	back := "/notes/" + jopID + "?sharing=1#share"
 	flashBack := func(msg string) {
 		h.setFlash(w, msg)
 		http.Redirect(w, r, back, http.StatusSeeOther)
@@ -45,6 +45,12 @@ func (h *Handler) handleNoteSendLink(w http.ResponseWriter, r *http.Request, use
 	}
 	if share == nil {
 		h.notFound(w, r, "Note not found.")
+		return
+	}
+	// This lookup is owner-scoped and so bypasses the public chokepoint;
+	// refuse to email a link that would 404 for the recipient.
+	if share.Suspended {
+		flashBack("This link is paused. Resume it before emailing.")
 		return
 	}
 
@@ -84,10 +90,16 @@ func (h *Handler) handleNoteSendLink(w http.ResponseWriter, r *http.Request, use
 	}
 
 	// A legacy hash-only link (protected before recoverable storage existed)
-	// has no password to include, whatever the checkbox says.
+	// has no password to include, whatever the checkbox says. Stored values
+	// are sealed at rest, so decode through the service helper.
 	password := ""
 	if r.PostFormValue("include_password") != "" && share.PasswordPlain != "" {
-		password = share.PasswordPlain
+		pw, err := h.shares.RevealPassword(share.PasswordPlain)
+		if err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+		password = pw
 	}
 
 	// Note title, best-effort: the email falls back to "a note" when the item

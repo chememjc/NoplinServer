@@ -12,6 +12,57 @@
     });
   });
 
+  // Scroll + focus restoration across PRG round-trips. State-changing POSTs
+  // answer with a 303 back to the same page, which loads scrolled to the top;
+  // remember where the user was and put them back. Keyed by pathname only —
+  // per-click query params (?reveal=..., ?virtual=...) must share one entry.
+  // sessionStorage can throw (privacy modes, quota); persistence is
+  // best-effort and failure just means today's scroll-to-top behaviour.
+  var SCROLL_KEY = "noplin.scroll." + location.pathname;
+  var saveScroll = function () {
+    try {
+      var focusId = "";
+      var ae = document.activeElement;
+      if (ae && ae.id && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(ae.tagName)) {
+        focusId = ae.id;
+      }
+      window.sessionStorage.setItem(
+        SCROLL_KEY,
+        JSON.stringify({ y: window.scrollY, focusId: focusId, t: Date.now() })
+      );
+    } catch (err) { /* best-effort */ }
+  };
+  // Document-level listener in the bubble phase: it runs after the per-form
+  // data-confirm handlers above, so a cancelled confirm never saves a
+  // position that would then be restored on an unrelated later visit.
+  document.addEventListener("submit", function (e) {
+    var form = e.target;
+    if (e.defaultPrevented || !form || String(form.method).toLowerCase() !== "post") return;
+    saveScroll();
+  });
+  // GET links that re-render the page in place (e.g. "reveal password" on the
+  // published-notes table) opt in with data-preserve-scroll.
+  document.querySelectorAll("[data-preserve-scroll]").forEach(function (el) {
+    el.addEventListener("click", saveScroll);
+  });
+  // Restore (one-shot, and only if recent so a stale entry never yanks a
+  // genuinely fresh visit). A saved position wins over any #fragment: the
+  // user is returning to where they were, not following a fresh anchor.
+  try {
+    var savedRaw = window.sessionStorage.getItem(SCROLL_KEY);
+    if (savedRaw) {
+      window.sessionStorage.removeItem(SCROLL_KEY);
+      var saved = JSON.parse(savedRaw);
+      if (saved && typeof saved.y === "number" && Date.now() - saved.t < 5 * 60 * 1000) {
+        if (saved.focusId) {
+          var focusEl = document.getElementById(saved.focusId);
+          if (focusEl && focusEl.focus) focusEl.focus({ preventScroll: true });
+        }
+        window.scrollTo(0, saved.y);
+      }
+    }
+  } catch (err) { /* best-effort */ }
+
   // Upgrade the note body textarea to the live-preview editor when the
   // vendored bundle is present (see vendor/noplin-editor/BUILD.md). Falls
   // back to a plain, fully functional textarea otherwise — the form never

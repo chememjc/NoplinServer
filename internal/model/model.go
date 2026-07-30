@@ -215,8 +215,13 @@ type Share struct {
 	// AllowAnonymousEdit (type 1) lets anyone holding the link edit the note
 	// body through the public page.
 	AllowAnonymousEdit bool
-	CreatedTime        int64
-	UpdatedTime        int64
+	// Suspended pauses the share without tearing it down: recipients and
+	// public visitors are denied as if the share did not exist, but every
+	// setting and invitation survives for a later resume. Enforced at read
+	// time in the access-resolution paths.
+	Suspended   bool
+	CreatedTime int64
+	UpdatedTime int64
 }
 
 // ShareEditBackup is the per-publish-share undo slot for anonymous edits: the

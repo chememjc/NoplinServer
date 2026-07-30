@@ -11,14 +11,14 @@ import (
 
 const shareCols = `id, owner_id, item_id, type, folder_id, note_id, master_key_id, is_recursive,
 	password_hash, expires_time, password_plain, allow_recipient_publish, allow_anonymous_edit,
-	created_time, updated_time`
+	suspended, created_time, updated_time`
 
 func scanShare(row interface{ Scan(...any) error }) (*model.Share, error) {
 	var s model.Share
 	err := row.Scan(&s.ID, &s.OwnerID, &s.ItemID, &s.Type, &s.FolderID, &s.NoteID,
 		&s.MasterKeyID, &s.Recursive, &s.PasswordHash, &s.ExpiresTime,
 		&s.PasswordPlain, &s.AllowRecipientPublish, &s.AllowAnonymousEdit,
-		&s.CreatedTime, &s.UpdatedTime)
+		&s.Suspended, &s.CreatedTime, &s.UpdatedTime)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -30,20 +30,20 @@ func scanShare(row interface{ Scan(...any) error }) (*model.Share, error) {
 
 func (q *queries) CreateShare(ctx context.Context, s *model.Share) error {
 	_, err := q.exec(ctx,
-		`INSERT INTO shares (`+shareCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO shares (`+shareCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		s.ID, s.OwnerID, s.ItemID, s.Type, s.FolderID, s.NoteID, s.MasterKeyID, s.Recursive,
 		s.PasswordHash, s.ExpiresTime, s.PasswordPlain, s.AllowRecipientPublish, s.AllowAnonymousEdit,
-		s.CreatedTime, s.UpdatedTime)
+		s.Suspended, s.CreatedTime, s.UpdatedTime)
 	return q.mapErr(err)
 }
 
 func (q *queries) UpdateShare(ctx context.Context, s *model.Share) error {
 	_, err := q.exec(ctx,
 		`UPDATE shares SET master_key_id=?, is_recursive=?, password_hash=?, expires_time=?,
-		 password_plain=?, allow_recipient_publish=?, allow_anonymous_edit=?, updated_time=?
+		 password_plain=?, allow_recipient_publish=?, allow_anonymous_edit=?, suspended=?, updated_time=?
 		 WHERE id=?`,
 		s.MasterKeyID, s.Recursive, s.PasswordHash, s.ExpiresTime,
-		s.PasswordPlain, s.AllowRecipientPublish, s.AllowAnonymousEdit, s.UpdatedTime, s.ID)
+		s.PasswordPlain, s.AllowRecipientPublish, s.AllowAnonymousEdit, s.Suspended, s.UpdatedTime, s.ID)
 	return err
 }
 
@@ -158,15 +158,15 @@ func (q *queries) NoteShareForViewer(ctx context.Context, viewerID, noteJopID st
 		`SELECT `+prefixedShareCols("s")+`, su.id, su.share_id, su.user_id, su.status,
 		        su.master_key, su.can_write, su.created_time, su.updated_time
 		 FROM share_users su JOIN shares s ON s.id = su.share_id
-		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.note_id = ?
+		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.note_id = ? AND s.suspended = ?
 		 ORDER BY s.created_time, s.id LIMIT 1`,
-		viewerID, model.ShareAccepted, model.ShareNoteUser, noteJopID)
+		viewerID, model.ShareAccepted, model.ShareNoteUser, noteJopID, false)
 	var s model.Share
 	var su model.ShareUser
 	err := row.Scan(&s.ID, &s.OwnerID, &s.ItemID, &s.Type, &s.FolderID, &s.NoteID,
 		&s.MasterKeyID, &s.Recursive, &s.PasswordHash, &s.ExpiresTime,
 		&s.PasswordPlain, &s.AllowRecipientPublish, &s.AllowAnonymousEdit,
-		&s.CreatedTime, &s.UpdatedTime,
+		&s.Suspended, &s.CreatedTime, &s.UpdatedTime,
 		&su.ID, &su.ShareID, &su.UserID, &su.Status, &su.MasterKey, &su.CanWrite,
 		&su.CreatedTime, &su.UpdatedTime)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -188,9 +188,9 @@ func (q *queries) NoteUserSharesForViewer(ctx context.Context, viewerID string) 
 		 FROM share_users su
 		 JOIN shares s ON s.id = su.share_id
 		 JOIN items i  ON i.id = s.item_id
-		 WHERE su.user_id = ? AND su.status = ? AND s.type = ?
+		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.suspended = ?
 		 ORDER BY s.created_time`,
-		viewerID, model.ShareAccepted, model.ShareNoteUser)
+		viewerID, model.ShareAccepted, model.ShareNoteUser, false)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +202,7 @@ func (q *queries) NoteUserSharesForViewer(ctx context.Context, viewerID string) 
 		if err := rows.Scan(&s.ID, &s.OwnerID, &s.ItemID, &s.Type, &s.FolderID, &s.NoteID,
 			&s.MasterKeyID, &s.Recursive, &s.PasswordHash, &s.ExpiresTime,
 			&s.PasswordPlain, &s.AllowRecipientPublish, &s.AllowAnonymousEdit,
-			&s.CreatedTime, &s.UpdatedTime, &g.CanWrite); err != nil {
+			&s.Suspended, &s.CreatedTime, &s.UpdatedTime, &g.CanWrite); err != nil {
 			return nil, err
 		}
 		out = append(out, g)
@@ -244,12 +244,14 @@ func (q *queries) countShares(ctx context.Context, query string, args ...any) (i
 
 // CountNoteSharesToViewer counts live notes shared TO the viewer (type 100).
 func (q *queries) CountNoteSharesToViewer(ctx context.Context, viewerID string) (int64, error) {
+	// A suspended share is invisible to its recipient, so it must not inflate
+	// the "Shared with me" badge either.
 	return q.countShares(ctx,
 		`SELECT COUNT(*) FROM share_users su
 		 JOIN shares s ON s.id = su.share_id
 		 JOIN items i  ON i.id = s.item_id
-		 WHERE su.user_id = ? AND su.status = ? AND s.type = ?`,
-		viewerID, model.ShareAccepted, model.ShareNoteUser)
+		 WHERE su.user_id = ? AND su.status = ? AND s.type = ? AND s.suspended = ?`,
+		viewerID, model.ShareAccepted, model.ShareNoteUser, false)
 }
 
 // CountNoteSharesByOwner counts the owner's live note-user shares (type 100).

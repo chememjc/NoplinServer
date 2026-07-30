@@ -42,9 +42,10 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
 - **Sharing & publishing.** Share a notebook with another user (read-write or
   server-enforced read-only, changeable afterwards), share a single note
   person-to-person (web-only), or publish a note to a public link with an
-  optional (owner-revealable) password and expiry — optionally letting folder
-  recipients publish, or letting anyone with the link edit the note. Email a
-  public link to a list of addresses. See [Sharing &
+  optional (owner-revealable, sealed-at-rest) password and expiry — optionally
+  letting folder recipients publish, or letting anyone with the link edit the
+  note. Pause and later resume any share without deleting it or losing its
+  settings. Email a public link to a list of addresses. See [Sharing &
   publishing](#sharing--publishing).
 - **Configurable reading width.** An admin sets a default maximum note text
   width and may let each user override it. See [Admin dashboard](#admin-dashboard).
@@ -827,7 +828,10 @@ The sidebar surfaces sharing state through up to three **phantom notebooks**,
 each shown only when it has something in it: **Shared with me** (notes others
 shared with you), **Shared with others** (your notes you've shared with
 someone), and **Published notes** (your notes with a public link). They are
-web-UI views, not real notebooks, and never sync.
+web-UI views, not real notebooks, and never sync. The **Shared with others**
+and **Published notes** views are now interactive tables with inline per-row
+controls (see below); finer-grained controls — adding or removing people and
+changing a recipient's access level — still live on the note's own page.
 
 ### Publishing a note
 
@@ -839,13 +843,22 @@ Any note can be published to a public, unauthenticated link:
    Noplin account is required to view it.
 3. **Unpublish** at any time to take the link down immediately.
 
-A publish password set **from the web UI** is stored **recoverably** so you
-can reveal it later from the note's sharing panel (owner-only) — which also
-means anyone with database access could read it, so the form warns you not to
-reuse a password you use anywhere else. A password set by a Joplin client over
-the sync API is kept only as a bcrypt hash (never recoverable), and links
-protected before this feature existed likewise have nothing to reveal until
-you set a new password from the web UI.
+The sidebar's **Published notes** view lists every published link with, per
+row: the public URL, a **Valid until** column (the expiry, or *Never* /
+*Expired*), the password state — a click-to-**reveal** link when a recoverable
+password exists, or *set (not recorded)* for a link published from a sync
+client (which never stored a recoverable password) — and an **Unpublish**
+button.
+
+A publish password set **from the web UI** is stored **sealed with the server
+key** (AES-GCM, `enc:`-prefixed — the same at-rest sealing that protects the
+SMTP password), so you can still reveal it later from the note's sharing panel
+(owner-only) but it is never held as at-rest cleartext. Any legacy row written
+before sealing existed is read transparently and re-sealed on the next publish.
+A password set by a Joplin client over the sync API is kept only as a bcrypt
+hash (never recoverable — the sync path never stores the plaintext at all), and
+links protected that way (or before this feature existed) have nothing to
+reveal until you set a new password from the web UI.
 
 With SMTP configured, the panel can also **email the link** to a
 comma-separated list of addresses (up to 10 per send, validated, per-user
@@ -887,6 +900,25 @@ end-to-end encrypted and cannot be displayed here" for as long as the note
 stays encrypted. There's no stale rendered snapshot anywhere: a note that
 later gets encrypted (or decrypted) simply reflects that on the very next
 view of the public link.
+
+### Pausing (suspending) a share
+
+Any share you own can be **paused** without deleting it, and later
+**resumed** — a self-service, owner-only control. While paused, a share is
+denied at read time exactly as if it did not exist, but all of its settings
+and recipients survive for when you resume it:
+
+- A paused **person-to-person** note share disappears from the recipient's
+  **Shared with me** sidebar and can no longer be opened by them.
+- A paused **publish link** 404s for public visitors just like an unpublished
+  one — the password, expiry, and anonymous-edit opt-in are all retained.
+
+Enforcement is entirely server-side at read time, so it applies uniformly to
+the public page, the unlock/resource routes, and the recipient's note view.
+In the **Shared with others** table each row has **Pause** / **Resume** and
+**Delete** buttons; publish links are paused server-side too, but the
+**Published notes** table's primary action is **Unpublish** (re-publishing a
+note clears any pause).
 
 ## Browser E2EE
 

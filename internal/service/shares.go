@@ -19,6 +19,20 @@ const shareGrantChunk = 100
 // bcryptCost is the work factor for publish-link password hashes.
 const bcryptCost = 12
 
+// secretSealPrefix marks a publish-link password stored sealed with the server
+// key (AES-GCM via the injected SecretSealer). A value without the prefix is a
+// legacy cleartext row written before sealing existed; the empty string is no
+// password.
+const secretSealPrefix = "enc:"
+
+// SecretSealer seals and unseals a short secret with the server key. It is
+// satisfied by *service.TwoFA (EncryptSecret/DecryptSecret), reused here so a
+// publish-link password is not stored as recoverable cleartext at rest.
+type SecretSealer interface {
+	EncryptSecret(plaintext string) (string, error)
+	DecryptSecret(ciphertext string) (string, error)
+}
+
 // Shares is the sharing/publishing control plane: it creates folder shares and
 // note-publish links, manages recipients, and grants/revokes the user_items
 // access rows those operations imply (the reconciler handles the rest as items
@@ -28,10 +42,47 @@ type Shares struct {
 	now          func() int64
 	items        *Items
 	notifyInvite func(shareID, recipientEmail, inviterEmail string)
+	sealer       SecretSealer
 }
 
 func NewShares(st store.Store) *Shares {
 	return &Shares{st: st, now: func() int64 { return time.Now().UnixMilli() }}
+}
+
+// SetSecretSealer wires the server-key cipher used to seal recoverable
+// publish-link passwords at rest. Wire it only on the web-facing Shares (the
+// sync API never stores plaintext), so a nil sealer means "store as-is".
+func (s *Shares) SetSecretSealer(c SecretSealer) { s.sealer = c }
+
+// sealSecret encodes a recoverable password for storage: sealed with the
+// "enc:" prefix when a sealer is wired, else left as-is (legacy behavior).
+func (s *Shares) sealSecret(plain string) (string, error) {
+	if plain == "" || s.sealer == nil {
+		return plain, nil
+	}
+	enc, err := s.sealer.EncryptSecret(plain)
+	if err != nil {
+		return "", err
+	}
+	return secretSealPrefix + enc, nil
+}
+
+// RevealPassword decodes a stored publish-link password for owner display:
+// "" stays empty, an "enc:" value is unsealed, and any other value is treated
+// as a legacy cleartext row. A decrypt failure (e.g. the server key changed)
+// surfaces as an error rather than leaking ciphertext.
+func (s *Shares) RevealPassword(stored string) (string, error) {
+	switch {
+	case stored == "":
+		return "", nil
+	case len(stored) >= len(secretSealPrefix) && stored[:len(secretSealPrefix)] == secretSealPrefix:
+		if s.sealer == nil {
+			return "", fmt.Errorf("cannot reveal sealed password: no server key configured")
+		}
+		return s.sealer.DecryptSecret(stored[len(secretSealPrefix):])
+	default:
+		return stored, nil
+	}
 }
 
 // SetItems wires the Items service so share create/delete can stamp/unstamp
@@ -174,7 +225,11 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 	}
 	plain := ""
 	if storePlaintext {
-		plain = password
+		sealed, err := s.sealSecret(password)
+		if err != nil {
+			return nil, err
+		}
+		plain = sealed
 	}
 	var out *model.Share
 	err := s.st.WriteTx(ctx, func(q store.Q) error {
@@ -251,6 +306,9 @@ func (s *Shares) PublishNote(ctx context.Context, owner *model.User, noteJopID, 
 			existing.PasswordPlain = plain
 			existing.ExpiresTime = expiresTime
 			existing.AllowAnonymousEdit = allowAnonymousEdit
+			// Publishing is an explicit "make this live" action, so it clears
+			// any prior suspension rather than silently keeping the link dark.
+			existing.Suspended = false
 			existing.UpdatedTime = now
 			if err := q.UpdateShare(ctx, existing); err != nil {
 				return err
@@ -729,6 +787,41 @@ func (s *Shares) SetAllowRecipientPublish(ctx context.Context, owner *model.User
 	})
 }
 
+// SetSuspended pauses or resumes a share. Suspension is a read-time gate —
+// recipients (type 100) and public visitors (type 1) are denied as if the
+// share did not exist — so no membership or item rows are touched and resume
+// is instant. Folder shares are excluded: their access materializes into
+// synced user_items rows, which a read-time flag would not revoke.
+func (s *Shares) SetSuspended(ctx context.Context, owner *model.User, shareID string, suspended bool) error {
+	return s.st.WriteTx(ctx, func(q store.Q) error {
+		share, err := q.ShareByID(ctx, shareID)
+		if err != nil {
+			return err
+		}
+		if share == nil {
+			return fmt.Errorf("%w: share %q", ErrNotFound, shareID)
+		}
+		// Suspend is a self-service control on your OWN share: only the share's
+		// owner may pause/resume it. A note owner wanting to halt a
+		// recipient-created publish link uses the durable controls instead
+		// (DeleteShare, or revoking allow_recipient_publish) — a pause there
+		// would not be durable, since the recipient could re-publish to clear
+		// it. Keeping this owner-only removes that confusing, non-durable case.
+		if share.OwnerID != owner.ID {
+			return fmt.Errorf("%w: not the share owner", ErrForbidden)
+		}
+		if share.Type != model.ShareNoteUser && share.Type != model.ShareNote {
+			return fmt.Errorf("%w: only note shares and publish links can be suspended", ErrShareNotAllowed)
+		}
+		if share.Suspended == suspended {
+			return nil // idempotent: no write, no updated_time churn
+		}
+		share.Suspended = suspended
+		share.UpdatedTime = s.now()
+		return q.UpdateShare(ctx, share)
+	})
+}
+
 // revokeUserFromShare removes every user_items row linking userID to an item in
 // shareID and records a delete change for each. It does not touch the
 // membership row (callers decide whether to delete it).
@@ -1087,13 +1180,17 @@ func (s *Shares) NoteUserShare(ctx context.Context, owner *model.User, noteJopID
 }
 
 // PublicNoteShare returns a published (type-1) note share by id for the public
-// endpoint. Folder shares and unknown ids return (nil, nil).
+// endpoint. Folder shares, unknown ids, and suspended links return (nil, nil).
+// This is the single chokepoint for every anonymous type-1 entry point (public
+// page, unlock, resource, anonymous edit, and the no-session API GET), so the
+// suspend gate here covers all of them at once — a paused link is
+// indistinguishable from a non-existent one to a visitor.
 func (s *Shares) PublicNoteShare(ctx context.Context, shareID string) (*model.Share, error) {
 	share, err := s.st.Read().ShareByID(ctx, shareID)
 	if err != nil {
 		return nil, err
 	}
-	if share == nil || share.Type != model.ShareNote {
+	if share == nil || share.Type != model.ShareNote || share.Suspended {
 		return nil, nil
 	}
 	return share, nil

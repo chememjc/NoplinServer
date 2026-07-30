@@ -110,6 +110,7 @@ func newTestEnvWith(t *testing.T, tweak func(*config.Config)) *testEnv {
 	shares := service.NewShares(st)
 	shares.SetItems(items) // server-side share stamping, as production wires it
 	twoFA := newTestTwoFA(t, st)
+	shares.SetSecretSealer(twoFA) // seal publish-link passwords, as production wires it
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	set := settings.NewService(st)
 	aud := audit.New(st, log)

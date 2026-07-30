@@ -73,7 +73,7 @@
   {{end}}
 
   {{if not .Data.SharedView}}
-  <details class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
+  <details id="share" class="sharepanel"{{if .Data.ShareOpen}} open{{end}}>
     <summary>Sharing{{if .Data.Share}} <span class="badge badge-pub">🌐 published</span>{{end}}</summary>
     {{if .Data.Share}}
       <p>This note is <strong>published</strong>. Anyone with the link can {{if .Data.Share.AllowAnonymousEdit}}<strong>view and edit</strong>{{else}}view{{end}} it{{if .Data.Share.PasswordProtected}} after entering the password{{end}}.</p>

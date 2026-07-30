@@ -2,12 +2,12 @@
 <h1>Account</h1>
 <p class="muted">{{.User.Email}}</p>
 
-<section class="card">
+<section class="card" id="password">
   <h2>Password</h2>
   <p><a href="/account/password">Change password</a></p>
 </section>
 
-<section class="card">
+<section class="card" id="twofa">
   <h2>Two-factor authentication</h2>
 
   {{if not .Data.TwoFAAvailable}}
@@ -58,7 +58,7 @@
 </section>
 
 {{if .Data.NoteWidthSection}}
-<section class="card">
+<section class="card" id="notewidth">
   <h2>Note display</h2>
   <p class="muted">Notes are laid out at a maximum text width of {{.Data.SystemNoteWidth}} px (the server default). You can choose your own width instead.</p>
   <form class="stack narrow" method="post" action="/account/note_width">
@@ -73,7 +73,7 @@
 {{end}}
 
 {{if .Data.BackupsAvailable}}
-<section class="card">
+<section class="card" id="backups">
   <h2>Server backups</h2>
   <p>Last backup: {{if .Data.LastBackup}}{{.Data.LastBackup}}{{else}}no backup has completed yet{{end}}</p>
   {{if .Data.BackupEnabled}}

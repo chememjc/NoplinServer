@@ -261,6 +261,11 @@ table.grid th, table.grid td {
 }
 .rowactions { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
 .rowactions input[type=password] { width: 150px; }
+/* Inline action forms in the shared/published table rows: tighter gap than
+   the share-panel rowactions, and a subtle (outline) destructive button so a
+   row of Delete/Unpublish buttons doesn't shout in solid red. */
+td.rowactions { gap: 0.5rem; }
+td.rowactions button.danger { background: none; color: var(--danger); border-color: var(--danger); }
 
 .editwrap { max-width: 100%; }
 
@@ -278,6 +283,8 @@ table.grid th, table.grid td {
 }
 .badge-pub { background: #e7f0ff; color: #1c4fb0; border-color: #b9d2ff; }
 .badge-shared { background: #eaf7ee; color: #1f7a3d; border-color: #bfe6cb; }
+.badge-paused { background: #fdf4e3; color: #8a5a12; border-color: #f0dcae; }
+.badge-expired { background: #fdeaea; color: #a12b2b; border-color: #f0bcbc; }
 .notehead .badge { align-self: center; }
 
 /* sharing panel (note view) */

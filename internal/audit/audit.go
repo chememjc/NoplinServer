@@ -34,6 +34,9 @@ const (
 	// ShareRecipientPublish records the owner toggling whether accepted
 	// recipients may publish notes inside a folder share.
 	ShareRecipientPublish = "share.recipient_publish"
+	// ShareSuspend records an owner pausing or resuming a share without
+	// deleting it (detail carries suspended=true|false).
+	ShareSuspend = "share.suspend"
 	// ShareNoteUserAdd/Remove record web-only single-note sharing (type 100).
 	ShareNoteUserAdd    = "share.note_user.invite"
 	ShareNoteUserRemove = "share.note_user.remove"

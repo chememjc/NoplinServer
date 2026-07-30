@@ -154,7 +154,7 @@ Everything in this section lives under `internal/api` (HTTP surface) and
 | DELETE | `/api/locks/{name}` | `handleLockRelease` | session | Release lock `<type>_<clientType>_<clientId>` |
 | POST | `/api/shares` | `handleShareCreate` | session | Create a folder share (`folder_id` + optional `master_key_id`) or publish a note (`note_id` + optional `password`/`expires_time`) |
 | GET | `/api/shares` | `handleSharesList` | session | The caller's own owned shares |
-| GET | `/api/shares/{id}` | `handleShareGet` | **none** | Published-note metadata only; folder shares 404 regardless of ownership |
+| GET | `/api/shares/{id}` | `handleShareGet` | **none** | Published-note metadata only; folder shares and suspended (paused) links 404 regardless of ownership |
 | DELETE | `/api/shares/{id}` | `handleShareDelete` | session | Unshare / unpublish (owner only) |
 | POST | `/api/shares/{id}/users` | `handleShareUserAdd` | session | Invite a recipient by email (folder shares only) |
 | GET | `/api/shares/{id}/users` | `handleShareRecipientsList` | session | List a share's recipients (owner only) |
@@ -388,12 +388,13 @@ Round-3 migration, `0005_item_parent_index.sql` (an index on
 `items.jop_parent_id` backing the scoped-export subtree walk, §11.6),
 `0006_totp_replay.sql` (the `users.last_totp_step` replay guard),
 `0007_branding.sql` (§3.16), `0008_branding_gallery.sql` (the multi-slot
-branding blobs, §17), and the July-2026 sharing-batch migration
+branding blobs, §17), the July-2026 sharing-batch migration
 `0009_sharing_and_account_policy.sql` (the `users.must_change_password` /
 `users.max_note_width` columns, the `shares.password_plain` /
 `allow_recipient_publish` / `allow_anonymous_edit` columns, and the new
-`share_edit_backups` table — see §18) — each present, in parallel, under all
-three dialect directories (§8.2). Go structs in `internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
+`share_edit_backups` table — see §18), and its follow-on
+`0010_share_suspend.sql` (the `shares.suspended` pause flag — see §18.7) —
+each present, in parallel, under all three dialect directories (§8.2). Go structs in `internal/model/model.go`. All `*_time` columns are **unix milliseconds** on
 every backend (stored as `INTEGER` on SQLite, `BIGINT` on Postgres/MySQL —
 never a native timestamp type, so the Go code always scans `int64`; see §8.4).
 
@@ -513,11 +514,16 @@ though Noplin needn't match it byte-for-byte since sharing wasn't part of
 Round 1's frozen wire surface), `folder_id`, `note_id`, `master_key_id`,
 `recursive`, `password_hash` (bcrypt, `""` = no password — publish links
 only), `expires_time` (unix-ms, `0` = never — publish links only),
-`password_plain` (`0009`; the publish password stored recoverably for the
-web owner's later reveal — set only on web publishes, empty otherwise; §18.5),
-`allow_recipient_publish` (`0009`; folder-share opt-in, §18.2),
-`allow_anonymous_edit` (`0009`; publish-link opt-in, §18.3),
-`created_time`, `updated_time`. `master_key_id` is the id of the E2EE master
+`password_plain` (`0009`; the publish password kept for the web owner's later
+reveal — set only on web publishes, empty otherwise — **sealed at rest with
+the server key** (`enc:` prefix, AES-GCM via the injected `SecretSealer`, the
+same mechanism used for the SMTP password), so it is never stored as at-rest
+cleartext; legacy cleartext rows are read transparently and re-sealed on the
+next publish; §18.5), `allow_recipient_publish` (`0009`; folder-share opt-in,
+§18.2), `allow_anonymous_edit` (`0009`; publish-link opt-in, §18.3),
+`suspended` (`0010`; owner-set pause flag, default `0`/active — a suspended
+type-1 or type-100 share is denied at read time as if it did not exist,
+§18.7), `created_time`, `updated_time`. `master_key_id` is the id of the E2EE master
 key protecting a shared *encrypted* folder (empty for unencrypted folders); it
 is set when the folder share is created (`POST /api/shares` carries it, and the
 web share button reads it from the folder's props tail) and is what tells the
@@ -1832,6 +1838,7 @@ RemoveShareUser(ctx, requester, shareUserID string) error
 SetRecipientMasterKey(ctx, owner, shareUserID, masterKey string) error
 SetRecipientCanWrite(ctx, owner, shareUserID string, canWrite bool) error       // change a recipient's read/write access
 SetAllowRecipientPublish(ctx, owner, shareID string, allow bool) error          // folder-share opt-in for recipient publishing
+SetSuspended(ctx, owner, shareID string, suspended bool) error                  // owner-only pause/resume; note + publish shares only (§18.7)
 SharesFor(ctx, owner) ([]model.Share, error)                                    // owned shares, type-100 filtered out (sync wire)
 Recipients(ctx, owner, shareID) ([]ShareUserView, error)                        // type-agnostic (web UI)
 FolderRecipients(ctx, owner, shareID) ([]ShareUserView, error)                  // folder-only (sync wire)
@@ -1871,9 +1878,12 @@ reconciler's next pass to see existing content; only *future* additions to
 the folder rely on the reconciler (§9.3). `Leave`/`RemoveShareUser` both
 revoke access the same way; `RemoveShareUser` authorizes either the invitee
 (self-removal) or the share owner (kicking a recipient). `PublicNoteShare`
-never distinguishes "folder share" from "doesn't exist" in its response,
-so an unauthenticated caller can't use it to probe for a folder share's
-existence.
+never distinguishes "folder share" from "doesn't exist" (nor "suspended" from
+"doesn't exist") in its response, so an unauthenticated caller can't use it to
+probe for a folder share's existence or tell a paused link from an absent one.
+It is the single chokepoint for every anonymous type-1 entry point (public
+page, unlock, resource, anonymous edit, and the no-session API GET), so its
+suspend gate covers all of them at once (§18.7).
 
 ### 10.2 The public publish page
 
@@ -1881,7 +1891,8 @@ existence.
 /shares/{id}/unlock`, and `GET /shares/{id}/resource/{resourceID}` —
 deliberately **outside** the `authed()` wrapper; the share row itself is the
 sole authorization, no session is consulted. Per-request, in order: unknown
-id or a folder share (not a note publish) → not-found; expired
+id, a folder share (not a note publish), or a suspended (paused) link
+(§18.7) → not-found; expired
 (`ExpiresTime > 0 && now > ExpiresTime`) → expired page; password set and no
 valid unlock cookie → password form; item gone or currently
 `JopEncryptionApplied` → the appropriate graceful notice (§11.4 covers the
@@ -2372,8 +2383,8 @@ success/failure/logout, the full 2FA lifecycle (enroll/disable/admin-reset/
 admin-require), the full sharing lifecycle (create/invite/accept/reject/
 unshare/publish/unpublish) plus the July-2026 additions
 (`share.access_change`, `share.recipient_publish`, `share.note_user.invite`,
-`share.note_user.remove`, `publish.anon_edit`, `publish.restore_backup`,
-`publish.link_sent`), user admin actions (create/disable/enable/
+`share.note_user.remove`, `share.suspend`, `publish.anon_edit`,
+`publish.restore_backup`, `publish.link_sent`), user admin actions (create/disable/enable/
 password-reset, plus `admin.user.invite_sent`, `admin.user.force_reset`, and
 the self-service `user.password_change`), settings/quota changes, SMTP
 config/test, branding changes (Round 4, `BrandingChange`, §17.4), migration
@@ -2948,11 +2959,17 @@ per-account limiter budget as login.
 
 ### 18.5 Publish-password recoverability and link mailing
 
-`shares.password_plain` stores the publish password recoverably for
-owner-only reveal (`?reveal=1` on the note page — a safe GET: no state
-change, `no-store`, global `Referrer-Policy: strict-origin`). The bcrypt
-`password_hash` remains the verification credential and the unlock-cookie
-HMAC input; blank republish clears both. `POST /notes/{jopID}/send_link`
+`shares.password_plain` stores the publish password for owner-only reveal
+(`?reveal=1` on the note page — a safe GET: no state change, `no-store`,
+global `Referrer-Policy: strict-origin`), **sealed at rest with the server
+key** rather than as cleartext: `service.Shares` seals it through an injected
+`SecretSealer` (AES-GCM, `enc:` prefix) — the identical mechanism used for the
+SMTP password — and unseals on reveal. A legacy unsealed (pre-sealing) value
+is read transparently and re-sealed on the next publish. The sync API never
+populates this column at all (only the bcrypt hash), so a link published from
+a Joplin client has nothing to reveal. The bcrypt `password_hash` remains the
+verification credential and the unlock-cookie HMAC input; blank republish
+clears both. `POST /notes/{jopID}/send_link`
 mails the public URL (≤10 validated, deduped addresses per send; per-user
 `LinkSendActorKey` budget; fixed subject with title/password confined to the
 body; optional password inclusion only when `password_plain` exists;
@@ -2965,3 +2982,34 @@ audited `publish.link_sent`).
 an inline style on `<main>` (always an integer — no user string reaches the
 attribute). `users.max_note_width` (0 = no override) applies only while the
 admin allows overrides; the public page always uses the server default.
+
+### 18.7 Share suspension (`shares.suspended`, migration `0010`)
+
+A follow-on to the batch: an owner can **pause** a share and later **resume**
+it without tearing it down. `shares.suspended` (default `0`/active) is an
+owner-set flag on the share's own row; every setting and recipient survives a
+pause, and enforcement is purely at **read time** — no rows are deleted and no
+sync-side state changes. `service.Shares.SetSuspended` is owner-only and
+refuses anything that isn't a type-1 publish link or a type-100 note-user
+share (folder shares have no suspend semantics); re-publishing a note
+(`PublishNote`) clears any pause, and each toggle records `audit.share.suspend`
+(`web.handleShareSuspend`, `POST /shares/{id}/suspend`).
+
+The two share types have distinct read-time chokepoints, and suspension gates
+each at exactly the point the batch already funnels access through:
+
+- **Type 1 (public link):** `service.PublicNoteShare` returns `(nil, nil)` for
+  a suspended row, so it is indistinguishable from a non-existent link. Because
+  that method is the single resolver behind the public page, the unlock and
+  resource routes, the anonymous-edit routes, and the no-session `GET
+  /api/shares/{id}` (§10.1–§10.2), the one check covers every anonymous entry
+  point — a paused link 404s exactly like an unpublished one.
+- **Type 100 (person-to-person note share):** the three store queries that
+  resolve a recipient's access all carry `AND s.suspended = ?` —
+  `NoteShareForViewer` (the recipient's note view), `NoteUserSharesForViewer`
+  (the **Shared with me** listing), and `CountNoteSharesToViewer` (its badge
+  count) — so a paused share vanishes from the recipient's sidebar and note
+  view together, without inflating the count. Type-100 shares create no
+  `user_items`, item `share_id` stamps, or change-log rows (§18.1), so
+  suspension needs **no** sync-side (reconciler/delta) work at all — the
+  read-time filters are the entire mechanism.

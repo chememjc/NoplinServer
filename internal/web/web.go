@@ -372,6 +372,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /shares/{shareID}/invite", h.authed(h.handleShareInvite))
 	h.mux.HandleFunc("POST /shares/{shareID}/unshare", h.authed(h.handleShareUnshare))
 	h.mux.HandleFunc("POST /shares/{shareID}/recipient_publish", h.authed(h.handleShareRecipientPublish))
+	h.mux.HandleFunc("POST /shares/{shareID}/suspend", h.authed(h.handleShareSuspend))
 	h.mux.HandleFunc("POST /share_users/{id}/accept", h.authed(h.handleShareUserAccept))
 	h.mux.HandleFunc("POST /share_users/{id}/reject", h.authed(h.handleShareUserReject))
 	h.mux.HandleFunc("POST /share_users/{id}/leave", h.authed(h.handleShareUserLeave))
@@ -664,7 +665,7 @@ func (h *Handler) sameOrigin(r *http.Request) bool {
 // staticAssetVersion is the cache-buster for embedded /static assets,
 // referenced by templates as ?v={{.AssetVersion}}. Bump it whenever an
 // embedded static file changes behavior (e.g. render.js).
-const staticAssetVersion = "6"
+const staticAssetVersion = "7"
 
 // pageData is the common template context; Data carries per-page values.
 type pageData struct {
