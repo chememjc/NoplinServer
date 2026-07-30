@@ -148,7 +148,9 @@ test-pg:
 	done; \
 	if [ "$$ready" != "1" ]; then echo "postgres did not become ready in time"; exit 1; fi; \
 	NOPLIN_TEST_POSTGRES_DSN="postgres://noplin:noplin@127.0.0.1:$$port/noplin_test?sslmode=disable" \
-		$(GO) test ./internal/store/... -run Conformance -count=1 -v
+		$(GO) test ./internal/store/... -run Conformance -count=1 -v; \
+	NOPLIN_TEST_POSTGRES_DSN="postgres://noplin:noplin@127.0.0.1:$$port/noplin_test?sslmode=disable" \
+		$(GO) test ./internal/db/ -run Copy -count=1 -v
 
 test-mysql:
 	@if ! command -v docker >/dev/null 2>&1; then \
@@ -171,4 +173,6 @@ test-mysql:
 	done; \
 	if [ "$$ready" != "1" ]; then echo "mysql did not become ready in time"; exit 1; fi; \
 	NOPLIN_TEST_MYSQL_DSN="noplin:noplin@tcp(127.0.0.1:$$port)/noplin_test?parseTime=false&collation=utf8mb4_bin" \
-		$(GO) test ./internal/store/... -run Conformance -count=1 -v
+		$(GO) test ./internal/store/... -run Conformance -count=1 -v; \
+	NOPLIN_TEST_MYSQL_DSN="noplin:noplin@tcp(127.0.0.1:$$port)/noplin_test?parseTime=false&collation=utf8mb4_bin" \
+		$(GO) test ./internal/db/ -run Copy -count=1 -v

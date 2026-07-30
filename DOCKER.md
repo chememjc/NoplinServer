@@ -81,6 +81,11 @@ Both external-database variants ship their credentials through a single Docker
 secret file rather than an env var — see
 [External databases & the password secret](#external-databases--the-password-secret).
 
+Already running on one backend and want another? `noplin db copy` migrates
+all data (including client sync cursors) between any two of the three — see
+[dbmigration.md](dbmigration.md) for Docker-specific runbooks covering every
+direction.
+
 ## Building the images
 
 Build from a checkout on any machine with Docker (with buildx). From the repo

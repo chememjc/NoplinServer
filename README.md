@@ -344,6 +344,11 @@ literal, row locking) and classifies driver errors, so choosing a backend is
 purely a `[db]` config change — no code changes, no data-model differences a
 client or the sync protocol can observe.
 
+An existing server can move between any two backends with full fidelity
+(including client sync cursors) via `noplin db copy` — see
+[dbmigration.md](dbmigration.md) for runbooks covering every direction, for
+both the systemd and Docker installs.
+
 ### Choosing a backend
 
 - **SQLite** (`driver = "sqlite"`, the default): zero setup. The database is
@@ -545,11 +550,18 @@ noplin migrate --config /etc/noplin/config.toml
 ```sh
 noplin db init   --config /etc/noplin/config.toml   # apply migrations, print schema version
 noplin db status --config /etc/noplin/config.toml   # driver, reachability, schema version, row counts
+
+# Migrate all data to a different backend (full fidelity, incl. sync cursors)
+noplin db copy   --config /etc/noplin/config.toml \
+  --to-driver postgres --to-dsn "postgres://noplin@127.0.0.1:5432/noplin?sslmode=disable" \
+  --to-password-file /etc/noplin/db_password
 ```
 
 See [Multi-database support](#multi-database-support) for details and sample
-output. `--config` is optional on every subcommand (an empty/omitted config
-falls back to defaults, i.e. the local SQLite file under `./data`).
+output, and [dbmigration.md](dbmigration.md) for complete backend-migration
+runbooks (`db copy` flags, all six directions, systemd + Docker). `--config`
+is optional on every subcommand (an empty/omitted config falls back to
+defaults, i.e. the local SQLite file under `./data`).
 
 ### user
 

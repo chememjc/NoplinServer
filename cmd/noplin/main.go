@@ -16,8 +16,9 @@ const usage = `Noplin Server - Joplin-compatible sync server
 Usage:
   noplin serve   --config <file>            Run the server
   noplin migrate --config <file>            Apply database migrations and exit
-  noplin db      <init|status> --config <file>
-                                            Initialize or inspect the database
+  noplin db      <init|status|copy> --config <file>
+                                            Initialize, inspect or copy the database
+                                            (copy: migrate all data to another backend)
   noplin user    <add|list|enable|disable|reset-password> [flags]
                                             Manage user accounts
   noplin backup  --config <file> [--dir <dir>] [--no-gzip]
