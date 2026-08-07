@@ -418,3 +418,201 @@ func TestImportIsIdempotentAcrossRepeatedRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestImportOverwritePreservesIDs(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	user := newTestUser(t, st, "ow@example.com")
+	items := service.NewItems(st, 0)
+	f := seedFixture(t, items, user)
+
+	var buf bytes.Buffer
+	if _, err := Export(ctx, st.Read(), user.ID, &buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Local-only note that overwrite import does not remove (wipe is caller's job).
+	extra := model.NewID()
+	mustSave(t, items, user, extra+".md", doc(true, "Extra", "x",
+		"id", extra, "parent_id", f.folderID, "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(1), "type_", "1").Bytes())
+
+	stats, err := ImportWithMode(ctx, items, st, user, bytes.NewReader(buf.Bytes()), ModeOverwrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Updated < 1 {
+		t.Fatalf("expected updates, got %+v", stats)
+	}
+	// Original folder id still present (preserved).
+	if it, _ := st.Read().ItemByJopID(ctx, user.ID, f.folderID); it == nil {
+		t.Fatal("folder id not preserved")
+	}
+	if it, _ := st.Read().ItemByJopID(ctx, user.ID, f.note1ID); it == nil {
+		t.Fatal("note1 id not preserved")
+	}
+}
+
+func TestImportMergeNewestAndLocalWins(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	user := newTestUser(t, st, "mg@example.com")
+	items := service.NewItems(st, 0)
+
+	noteID := model.NewID()
+	folderID := model.NewID()
+	// Local note is newer (updated_time 9000).
+	mustSave(t, items, user, folderID+".md", doc(true, "F", "",
+		"id", folderID, "parent_id", "", "created_time", serial.FormatTime(1000),
+		"updated_time", serial.FormatTime(1000), "type_", "2").Bytes())
+	mustSave(t, items, user, noteID+".md", doc(true, "LocalNew", "local body",
+		"id", noteID, "parent_id", folderID, "created_time", serial.FormatTime(2000),
+		"updated_time", serial.FormatTime(9000), "type_", "1").Bytes())
+
+	// Archive has older version of same note id + newer folder title.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	writeTarMD(t, tw, folderID, doc(true, "F-archive", "",
+		"id", folderID, "parent_id", "", "created_time", serial.FormatTime(1000),
+		"updated_time", serial.FormatTime(5000), "type_", "2"))
+	writeTarMD(t, tw, noteID, doc(true, "ArchiveOld", "archive body",
+		"id", noteID, "parent_id", folderID, "created_time", serial.FormatTime(2000),
+		"updated_time", serial.FormatTime(3000), "type_", "1"))
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := ImportWithMode(ctx, items, st, user, bytes.NewReader(buf.Bytes()), ModeMergeNewest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.KeptLocal < 1 {
+		t.Fatalf("expected local note kept, stats=%+v", stats)
+	}
+	it, _ := st.Read().ItemByJopID(ctx, user.ID, noteID)
+	d, _ := serial.ParseDoc(it.Content)
+	if d.Title != "LocalNew" {
+		t.Fatalf("note title = %q, want LocalNew", d.Title)
+	}
+	// Folder archive is newer → updated.
+	ft, _ := st.Read().ItemByJopID(ctx, user.ID, folderID)
+	fd, _ := serial.ParseDoc(ft.Content)
+	if fd.Title != "F-archive" {
+		t.Fatalf("folder title = %q, want F-archive", fd.Title)
+	}
+
+	// Local-wins: re-import older archive note, force skip.
+	var buf2 bytes.Buffer
+	tw2 := tar.NewWriter(&buf2)
+	writeTarMD(t, tw2, noteID, doc(true, "ShouldSkip", "x",
+		"id", noteID, "parent_id", folderID, "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(99999), "type_", "1"))
+	tw2.Close()
+	stats2, err := ImportWithMode(ctx, items, st, user, bytes.NewReader(buf2.Bytes()), ModeLocalWins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats2.KeptLocal < 1 {
+		t.Fatalf("local-wins kept=%d", stats2.KeptLocal)
+	}
+	it, _ = st.Read().ItemByJopID(ctx, user.ID, noteID)
+	d, _ = serial.ParseDoc(it.Content)
+	if d.Title != "LocalNew" {
+		t.Fatalf("local-wins overwrote title to %q", d.Title)
+	}
+}
+
+func TestImportBackupWins(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	user := newTestUser(t, st, "bw@example.com")
+	items := service.NewItems(st, 0)
+	noteID := model.NewID()
+	mustSave(t, items, user, noteID+".md", doc(true, "Local", "l",
+		"id", noteID, "parent_id", "", "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(99999), "type_", "1").Bytes())
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	writeTarMD(t, tw, noteID, doc(true, "FromBackup", "b",
+		"id", noteID, "parent_id", "", "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(1), "type_", "1"))
+	tw.Close()
+
+	if _, err := ImportWithMode(ctx, items, st, user, bytes.NewReader(buf.Bytes()), ModeBackupWins); err != nil {
+		t.Fatal(err)
+	}
+	it, _ := st.Read().ItemByJopID(ctx, user.ID, noteID)
+	d, _ := serial.ParseDoc(it.Content)
+	if d.Title != "FromBackup" {
+		t.Fatalf("title = %q, want FromBackup", d.Title)
+	}
+}
+
+func writeTarMD(t *testing.T, tw *tar.Writer, id string, d *serial.Doc) {
+	t.Helper()
+	b := d.Bytes()
+	hdr := &tar.Header{Name: id + ".md", Mode: 0o644, Size: int64(len(b))}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestImportSkipsForeignOwnedCollision: a preserve-id import must never
+// overwrite an item owned by another user, even if it is visible via share.
+func TestImportSkipsForeignOwnedCollision(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	owner := newTestUser(t, st, "own@example.com")
+	recip := newTestUser(t, st, "rec@example.com")
+	items := service.NewItems(st, 0)
+	shares := service.NewShares(st)
+	shares.SetItems(items)
+
+	folderID := model.NewID()
+	noteID := model.NewID()
+	mustSave(t, items, owner, folderID+".md", doc(true, "SharedBook", "",
+		"id", folderID, "parent_id", "", "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(1), "type_", "2").Bytes())
+	mustSave(t, items, owner, noteID+".md", doc(true, "Secret", "owner body",
+		"id", noteID, "parent_id", folderID, "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(1), "type_", "1").Bytes())
+	fs, err := shares.CreateFolderShare(ctx, owner, folderID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	su, err := shares.AddRecipient(ctx, owner, fs.ID, recip.Email, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shares.Respond(ctx, recip, su.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recipient imports an archive claiming the same note id.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	writeTarMD(t, tw, noteID, doc(true, "Pwned", "evil",
+		"id", noteID, "parent_id", "", "created_time", serial.FormatTime(1),
+		"updated_time", serial.FormatTime(99999), "type_", "1"))
+	tw.Close()
+
+	stats, err := ImportWithMode(ctx, items, st, recip, bytes.NewReader(buf.Bytes()), ModeBackupWins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.Skipped) < 1 {
+		t.Fatalf("expected skip for foreign id, stats=%+v", stats)
+	}
+	it, _ := st.Read().ItemByJopID(ctx, owner.ID, noteID)
+	if it == nil {
+		t.Fatal("owner note missing")
+	}
+	d, _ := serial.ParseDoc(it.Content)
+	if d.Title != "Secret" {
+		t.Fatalf("owner note overwritten: title=%q", d.Title)
+	}
+}

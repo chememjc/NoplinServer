@@ -347,6 +347,7 @@ func (h *Handler) routes() {
 
 	h.mux.HandleFunc("GET /notebooks", h.authed(h.handleNotebooks))
 	h.mux.HandleFunc("POST /notebooks", h.authed(h.handleNotebookCreate))
+	h.mux.HandleFunc("POST /notebooks/{jopID}/delete", h.authed(h.handleNotebookDelete))
 	h.mux.HandleFunc("GET /notebooks/{jopID}/notes", h.authed(h.handleNotebookNotes))
 
 	h.mux.HandleFunc("POST /notes", h.authed(h.handleNoteCreate))
@@ -358,6 +359,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /notes/{jopID}/raw", h.authed(h.handleNoteRaw))
 	h.mux.HandleFunc("POST /notes/{jopID}/raw", h.authed(h.handleNoteSaveEncrypted))
 	h.mux.HandleFunc("POST /notes/{jopID}/delete", h.authed(h.handleNoteDelete))
+	h.mux.HandleFunc("POST /notes/{jopID}/move", h.authed(h.handleNoteMove))
 	// Note attachments: access-scoped resource streaming for the note view
 	// (server-rendered <img> tags) and the client-side E2EE renderer.
 	h.mux.HandleFunc("GET /resources/{resourceID}", h.authed(h.handleResource))
@@ -425,6 +427,7 @@ func (h *Handler) routes() {
 	// Web JEX import: any logged-in user, into their own account (gated).
 	h.mux.HandleFunc("GET /import", h.authed(h.handleImportForm))
 	h.mux.HandleFunc("POST /import", h.authed(h.handleImport))
+	h.mux.HandleFunc("POST /import/wipe", h.authed(h.handleImportWipe))
 
 	// Web JEX export: any logged-in user, out of their own account (gated).
 	// The manifest/item endpoints feed a later-phase browser-side decrypted

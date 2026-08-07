@@ -5,12 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"curtisanalytical.com/noplin/internal/db"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/store/sqldb"
 	"curtisanalytical.com/noplin/internal/web"
@@ -59,7 +61,7 @@ func readPassword(flagVal string) (string, error) {
 
 func cmdUser(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: noplin user <add|list|enable|disable|reset-password> [flags]")
+		return fmt.Errorf("usage: noplin user <add|list|enable|disable|reset-password|wipe-data> [flags]")
 	}
 	sub, rest := args[0], args[1:]
 
@@ -69,6 +71,7 @@ func cmdUser(args []string) error {
 	password := fs.String("password", "", "password (or set NOPLIN_PASSWORD)")
 	fullName := fs.String("name", "", "full name")
 	admin := fs.Bool("admin", false, "grant admin privileges (add only)")
+	confirm := fs.String("confirm", "", "for wipe-data: must equal --email")
 	fs.Parse(rest)
 
 	st, err := openStore(*cfgPath)
@@ -194,6 +197,33 @@ func cmdUser(args []string) error {
 			fmt.Printf("password reset for %s (all sessions revoked)\n", u.Email)
 			return nil
 		})
+
+	case "wipe-data":
+		// Destructive: remove all owned Joplin items and shares; keep the
+		// account row, password, 2FA and sessions.
+		if err := requireEmail(); err != nil {
+			return err
+		}
+		if !strings.EqualFold(strings.TrimSpace(*confirm), strings.TrimSpace(*email)) {
+			return fmt.Errorf("wipe-data requires --confirm matching --email")
+		}
+		u, err := st.Read().UserByEmail(ctx, *email)
+		if err != nil {
+			return err
+		}
+		if u == nil {
+			return fmt.Errorf("no user with email %q", *email)
+		}
+		items := service.NewItems(st, 0)
+		shares := service.NewShares(st)
+		shares.SetItems(items)
+		stats, err := service.NewAccountData(st, items, shares).WipeOwnedData(ctx, u)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("wiped data for %s: %d items, %d shares deleted, %d memberships left\n",
+			u.Email, stats.ItemsDeleted, stats.SharesDeleted, stats.MembershipsLeft)
+		return nil
 
 	default:
 		return fmt.Errorf("unknown user subcommand %q", sub)

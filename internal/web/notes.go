@@ -7,9 +7,11 @@ import (
 	"html/template"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/serial"
 	"curtisanalytical.com/noplin/internal/service"
@@ -227,6 +229,11 @@ type notebooksData struct {
 	SelectedID    string
 	SelectedTitle string
 	Notes         []noteRef
+	// SelectedOwned is true when the selected notebook belongs to the viewer
+	// (not an incoming folder-share grant). Controls the delete-notebook UI.
+	SelectedOwned bool
+	// NoteCount is len(Notes); used in the delete confirmation copy.
+	NoteCount int
 	// Sharing (deliverable 4).
 	FolderShares []folderShareView
 	Invitations  []service.InvitationView
@@ -520,6 +527,7 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 		if f, ok := byID[sel]; ok {
 			data.SelectedID = f.JopID
 			data.SelectedTitle = f.Title
+			data.SelectedOwned = f.Owned
 		}
 		if data.SelectedID != "" {
 			notes, err := h.notesInFolder(r.Context(), user.ID, data.SelectedID)
@@ -528,6 +536,7 @@ func (h *Handler) handleNotebooks(w http.ResponseWriter, r *http.Request, user *
 				return
 			}
 			data.Notes = notes
+			data.NoteCount = len(notes)
 			// Reuse the fetched list for the sidebar's copy of this folder.
 			node := byID[data.SelectedID]
 			node.Notes, node.NotesLoaded = notes, true
@@ -621,6 +630,9 @@ type noteViewData struct {
 	// ShareOpen reopens the sharing <details> panel right after a publish or
 	// unpublish redirects back here (see shares.go's ?sharing=1 query).
 	ShareOpen bool
+	// MoveFolders lists writable notebooks the note can be moved into (note
+	// view only; empty when the viewer cannot move this note).
+	MoveFolders []exportFolderOption
 }
 
 func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -737,7 +749,43 @@ func (h *Handler) handleNoteView(w http.ResponseWriter, r *http.Request, user *m
 	// Resolve Joplin `:/<resourceId>` attachment links to the authed
 	// access-scoped streaming route so embedded images render inline.
 	data.Body = h.renderMarkdownWithResources(doc.Body, func(id string) string { return "/resources/" + id })
+	// Move targets: owner-only, plaintext notes, other owned notebooks.
+	if data.OwnedByViewer && !data.Encrypted {
+		if folders, err := h.writableNotebookOptions(r.Context(), user.ID, data.FolderID); err == nil {
+			data.MoveFolders = folders
+		}
+	}
 	h.renderWithSidebar(w, r, http.StatusOK, "note.html", data.Title, user, sess, sidebar, data)
+}
+
+// writableNotebookOptions lists owned folders the user may move a note into,
+// excluding excludeJopID (usually the note's current parent).
+func (h *Handler) writableNotebookOptions(ctx context.Context, userID, excludeJopID string) ([]exportFolderOption, error) {
+	metas, err := h.st.Read().ItemMetasByJopType(ctx, userID, model.JopFolder)
+	if err != nil {
+		return nil, err
+	}
+	var out []exportFolderOption
+	for i := range metas {
+		m := &metas[i]
+		if m.UserID != userID {
+			continue // shared-in folders: moving into them needs canWrite; restrict to owned for simplicity
+		}
+		if m.JopID == excludeJopID {
+			continue
+		}
+		title := m.JopID
+		if it, err := h.st.Read().ItemByName(ctx, userID, m.Name); err == nil && it != nil {
+			if doc, derr := serial.ParseDoc(it.Content); derr == nil && doc.Title != "" {
+				title = doc.Title
+			}
+		}
+		out = append(out, exportFolderOption{JopID: m.JopID, Title: title})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Title) < strings.ToLower(out[j].Title)
+	})
+	return out, nil
 }
 
 type noteEditData struct {
@@ -894,6 +942,107 @@ func (h *Handler) handleNoteDelete(w http.ResponseWriter, r *http.Request, user 
 		dest += "?folder=" + folderID
 	}
 	http.Redirect(w, r, dest, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNoteMove(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	targetFolder := strings.TrimSpace(r.PostFormValue("folder"))
+	if targetFolder == "" {
+		h.forbidden(w, r, "Select a destination notebook.")
+		return
+	}
+	rn, err := h.resolveNoteForViewer(r.Context(), user, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if rn == nil || rn.Item == nil || rn.Item.JopType != model.JopNote {
+		h.notFound(w, r, "Note not found.")
+		return
+	}
+	// Owner-only: folder-share and note-user recipients must not reparent the
+	// owner's notes (that would unstamp shares or hide content from the owner).
+	it := rn.Item
+	if it.UserID != user.ID || rn.ViaShare != nil {
+		h.forbidden(w, r, "Only the note owner can move this note.")
+		return
+	}
+	if it.JopEncryptionApplied {
+		h.forbidden(w, r, "Encrypted notes cannot be moved in the web UI.")
+		return
+	}
+	folder, err := h.st.Read().ItemByJopID(r.Context(), user.ID, targetFolder)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if folder == nil || folder.JopType != model.JopFolder {
+		h.forbidden(w, r, "Select an existing notebook.")
+		return
+	}
+	// Destination must be owned by the same user (not a shared-in folder).
+	if folder.UserID != user.ID {
+		h.forbidden(w, r, "You can only move notes into notebooks you own.")
+		return
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	doc.SetProp("parent_id", targetFolder)
+	// Match handleNoteCreate: stamp share when entering a shared subtree.
+	if folder.JopShareID != "" {
+		doc.SetProp("share_id", folder.JopShareID)
+		doc.SetProp("is_shared", "1")
+	} else {
+		doc.SetProp("share_id", "")
+		doc.SetProp("is_shared", "0")
+	}
+	doc.SetProp("updated_time", serial.FormatTime(h.now()))
+	if _, err := h.items.Save(r.Context(), user, jopID+".md", doc.Bytes(), ""); err != nil {
+		h.saveError(w, r, err)
+		return
+	}
+	h.audit.Record(r.Context(), user, "", audit.NoteMove, jopID, "folder="+targetFolder, h.clientIP(r))
+	http.Redirect(w, r, "/notes/"+jopID, http.StatusSeeOther)
+}
+
+func (h *Handler) handleNotebookDelete(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	jopID := r.PathValue("jopID")
+	ad := h.accountData()
+	title, err := ad.NotebookTitle(r.Context(), user.ID, jopID)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	confirm := strings.TrimSpace(r.PostFormValue("confirm"))
+	// Typed confirm: exact notebook title (case-sensitive match of displayed
+	// title) or the literal DELETE.
+	if confirm != "DELETE" && confirm != title {
+		h.setFlash(w, "Notebook not deleted: type the notebook name or DELETE to confirm.")
+		http.Redirect(w, r, "/notebooks?folder="+jopID, http.StatusSeeOther)
+		return
+	}
+	stats, err := ad.DeleteNotebookSubtree(r.Context(), user, jopID)
+	if err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			h.notFound(w, r, "Notebook not found.")
+			return
+		}
+		if errors.Is(err, service.ErrForbidden) {
+			h.forbidden(w, r, "You can only delete notebooks you own.")
+			return
+		}
+		h.serverError(w, r, err)
+		return
+	}
+	detail := "folders=" + strconv.Itoa(stats.FoldersDeleted) +
+		" notes=" + strconv.Itoa(stats.NotesDeleted) +
+		" shares=" + strconv.Itoa(stats.SharesDeleted)
+	h.audit.Record(r.Context(), user, "", audit.NotebookDelete, jopID, detail, h.clientIP(r))
+	h.setFlash(w, "Notebook deleted ("+strconv.Itoa(stats.NotesDeleted)+" notes, "+strconv.Itoa(stats.FoldersDeleted)+" folders).")
+	http.Redirect(w, r, "/notebooks", http.StatusSeeOther)
 }
 
 func (h *Handler) handleNotebookCreate(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {

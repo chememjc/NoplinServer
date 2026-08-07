@@ -200,4 +200,39 @@
       }
     });
   }
+
+  // Import page: show typed-confirm for overwrite; confirm merge/overwrite.
+  var importForm = document.getElementById("import-form");
+  if (importForm) {
+    var confirmWrap = document.getElementById("import-confirm-wrap");
+    var confirmInput = document.getElementById("import-confirm");
+    var syncImportMode = function () {
+      var checked = importForm.querySelector('input[name="mode"]:checked');
+      var mode = checked ? checked.value : "additive";
+      var need = mode === "overwrite";
+      if (confirmWrap) {
+        confirmWrap.hidden = !need;
+      }
+      if (confirmInput) {
+        confirmInput.required = need;
+      }
+    };
+    importForm.querySelectorAll('input[name="mode"]').forEach(function (r) {
+      r.addEventListener("change", syncImportMode);
+    });
+    syncImportMode();
+    importForm.addEventListener("submit", function (e) {
+      var checked = importForm.querySelector('input[name="mode"]:checked');
+      var mode = checked ? checked.value : "additive";
+      if (mode === "overwrite") {
+        if (!window.confirm("Overwrite will DELETE all your current notes and shares, then import the archive. Continue?")) {
+          e.preventDefault();
+        }
+      } else if (mode === "merge-newest" || mode === "backup-wins") {
+        if (!window.confirm("This may replace existing notes with versions from the archive. Continue?")) {
+          e.preventDefault();
+        }
+      }
+    });
+  }
 })();

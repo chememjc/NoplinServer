@@ -39,6 +39,40 @@ const (
 	maxEntries = 200_000
 )
 
+// Mode selects how Import reconciles archive items with existing owned items.
+//
+//   - ModeAdditive (default): remap every archive id to a fresh id (always
+//     insert; safe to repeat).
+//   - ModeOverwrite: preserve archive ids and always write archive content.
+//     Callers that want a true restore should WipeOwnedData first.
+//   - ModeMergeNewest: on owned id collision keep the side with the larger
+//     Joplin updated_time prop; ties prefer the archive (backup).
+//   - ModeBackupWins: on owned id collision always take the archive.
+//   - ModeLocalWins: on owned id collision keep local and skip the archive item.
+type Mode string
+
+const (
+	ModeAdditive     Mode = "additive"
+	ModeOverwrite    Mode = "overwrite"
+	ModeMergeNewest  Mode = "merge-newest"
+	ModeBackupWins   Mode = "backup-wins"
+	ModeLocalWins    Mode = "local-wins"
+)
+
+// ParseMode maps a user/CLI string to a Mode. Empty defaults to additive.
+func ParseMode(s string) (Mode, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ModeAdditive, nil
+	}
+	switch Mode(s) {
+	case ModeAdditive, ModeOverwrite, ModeMergeNewest, ModeBackupWins, ModeLocalWins:
+		return Mode(s), nil
+	default:
+		return "", fmt.Errorf("unknown import mode %q (want additive, overwrite, merge-newest, backup-wins, local-wins)", s)
+	}
+}
+
 // Stats summarizes one Import run.
 type Stats struct {
 	Notes     int
@@ -47,6 +81,10 @@ type Stats struct {
 	Tags      int
 	NoteTags  int
 	Blobs     int
+	// Updated counts archive items that replaced an existing owned item.
+	Updated int
+	// KeptLocal counts archive items skipped because local won the conflict.
+	KeptLocal int
 	// Skipped lists archive entries or items that were dropped rather than
 	// imported (dangling note_tags, unparsable/unrecognized entries), one
 	// human-readable reason per line.
@@ -61,22 +99,29 @@ type mdEntry struct {
 	doc *serial.Doc
 }
 
-// Import reads a JEX tar archive from r and saves its items under user via
-// items. Every item id in the archive is remapped to a freshly generated
-// id (collision-safe re-import: importing the same archive twice, or into
-// a store that already has items with the same ids, always produces new,
-// distinct items). parent_id/note_id/tag_id references are rewritten to
-// the new ids; references that don't resolve within the archive are
-// dropped to root (parent_id) or cause the item to be skipped (note_tag).
-// share_id/is_shared are cleared, since a sharing relationship can't
-// survive a move to a new set of ids. E2EE-flagged items are imported
-// verbatim (still encrypted, since Import has no key material) — the
-// server neither decrypts nor re-encrypts on import.
-//
-// st is accepted for parity with the store-backed write path and room for
-// a future single-transaction import; the current implementation writes
-// each item through items.Save, which is itself atomic per item.
+// Import is ModeAdditive: every item id is remapped. See ImportWithMode.
 func Import(ctx context.Context, items *service.Items, st store.Store, user *model.User, r io.Reader) (*Stats, error) {
+	return ImportWithMode(ctx, items, st, user, r, ModeAdditive)
+}
+
+// ImportWithMode reads a JEX tar archive from r and saves its items under user.
+//
+// Additive mode remaps every id (collision-safe re-import). All other modes
+// preserve archive ids so restores and merges can match existing notes.
+// parent_id/note_id/tag_id references are rewritten according to the remap
+// map; share_id/is_shared are always cleared. E2EE items are imported
+// verbatim (still encrypted). Items the user does not own that happen to
+// share a jop id are never overwritten — they are skipped.
+//
+// st is used to read local items for conflict resolution in merge modes.
+func ImportWithMode(ctx context.Context, items *service.Items, st store.Store, user *model.User, r io.Reader, mode Mode) (*Stats, error) {
+	if mode == "" {
+		mode = ModeAdditive
+	}
+	if _, err := ParseMode(string(mode)); err != nil {
+		return nil, err
+	}
+
 	tmpDir, err := os.MkdirTemp("", "noplin-jex-import-*")
 	if err != nil {
 		return nil, fmt.Errorf("jex: create temp dir: %w", err)
@@ -159,12 +204,75 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 		}
 	}
 
-	// Every id seen in the archive always gets a fresh id, whether or not
-	// it collides with anything already in the store.
+	// Build remap + decide which archive entries to apply.
+	// decision: id -> apply (true) or skip as local-wins (false, already counted).
 	remap := make(map[string]string, len(entries))
+	apply := make(map[string]bool, len(entries))
+	preserveIDs := mode != ModeAdditive
+
 	for _, e := range entries {
-		if _, ok := remap[e.id]; !ok {
+		if _, ok := remap[e.id]; ok {
+			continue
+		}
+		if !preserveIDs {
 			remap[e.id] = model.NewID()
+			apply[e.id] = true
+			continue
+		}
+
+		// Preserve-id modes: identity remap when we write; may skip.
+		local, err := st.Read().ItemByJopID(ctx, user.ID, e.id)
+		if err != nil {
+			return stats, fmt.Errorf("jex: lookup local %s: %w", e.id, err)
+		}
+		if local == nil {
+			remap[e.id] = e.id
+			apply[e.id] = true
+			continue
+		}
+		if local.UserID != user.ID {
+			// Visible via share but not owned — never overwrite another user's item.
+			stats.Skipped = append(stats.Skipped, fmt.Sprintf(
+				"%s.md: id exists but is not owned by this account; skipped", e.id))
+			// Still map the id to itself so parent refs inside applied siblings
+			// that point at this id don't reparent to root incorrectly when the
+			// shared parent isn't ours to rewrite. The item itself is not written.
+			remap[e.id] = e.id
+			apply[e.id] = false
+			continue
+		}
+
+		switch mode {
+		case ModeLocalWins:
+			remap[e.id] = e.id
+			apply[e.id] = false
+			stats.KeptLocal++
+		case ModeMergeNewest:
+			localMS := itemUpdatedMS(local)
+			archMS := docUpdatedMS(e.doc)
+			if archMS < localMS {
+				remap[e.id] = e.id
+				apply[e.id] = false
+				stats.KeptLocal++
+			} else {
+				// archive newer or equal (tie -> backup wins)
+				remap[e.id] = e.id
+				apply[e.id] = true
+			}
+		case ModeBackupWins, ModeOverwrite:
+			remap[e.id] = e.id
+			apply[e.id] = true
+		default:
+			remap[e.id] = e.id
+			apply[e.id] = true
+		}
+	}
+
+	// Entries that share an id with an earlier entry in the archive already
+	// have remap; ensure every entry has an apply decision.
+	for _, e := range entries {
+		if _, ok := apply[e.id]; !ok {
+			apply[e.id] = true
 		}
 	}
 
@@ -173,9 +281,27 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 		byType[e.typ] = append(byType[e.typ], e)
 	}
 
+	// existedOwned reports whether this jop id was already an owned local item
+	// before we write (for Updated counting).
+	existedOwned := func(id string) bool {
+		local, err := st.Read().ItemByJopID(ctx, user.ID, id)
+		if err != nil || local == nil {
+			return false
+		}
+		return local.UserID == user.ID
+	}
+
 	save := func(e mdEntry) error {
-		_, err := items.Save(ctx, user, remap[e.id]+".md", e.doc.Bytes(), "")
-		return err
+		name := remap[e.id] + ".md"
+		// Only preserve-id modes can update in place; additive always inserts.
+		was := preserveIDs && existedOwned(e.id)
+		if _, err := items.Save(ctx, user, name, e.doc.Bytes(), ""); err != nil {
+			return err
+		}
+		if was {
+			stats.Updated++
+		}
+		return nil
 	}
 
 	// Folders first, then resources (with their blobs), then notes, tags,
@@ -183,6 +309,9 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	// but this order is tidy and matches how a human would read the
 	// archive back.
 	for _, e := range byType[model.JopFolder] {
+		if !apply[e.id] {
+			continue
+		}
 		remapCommon(e.doc, remap)
 		if err := save(e); err != nil {
 			return stats, err
@@ -191,6 +320,9 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	}
 
 	for _, e := range byType[model.JopResource] {
+		if !apply[e.id] {
+			continue
+		}
 		remapCommon(e.doc, remap)
 		if err := save(e); err != nil {
 			return stats, err
@@ -209,6 +341,9 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	}
 
 	for _, e := range byType[model.JopNote] {
+		if !apply[e.id] {
+			continue
+		}
 		remapCommon(e.doc, remap)
 		if e.doc.Body != "" {
 			e.doc.Body = bodyRefRe.ReplaceAllStringFunc(e.doc.Body, func(m string) string {
@@ -230,6 +365,9 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	}
 
 	for _, e := range byType[model.JopTag] {
+		if !apply[e.id] {
+			continue
+		}
 		remapCommon(e.doc, remap)
 		if err := save(e); err != nil {
 			return stats, err
@@ -238,6 +376,9 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	}
 
 	for _, e := range byType[model.JopNoteTag] {
+		if !apply[e.id] {
+			continue
+		}
 		noteID, _ := e.doc.GetProp("note_id")
 		tagID, _ := e.doc.GetProp("tag_id")
 		newNoteID, okNote := remap[strings.ToLower(noteID)]
@@ -247,6 +388,8 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 				"note_tag %s: dangling reference (note_id=%q tag_id=%q)", e.id, noteID, tagID))
 			continue
 		}
+		// If either side was local-wins and not in remap for a skipped
+		// parent, remap still has identity for preserve modes when we saw them.
 		e.doc.SetProp("id", remap[e.id])
 		e.doc.SetProp("note_id", newNoteID)
 		e.doc.SetProp("tag_id", newTagID)
@@ -272,6 +415,41 @@ func Import(ctx context.Context, items *service.Items, st store.Store, user *mod
 	return stats, nil
 }
 
+// docUpdatedMS returns the Joplin updated_time prop as unix-ms, or 0.
+func docUpdatedMS(doc *serial.Doc) int64 {
+	if doc == nil {
+		return 0
+	}
+	v, ok := doc.GetProp("updated_time")
+	if !ok || v == "" {
+		return 0
+	}
+	ms, err := serial.ParseTime(v)
+	if err != nil {
+		return 0
+	}
+	return ms
+}
+
+// itemUpdatedMS reads updated_time from a stored serialized item.
+func itemUpdatedMS(it *model.Item) int64 {
+	if it == nil || len(it.Content) == 0 {
+		// Prefer indexed column when content is absent (meta-only rows).
+		if it != nil {
+			return it.JopUpdatedTime
+		}
+		return 0
+	}
+	doc, err := serial.ParseDoc(it.Content)
+	if err != nil {
+		return it.JopUpdatedTime
+	}
+	if ms := docUpdatedMS(doc); ms != 0 {
+		return ms
+	}
+	return it.JopUpdatedTime
+}
+
 // remapCommon rewrites the fields shared by folder/resource/note/tag
 // items: id, parent_id, share_id, is_shared.
 func remapCommon(doc *serial.Doc, remap map[string]string) {
@@ -291,7 +469,8 @@ func remapCommon(doc *serial.Doc, remap map[string]string) {
 }
 
 // clearShare blanks share_id/is_shared when present: a sharing
-// relationship can't survive a move to a new set of item ids.
+// relationship can't survive a move to a new set of item ids (and is
+// never restored from JEX into live shares).
 func clearShare(doc *serial.Doc) {
 	if _, ok := doc.GetProp("share_id"); ok {
 		doc.SetProp("share_id", "")

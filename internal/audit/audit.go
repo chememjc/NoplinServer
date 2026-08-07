@@ -67,6 +67,13 @@ const (
 	MigrationRun       = "db.migration"
 	JEXImport          = "jex.import"
 	JEXExport          = "jex.export"
+	// UserDataWipe records a full wipe of the caller's owned Joplin items and
+	// shares (account credentials are kept).
+	UserDataWipe = "user.data_wipe"
+	// NotebookDelete records recursive deletion of a notebook subtree.
+	NotebookDelete = "notebook.delete"
+	// NoteMove records moving a note to a different notebook.
+	NoteMove = "note.move"
 	SetupConfigured    = "setup.configured"
 	// AuditTrim records an admin archiving-and-deleting old audit rows; the
 	// target is the archive filename. BackupRun records a manual "backup now";

@@ -13,6 +13,20 @@
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <button type="submit" class="btn danger">Delete</button>
       </form>
+      {{if and .Data.MoveFolders (not .Data.Encrypted)}}
+      <form class="inline rowform" method="post" action="/notes/{{.Data.JopID}}/move" data-confirm="Move this note to the selected notebook?">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <label class="inline">Move to
+          <select name="folder" required>
+            <option value="" disabled selected>Choose notebook…</option>
+            {{range .Data.MoveFolders}}
+              <option value="{{.JopID}}">{{if .Title}}{{.Title}}{{else}}(untitled){{end}}</option>
+            {{end}}
+          </select>
+        </label>
+        <button type="submit" class="btn">Move</button>
+      </form>
+      {{end}}
       {{else}}
       <form class="inline" method="post" action="/share_users/{{.Data.SharedMembershipID}}/leave" data-confirm="Remove this shared note from your account? The owner keeps it.">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">

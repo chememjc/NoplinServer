@@ -92,6 +92,21 @@
       <button type="submit">Create note</button>
     </form>
   </details>
+
+  {{if .Data.SelectedOwned}}
+  <details class="dangerzone">
+    <summary class="danger">Delete this notebook…</summary>
+    <p class="danger">This permanently deletes this notebook, all notes directly in it, and all nested sub-notebooks and their notes ({{.Data.NoteCount}} note{{if ne .Data.NoteCount 1}}s{{end}} visible here; nested notes are included). Shares and public links on deleted content are removed. Resources and tags are not garbage-collected. This cannot be undone without a backup.</p>
+    <form class="stack" method="post" action="/notebooks/{{.Data.SelectedID}}/delete"
+          data-confirm="Delete notebook &quot;{{if .Data.SelectedTitle}}{{.Data.SelectedTitle}}{{else}}(untitled){{end}}&quot; and all notes inside it? This cannot be undone.">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <label>Type the notebook name <strong>{{if .Data.SelectedTitle}}{{.Data.SelectedTitle}}{{else}}(untitled){{end}}</strong> or <code>DELETE</code> to confirm
+        <input type="text" name="confirm" required autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <button type="submit" class="danger">Delete notebook</button>
+    </form>
+  </details>
+  {{end}}
 {{else}}
   <p class="muted">Select a notebook to see its notes.</p>
 {{end}}

@@ -612,8 +612,9 @@ reported success. Before deleting anything, additionally confirm:
 `noplin export` / `noplin import` move a *user's notes* as a standard Joplin
 JEX archive. It works between any pair of backends (export from the old
 server, import into a freshly initialized one) and is the right tool when
-you want to migrate only some accounts or deliberately start fresh. It is
-**not** full fidelity — item ids are remapped on import, so:
+you want to migrate only some accounts or deliberately start fresh.
+
+**Default import mode is `additive`:** item ids are **remapped**, so:
 
 - every client must be re-pointed and will do a **full re-sync**;
 - sessions, folder shares, publish links, 2FA enrollment + recovery codes,
@@ -621,6 +622,13 @@ you want to migrate only some accounts or deliberately start fresh. It is
   carried over;
 - accounts themselves must be re-created first (`noplin user add`), with new
   passwords.
+
+To restore into an existing account while keeping archive ids (closer to a
+true restore for clients that already know those ids), use
+`--mode overwrite --confirm <email>` after the account exists: that wipes the
+user's owned items and shares first, then imports with preserved ids. Other
+modes (`merge-newest`, `backup-wins`, `local-wins`) merge into existing data
+without a full wipe — see [README — Web JEX import/export](README.md#web-jex-importexport).
 
 systemd shape (per user):
 
@@ -634,6 +642,10 @@ NOPLIN_PASSWORD='temp-password' sudo -E -u noplin noplin user add \
   --config /etc/noplin/config.toml --email alice@example.com
 sudo -u noplin noplin import --config /etc/noplin/config.toml \
   --email alice@example.com --file /tmp/alice.jex
+# or id-preserving restore into an existing account:
+# sudo -u noplin noplin import --config /etc/noplin/config.toml \
+#   --email alice@example.com --mode overwrite --confirm alice@example.com \
+#   --file /tmp/alice.jex
 ```
 
 Docker shape (stream through stdio; the distroless image has no shell):

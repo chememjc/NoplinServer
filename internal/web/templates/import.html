@@ -1,13 +1,23 @@
 {{define "body"}}
-<h1>Import a JEX archive</h1>
-<p class="muted">Import a Joplin JEX export into your own account. All item ids are remapped, so importing is always additive and safe to repeat.</p>
+<h1>Import / restore data</h1>
+<p class="muted">Import a Joplin <code>.jex</code> archive into your account, or wipe all notes you own. Account login, password and two-factor settings are never removed by these actions.</p>
 
 {{with .Data}}
   {{if .Error}}<div class="flash">{{.Error}}</div>{{end}}
   {{if .Done}}
     <div class="card">
-      <h2>Import complete</h2>
-      <p>{{.Folders}} folders, {{.Notes}} notes, {{.Resources}} resources, {{.Tags}} tags, {{.NoteTags}} note-tags imported.</p>
+      {{if .Wiped}}<h2>Local data wiped</h2>
+        <p>All notes, notebooks, tags and shares you owned were removed{{if .Mode}} before the import{{end}}.</p>
+      {{end}}
+      {{if .Mode}}
+        <h2>Import complete ({{.Mode}})</h2>
+        <p>{{.Folders}} folders, {{.Notes}} notes, {{.Resources}} resources, {{.Tags}} tags, {{.NoteTags}} note-tags written.
+          {{if .Updated}} {{.Updated}} existing item(s) updated.{{end}}
+          {{if .KeptLocal}} {{.KeptLocal}} local item(s) kept over the archive.{{end}}
+        </p>
+      {{else if not .Mode}}
+        {{if .Wiped}}{{else}}<h2>Done</h2>{{end}}
+      {{end}}
       {{if .Skipped}}
         <p class="muted">Skipped {{len .Skipped}} entr{{if eq (len .Skipped) 1}}y{{else}}ies{{end}}:</p>
         <ul>{{range .Skipped}}<li>{{.}}</li>{{end}}</ul>
@@ -17,11 +27,41 @@
 {{end}}
 
 <div class="card">
-  <form method="post" action="/import" enctype="multipart/form-data">
+  <h2>Import a JEX archive</h2>
+  <form method="post" action="/import" enctype="multipart/form-data" id="import-form">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-    <label>JEX file <input type="file" name="file" accept=".jex"></label>
+    <label>JEX file <input type="file" name="file" accept=".jex" required></label>
     {{if .ImportMax}}<p class="muted">Maximum upload size: {{.ImportMax}}. Larger archives have to be imported from the command line.</p>{{end}}
-    <button type="submit">Import</button>
+
+    <fieldset class="stack">
+      <legend>Import mode</legend>
+      <label class="inline"><input type="radio" name="mode" value="additive" checked> <strong>Add</strong> — import as new items (ids remapped; safe to repeat)</label>
+      <label class="inline"><input type="radio" name="mode" value="overwrite"> <strong>Overwrite</strong> — delete all my notes first, then restore archive ids</label>
+      <label class="inline"><input type="radio" name="mode" value="merge-newest"> <strong>Merge (newest wins)</strong> — on duplicate ids keep the newer <code>updated_time</code>; ties prefer the archive</label>
+      <label class="inline"><input type="radio" name="mode" value="backup-wins"> <strong>Archive wins</strong> — on duplicate ids always take the uploaded archive</label>
+      <label class="inline"><input type="radio" name="mode" value="local-wins"> <strong>Local wins</strong> — on duplicate ids keep what is already on the server</label>
+    </fieldset>
+
+    <div id="import-confirm-wrap" class="stack" hidden>
+      <p class="danger"><strong>Destructive:</strong> overwrite permanently deletes every note and share you own before importing. Type your email <code>{{if .Data}}{{.Data.Email}}{{else}}{{.User.Email}}{{end}}</code> to confirm.</p>
+      <label>Confirm email <input type="text" name="confirm" id="import-confirm" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    </div>
+
+    <button type="submit" id="import-submit">Import</button>
   </form>
 </div>
+
+<div class="card dangerzone">
+  <h2>Delete all my notes</h2>
+  <p class="danger">This permanently removes every notebook, note, tag and resource <strong>you own</strong>, and cleans up all shares you own or participate in. Your login, password and two-factor settings stay. This cannot be undone without a backup.</p>
+  <form method="post" action="/import/wipe" id="wipe-form"
+        data-confirm="Really delete ALL notes and shares you own? This cannot be undone.">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Type your email to confirm
+      <input type="text" name="confirm" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="{{if .Data}}{{.Data.Email}}{{else}}{{.User.Email}}{{end}}">
+    </label>
+    <button type="submit" class="danger">Wipe my data</button>
+  </form>
+</div>
+
 {{end}}

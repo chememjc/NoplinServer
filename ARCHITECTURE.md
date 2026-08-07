@@ -632,8 +632,14 @@ admin-uploaded logo/favicon. See §17.1.
   path; same logic as the scheduled job, exposed for cron. `--dir` and
   `--no-gzip` override config.
 - **`jex.go`** — `noplin export`/`import` for JEX archives, streaming to/from a
-  file or `-` (stdout/stdin). Import remaps every id (safe to repeat) and
-  prints a per-type summary plus skipped entries to stderr.
+  file or `-` (stdout/stdin). Import accepts `--mode`
+  (`additive`/`overwrite`/`merge-newest`/`backup-wins`/`local-wins`); overwrite
+  requires `--confirm` matching `--email` and wipes owned data first via
+  `service.AccountData`. Additive remaps every id (safe to repeat). Prints a
+  per-type summary plus skipped entries to stderr.
+- **`user.go` `wipe-data`** — deletes all owned items and shares for an account
+  (`--confirm` must match `--email`); keeps the user row, password, 2FA and
+  sessions.
 
 ### `internal/config` — configuration
 
@@ -1137,10 +1143,16 @@ record change rows and sync to Joplin apps like any other client.
   /reset/{token}` (§12.7): token issuance/hashing/expiry, single active
   token per user, enumeration-resistant responses, and full session
   revocation (`DeleteSessionsByUser`) on a successful reset.
-- **`import.go`** (Round 2) — `GET/POST /import`, the self-service web JEX
-  import described in §13.7: spools the upload to a private temp file, then
-  calls the same `internal/jex.Import` the CLI uses, into the caller's own
-  account only.
+- **`import.go`** — `GET/POST /import` and `POST /import/wipe`, the self-service
+  web JEX import/restore surface: spools the upload to a private temp file,
+  then calls `jex.ImportWithMode` into the caller's own account only. Modes
+  match the CLI; overwrite and wipe require a server-side typed confirm equal
+  to the caller's email. Wipe uses `service.AccountData.WipeOwnedData` (shares
+  first, then owned items) under the same process-wide import semaphore.
+- **Notebook delete / note move** — `POST /notebooks/{jopID}/delete` (typed
+  confirm: notebook title or `DELETE`; full owned subtree via
+  `AccountData.DeleteNotebookSubtree`) and `POST /notes/{jopID}/move`
+  (reparent through `items.Save`, share stamps follow the destination folder).
 - **`export.go`** (Round 3) — the web JEX export surface (§11.6):
   `GET /export` (scope picker with a pre-flight item/encrypted count per
   scope), `POST /export.jex` (server-streamed tar via `jex.ExportItems`, with
@@ -1284,21 +1296,24 @@ external database's own backup tooling when not on SQLite. See README's
   pass (note_tags whose `note_id` is in the subtree, plus the tags they
   reference), deduped by jop id and deterministically ordered. All reads are
   access-scoped to the caller.
-- **`import.go`** — Two-pass import. Pass 1 streams the tar once, buffering
-  small `.md` entries in memory and spooling resource blobs to a temp dir (so a
-  huge archive never sits fully in RAM). **Remapping rules:** every archive id
-  is reassigned a fresh `NewID()` (importing the same archive twice always
-  yields new, distinct items — collision-safe/idempotent-as-additive);
+- **`import.go`** — Two-pass import (`Import` = additive; `ImportWithMode` for
+  all modes). Pass 1 streams the tar once, buffering small `.md` entries in
+  memory and spooling resource blobs to a temp dir. **Modes:**
+  - `additive` — every archive id → fresh `NewID()` (safe to re-run).
+  - `overwrite` / `merge-newest` / `backup-wins` / `local-wins` — preserve
+    archive ids; never overwrite items the user does not own; conflict
+    resolution uses the Joplin `updated_time` prop for merge-newest (ties →
+    archive). Callers wipe before overwrite.
   `parent_id`/`note_id`/`tag_id`/`conflict_original_id` and in-body
-  `:/`​`<id>` resource references are rewritten to the new ids; an unresolved
-  `parent_id` is reparented to root (empty), while a note_tag with a dangling
-  `note_id`/`tag_id` is **skipped** (recorded in `Stats.Skipped`);
-  `share_id`/`is_shared` are cleared (a share can't survive an id remap);
-  E2EE-flagged items are imported verbatim (still encrypted — no keys).
-  Import order is folders → resources (+blobs) → notes → tags → note_tags;
-  unsupported `type_`s are noted and skipped. **Gotcha:** each item is written
-  through `items.Save` (atomic per item); the `store.Store` param is accepted
-  for a possible future single-transaction import but not yet used that way.
+  `:/`​`<id>` resource references follow the remap map; unresolved
+  `parent_id` reparents to root; dangling note_tags are skipped;
+  `share_id`/`is_shared` are always cleared; E2EE items stay encrypted.
+  Order: folders → resources (+blobs) → notes → tags → note_tags. Writes go
+  through `items.Save` (change log + quota).
+- **`service/userdata.go`** — `WipeOwnedData` (owned shares via
+  `Shares.DeleteShare`, leave recipient memberships, delete owned items via
+  `Items.Delete`, zero `total_size`) and `DeleteNotebookSubtree` (BFS owned
+  notes/folders, unshare folders, children-first delete).
 
 ---
 

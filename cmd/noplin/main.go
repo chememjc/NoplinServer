@@ -9,7 +9,7 @@ import (
 
 // version is stamped at build time via -ldflags "-X main.version=..."; this
 // default applies to a plain `go build` with no stamp (from-source runs).
-var version = "v1.0.1"
+var version = "v1.0.2"
 
 const usage = `Noplin Server - Joplin-compatible sync server
 
@@ -19,14 +19,15 @@ Usage:
   noplin db      <init|status|copy> --config <file>
                                             Initialize, inspect or copy the database
                                             (copy: migrate all data to another backend)
-  noplin user    <add|list|enable|disable|reset-password> [flags]
+  noplin user    <add|list|enable|disable|reset-password|wipe-data> [flags]
                                             Manage user accounts
   noplin backup  --config <file> [--dir <dir>] [--no-gzip]
                                             Take a snapshot and prune old ones
   noplin export  --config <file> --email <user> --file <out.jex|->
                                             Export an account as a JEX archive
   noplin import  --config <file> --email <user> --file <in.jex|->
-                                            Import a JEX archive into an account
+                 [--mode additive|overwrite|merge-newest|backup-wins|local-wins]
+                 [--confirm <email>]        Import a JEX archive into an account
   noplin version                            Print version
 
 Run "noplin <command> -h" for command flags.

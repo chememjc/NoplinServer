@@ -23,7 +23,8 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
   resources (attachments), tags, users, and sessions live in one
   `noplin.sqlite` file, so a backup is a single-file snapshot of *everything*.
 - **Web UI.** Browse, create, edit, and delete notes and notebooks
-  in the browser; manage users; take backups on demand. Edits made in the web
+  in the browser (including delete an entire notebook subtree and move a note
+  between notebooks); manage users; take backups on demand. Edits made in the web
   UI sync to your other Joplin clients like any other client's changes.
 - **Live-preview Markdown editor.** A first-party, CodeMirror-based editor
   (no EasyMDE, no CDN) renders headings, links, tables, code and LaTeX math
@@ -64,7 +65,10 @@ end-to-end encryption, TOTP two-factor authentication, and an admin platform
 - **JEX export/import** of a whole account from the command line, plus
   self-service import *and* export from the web UI — including a browser-side
   decrypted export for E2EE accounts that assembles the archive entirely in
-  your browser, so the server stays key-blind. See [Web JEX
+  your browser, so the server stays key-blind. Import modes support additive
+  (remap ids), overwrite (wipe then restore ids), merge by newest
+  `updated_time`, or archive/local wins on conflicts; a typed-confirm wipe
+  removes all owned notes and shares without deleting the account. See [Web JEX
   import/export](#web-jex-importexport).
 - **Built-in backup scheduler** with a runtime-editable schedule, retention
   and optional gzip.
@@ -513,10 +517,12 @@ noplin serve   --config <file>            Run the server
 noplin migrate --config <file>            Apply database migrations and exit
 noplin db      <init|status> --config <file>
                                           Initialize or inspect the database
-noplin user    <add|list|enable|disable|reset-password> [flags]
+noplin user    <add|list|enable|disable|reset-password|wipe-data> [flags]
 noplin backup  --config <file> [--dir <dir>] [--no-gzip]
 noplin export  --config <file> --email <user> --file <out.jex|->
 noplin import  --config <file> --email <user> --file <in.jex|->
+               [--mode additive|overwrite|merge-newest|backup-wins|local-wins]
+               [--confirm <email>]
 noplin version                            Print version
 ```
 
@@ -1308,11 +1314,39 @@ it off, and E2EE items sync and decrypt either way.
 Any logged-in user can import a `.jex` archive into their **own** account
 from **Import** in the web UI (`GET`/`POST /import`), gated by the
 live-toggleable `feature.web_jex_import` setting and capped at
-`jex.max_import_bytes` (default 100 MiB). It calls the identical
-`internal/jex.Import` code path the CLI's `noplin import` uses — same id
-remapping (always additive, safe to re-run), same folders → resources →
-notes → tags → note-tags ordering, same per-type result summary. Every
-import (success or failure) is recorded in the [audit log](#admin-dashboard).
+`jex.max_import_bytes` (default 100 MiB). The web form and CLI share
+`internal/jex.ImportWithMode` (folders → resources → notes → tags → note-tags
+ordering, per-type result summary, audit log on success or failure).
+
+### Import modes
+
+| Mode | Behavior |
+| --- | --- |
+| **additive** (default) | Remap every archive id to a new id. Safe to re-run; never overwrites existing notes. |
+| **overwrite** | Wipe all of *your* owned items and shares first, then import **preserving** archive ids. Requires typing your account email (web and CLI `--confirm`). |
+| **merge-newest** | Preserve ids. On a collision with an item you own, keep the side with the larger Joplin `updated_time` prop; ties prefer the archive. Whole items only (no field-level merge). |
+| **backup-wins** | Preserve ids; on collision always take the archive. |
+| **local-wins** | Preserve ids; on collision keep the server copy and skip the archive item. |
+
+Items that are only *shared into* your account are never overwritten, even if
+an archive id collides. `share_id` / `is_shared` are always cleared on import
+(live shares are not restored from JEX).
+
+### Wipe all my notes
+
+The same Import page (and `noplin user wipe-data --email … --confirm …`) can
+delete every notebook, note, tag, resource and share **you own**, and leave
+any folder-share memberships you hold as a recipient. Your login, password,
+2FA, and sessions stay. Typed confirmation must match your email
+(case-insensitive). Shares are torn down before items so no orphan share rows
+remain.
+
+### Notebook delete and note move
+
+On a notebook you own, **Delete this notebook…** removes the folder and its
+full subtree of notes and nested notebooks (typed confirm: notebook title or
+`DELETE`). On a note page, **Move to** relocates the note into another notebook
+you own (share stamps follow the destination folder).
 
 ### Web export
 

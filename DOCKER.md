@@ -128,10 +128,10 @@ VERSION=1.2.3 ./docker/build.sh
 - `VERSION` — the version stamped into the binary and the tags.
 
 **Version stamping.** With `VERSION` unset the build derives it from
-`git describe --tags --always --dirty`. With the `v1.0.1` tag present, that
-yields `v1.0.1` on the tagged commit, or `v1.0.1-<n>-g<hash>` for later
-commits. A tagless bare-hash checkout is normalized to `v1.0.1-g<hash>[-dirty]`,
-and if git is unavailable the build falls back to `v1.0.1`.
+`git describe --tags --always --dirty`. With the `v1.0.2` tag present, that
+yields `v1.0.2` on the tagged commit, or `v1.0.2-<n>-g<hash>` for later
+commits. A tagless bare-hash checkout is normalized to `v1.0.2-g<hash>[-dirty]`,
+and if git is unavailable the build falls back to `v1.0.2`.
 
 ### One critical warning about tags
 
@@ -454,13 +454,20 @@ docker exec noplin noplin backup
 docker exec noplin noplin db status
 docker exec noplin noplin version
 docker exec noplin noplin export --email alice@example.com --file - > alice.jex
+# Wipe all owned notes/shares (typed confirm = email); account row kept:
+docker exec noplin noplin user wipe-data --email alice@example.com --confirm alice@example.com
+# Restore with id-preserving overwrite (wipes first):
+docker exec -i noplin noplin import --email alice@example.com --mode overwrite \
+  --confirm alice@example.com --file - < alice.jex
+# Merge modes: --mode merge-newest|backup-wins|local-wins (no wipe).
 ```
 
 On the external-database variants these CLI commands read the DB password from
 the same secret file the server uses (`NOPLIN_DB_PASSWORD_FILE` is set in the
 override), so `db status`, `user add`, `backup` and the rest connect without any
 extra flags. See the [README usage section](README.md#usage) for the full
-command set.
+command set. Import modes and the web UI wipe/restore flow are documented in
+[README — Web JEX import/export](README.md#web-jex-importexport).
 
 ## Data layout & backup mounts
 
