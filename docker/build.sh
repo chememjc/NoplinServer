@@ -21,16 +21,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Version stamp: git describe when available. With the v1.0.3 tag present,
-# describe output is used as-is (v1.0.3, or v1.0.3-<n>-g<hash> for later
-# commits). A tagless bare-hash result is normalized to v1.0.3-g<hash>[-dirty];
-# git being unavailable falls back to v1.0.3.
+# Version stamp: prefer explicit VERSION=; otherwise read the default from
+# cmd/noplin/main.go (same value a plain `go build` embeds — the release
+# source of truth). Fall back to git describe only if that parse fails, then
+# to v0.0.0. Relying on git tags alone is wrong when a release commit bumps
+# main.version before (or without) a matching tag.
 if [ -z "${VERSION:-}" ]; then
-    raw="$(git describe --tags --always --dirty 2>/dev/null || echo v1.0.3)"
-    case "$raw" in
-        *.*) VERSION="$raw" ;;
-        *)   VERSION="v1.0.3-g${raw}" ;;
-    esac
+    VERSION="$(sed -n 's/^var version = "\([^"]*\)"/\1/p' cmd/noplin/main.go | head -n1)"
+    if [ -z "$VERSION" ]; then
+        raw="$(git describe --tags --always --dirty 2>/dev/null || true)"
+        if [ -n "$raw" ]; then
+            case "$raw" in
+                *.*) VERSION="$raw" ;;
+                *)   VERSION="v0.0.0-g${raw}" ;;
+            esac
+        else
+            VERSION="v0.0.0"
+        fi
+    fi
 fi
 
 # Refuse to stamp a release from a dirty working tree. A "-dirty" tarball

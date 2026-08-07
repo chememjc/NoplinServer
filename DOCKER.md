@@ -127,11 +127,11 @@ VERSION=1.2.3 ./docker/build.sh
 - `ARCHES` — space-separated: `amd64`, `arm64` (default: both).
 - `VERSION` — the version stamped into the binary and the tags.
 
-**Version stamping.** With `VERSION` unset the build derives it from
-`git describe --tags --always --dirty`. With the `v1.0.3` tag present, that
-yields `v1.0.3` on the tagged commit, or `v1.0.3-<n>-g<hash>` for later
-commits. A tagless bare-hash checkout is normalized to `v1.0.3-g<hash>[-dirty]`,
-and if git is unavailable the build falls back to `v1.0.3`.
+**Version stamping.** With `VERSION` unset the build reads the default from
+`cmd/noplin/main.go` (`var version = "…"`) — the same value a plain `go build`
+embeds, and the release source of truth. If that parse fails it falls back to
+`git describe --tags --always --dirty`, then to `v0.0.0`. Override with
+`VERSION=…` when you need a one-off stamp.
 
 ### One critical warning about tags
 
