@@ -389,9 +389,13 @@ func TestPublicKeyForEmail(t *testing.T) {
 		t.Fatalf("got non-empty ppk for user without one: %+v", empty)
 	}
 
-	// Unknown email is not found.
-	if _, err := shares.PublicKeyForEmail(ctx, "no@one.here"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("unknown email err = %v, want ErrNotFound", err)
+	// Unknown email returns empty fields (anti-enumeration; same as no-ppk).
+	nobody, err := shares.PublicKeyForEmail(ctx, "no@one.here")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nobody.UserID != "" || nobody.PpkID != "" || nobody.PublicKey != "" {
+		t.Fatalf("unknown email must look empty: %+v", nobody)
 	}
 }
 

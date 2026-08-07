@@ -61,6 +61,10 @@ services:
       NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE: ${NOPLIN_QUOTA_DEFAULT_MAX_TOTAL_SIZE:-}
       # Raise the /tmp tmpfs below to match when you raise this.
       NOPLIN_JEX_MAX_IMPORT_BYTES: ${NOPLIN_JEX_MAX_IMPORT_BYTES:-}
+      # Public-share GET rate limit (empty = server defaults).
+      NOPLIN_SECURITY_PUBLIC_SHARE_RATE_MULTIPLIER: ${NOPLIN_SECURITY_PUBLIC_SHARE_RATE_MULTIPLIER:-}
+      NOPLIN_SECURITY_PUBLIC_SHARE_MAX_ATTEMPTS: ${NOPLIN_SECURITY_PUBLIC_SHARE_MAX_ATTEMPTS:-}
+      NOPLIN_SECURITY_LOGIN_BCRYPT_CONCURRENCY: ${NOPLIN_SECURITY_LOGIN_BCRYPT_CONCURRENCY:-}
       # Metrics: a second, separate listener (default off, port 9101). Also
       # uncomment the "127.0.0.1:9101:9101" line in ports: above — see
       # ../DOCKER.md "Metrics".

@@ -2,7 +2,6 @@ package web
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +16,14 @@ import (
 	"curtisanalytical.com/noplin/internal/store"
 	"curtisanalytical.com/noplin/internal/twofa"
 )
+
+// sessionRow is one active session shown on /account.
+type sessionRow struct {
+	ID        string
+	Kind      string // "Web" or "Sync API"
+	Created   string
+	IsCurrent bool
+}
 
 // accountData drives the /account page.
 type accountData struct {
@@ -37,6 +44,7 @@ type accountData struct {
 	BackupEnabled    bool
 	LastBackup       string
 	NextBackup       string
+	Sessions         []sessionRow
 }
 
 func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -71,7 +79,43 @@ func (h *Handler) handleAccount(w http.ResponseWriter, r *http.Request, user *mo
 		data.PendingSetup = true
 		data.Enrollment = enr
 	}
+	if sessions, err := h.auth.ListSessions(r.Context(), user.ID); err == nil {
+		for i := range sessions {
+			s := &sessions[i]
+			kind := "Sync API"
+			if s.Kind == model.SessionWeb {
+				kind = "Web"
+			}
+			data.Sessions = append(data.Sessions, sessionRow{
+				ID:        s.ID,
+				Kind:      kind,
+				Created:   formatTimeMS(s.CreatedTime),
+				IsCurrent: sess != nil && s.ID == sess.ID,
+			})
+		}
+	}
 	h.render(w, r, http.StatusOK, "account.html", "Account", user, sess, data)
+}
+
+// handleAccountSessionRevoke closes one of the user's sessions (web or API).
+func (h *Handler) handleAccountSessionRevoke(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	ok, err := h.auth.RevokeSession(r.Context(), user.ID, id)
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if ok {
+		h.audit.Record(r.Context(), user, user.Email, audit.SessionRevoke, id, "", h.clientIP(r))
+		if sess != nil && id == sess.ID {
+			// Revoked the session serving this request.
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		h.setFlash(w, "Session closed.")
+	}
+	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }
 
 // accountPasswordData drives the /account/password page.
@@ -114,8 +158,8 @@ func (h *Handler) handleAccountPassword(w http.ResponseWriter, r *http.Request, 
 	}
 	h.limiter.Reset(acctKey)
 	password := r.PostFormValue("password")
-	if len(password) < MinPasswordLen {
-		back(fmt.Sprintf("Choose a new password of at least %d characters.", MinPasswordLen))
+	if err := h.passwordPolicyError(password); err != nil {
+		back(err.Error())
 		return
 	}
 	if password != r.PostFormValue("confirm") {

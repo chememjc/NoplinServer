@@ -1505,14 +1505,29 @@ them when `node` is available.
 ## Security notes
 
 - **Passwords** are hashed with **bcrypt** (cost 12); plaintext is never stored.
+  Admin → Settings configures min length and optional complexity (uppercase,
+  lowercase, digit, special). Rules apply when a password is **set or changed**;
+  existing passwords are grandfathered. Admins can require a password change at
+  next web sign-in for one user or all users (sync API sessions are revoked and
+  blocked until the web change completes — Joplin clients have no equivalent
+  prompt).
 - **Sessions** are opaque tokens with a configurable TTL (`session_ttl_hours`,
-  default 12h) for both API and web, swept hourly.
+  default 12h) for both API and web, swept hourly. Users can list and close
+  their own web and sync sessions on **Account**. Disabling a user revokes all
+  of their sessions.
 - **2FA** (TOTP + recovery codes) is available for the web UI login — see
-  [Two-factor authentication](#two-factor-authentication-2fa).
+  [Two-factor authentication](#two-factor-authentication-2fa). The Joplin sync API
+  remains password-only by protocol (no change in v1.0.3).
 - **Rate limiting:** login endpoints (`POST /api/sessions` and `POST /login`)
   are per-client-IP rate limited (fixed window, `security.login_max_attempts`
   per `security.login_window`, both configurable — default 20 attempts per
-  15 minutes).
+  15 minutes), with a process-wide bcrypt concurrency cap
+  (`security.login_bcrypt_concurrency`, default 4). Unauthenticated public
+  share GETs use a separate budget (default 5× login max; see
+  `public_share_rate_multiplier` / `NOPLIN_SECURITY_PUBLIC_SHARE_*`). Limit
+  hits are written to the audit log (`security.rate_limit`); admins can enable
+  immediate or daily email alerts per attack class under Settings (SMTP
+  required).
 - **Trusted-proxy client IP resolution.** `X-Real-IP`/`X-Forwarded-For` are
   only honored — for rate limiting, the audit log, and any other client-IP use
   — when the request's direct peer is trusted, via one of two modes:

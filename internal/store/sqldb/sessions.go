@@ -36,6 +36,27 @@ func (q *queries) DeleteSession(ctx context.Context, id string) error {
 	return err
 }
 
+// SessionsByUser returns sessions for userID created at or after cutoff (still
+// inside the server TTL), newest first.
+func (q *queries) SessionsByUser(ctx context.Context, userID string, cutoff int64) ([]model.Session, error) {
+	rows, err := q.query(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE user_id = ? AND created_time >= ? ORDER BY created_time DESC`,
+		userID, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Session
+	for rows.Next() {
+		var s model.Session
+		if err := rows.Scan(&s.ID, &s.UserID, &s.Kind, &s.CSRFToken, &s.CreatedTime, &s.UpdatedTime); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // DeleteSessionsByUser revokes every session for a user (on password change /
 // admin reset), so a rotated credential actually evicts existing sessions.
 func (q *queries) DeleteSessionsByUser(ctx context.Context, userID string) error {

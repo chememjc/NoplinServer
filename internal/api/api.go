@@ -12,6 +12,7 @@ import (
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
+	"curtisanalytical.com/noplin/internal/securitynotify"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
@@ -34,10 +35,12 @@ type Server struct {
 	delta   *service.Delta
 	locks   *service.Locks
 	shares  *service.Shares
-	limiter *ratelimit.Limiter
-	trust   clientip.Trust
-	audit   *audit.Logger
-	metrics *metrics.Metrics
+	limiter         *ratelimit.Limiter
+	pubShareLimiter *ratelimit.Limiter
+	secNotify       *securitynotify.Notifier
+	trust           clientip.Trust
+	audit           *audit.Logger
+	metrics         *metrics.Metrics
 	// settings is the DB-backed runtime toggle layer. Nil until SetSettings
 	// runs, in which case featureEnabled falls back to the static config.
 	settings *settings.Service
@@ -136,6 +139,24 @@ func (s *Server) featureEnabled(name string) bool {
 func (s *Server) SetLoginLimiter(l *ratelimit.Limiter) {
 	if l != nil {
 		s.limiter = l
+	}
+}
+
+// SetPublicShareLimiter injects the unauthenticated public-share GET limiter.
+func (s *Server) SetPublicShareLimiter(l *ratelimit.Limiter) {
+	if l != nil {
+		s.pubShareLimiter = l
+	}
+}
+
+// SetSecurityNotify wires rate-limit audit/email alerting.
+func (s *Server) SetSecurityNotify(n *securitynotify.Notifier) {
+	s.secNotify = n
+}
+
+func (s *Server) rateLimitHit(r *http.Request, kind, detail string) {
+	if s.secNotify != nil {
+		s.secNotify.RateLimitHit(r.Context(), kind, s.trust.From(r), detail)
 	}
 }
 

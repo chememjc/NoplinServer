@@ -17,11 +17,14 @@ import (
 
 	"curtisanalytical.com/noplin/internal/api"
 	"curtisanalytical.com/noplin/internal/audit"
+	"curtisanalytical.com/noplin/internal/authcost"
 	"curtisanalytical.com/noplin/internal/backup"
 	"curtisanalytical.com/noplin/internal/config"
 	"curtisanalytical.com/noplin/internal/db"
+	"curtisanalytical.com/noplin/internal/email"
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/ratelimit"
+	"curtisanalytical.com/noplin/internal/securitynotify"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/setup"
@@ -281,6 +284,22 @@ func cmdServe(args []string) error {
 	}
 	loginLimiter := ratelimit.New(cfg.Security.LoginMaxAttempts, loginWindow)
 	apiSrv.SetLoginLimiter(loginLimiter)
+	pubShareMax := cfg.PublicShareMaxAttemptsEffective()
+	if pubShareMax <= 0 {
+		pubShareMax = cfg.Security.LoginMaxAttempts * 5
+	}
+	pubShareLimiter := ratelimit.New(pubShareMax, loginWindow)
+	apiSrv.SetPublicShareLimiter(pubShareLimiter)
+	authcost.Configure(cfg.Security.LoginBcryptConcurrency)
+	appName := "Noplin"
+	if set != nil {
+		if n := set.String(settings.BrandingAppName, ""); n != "" {
+			appName = n
+		}
+	}
+	secNotify := securitynotify.New(auditLog, st, set, logger, appName, cfg.BaseURL)
+	apiSrv.SetSecurityNotify(secNotify)
+	go secNotify.ScheduleDaily(ctx)
 	// The API and web share one quota provider (global default from settings).
 	quotaProvider := func() int64 {
 		return set.Int(settings.QuotaDefaultMaxTotalSize, cfg.Quota.DefaultMaxTotalSize)
@@ -322,17 +341,24 @@ func cmdServe(args []string) error {
 		// then on the admin settings page is authoritative.
 		webH := web.NewHandler(cfg, st, auth, items, shares, twoFA, nil, set, auditLog, logger, backupNow)
 		webH.SetLoginLimiter(loginLimiter)
+		webH.SetPublicShareLimiter(pubShareLimiter)
+		webH.SetSecurityNotify(secNotify)
 		webH.SetDBHandle(d)
 		webH.SetMetrics(met)
 		webH.SetVersion(version)
 		if err := webH.SeedSMTPFromConfig(ctx); err != nil {
 			logger.Error("smtp settings seeding failed", "err", err)
 		}
+		// Wire security-alert emails through the same dynamic SMTP path as
+		// password-reset (admin settings are live).
+		secNotify.SetMailer(func() email.Sender { return webH.Mailer() })
 		// The api server owns a separate service.Shares; give it the web
 		// handler's mail dispatcher so sync-API invites notify recipients too.
 		apiSrv.Shares().SetInviteNotifier(webH.InviteNotifier())
 		root.Handle("/", webH)
-		logger.Info("web ui enabled", "twofa", cfg.TwoFA.Enabled)
+		logger.Info("web ui enabled", "twofa", cfg.TwoFA.Enabled,
+			"public_share_rate_limit", pubShareMax,
+			"login_bcrypt_concurrency", cfg.Security.LoginBcryptConcurrency)
 	} else {
 		// Web UI disabled: no mailer configuration exists, so no invite notifier.
 		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

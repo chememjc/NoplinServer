@@ -13,6 +13,8 @@ import (
 
 	"curtisanalytical.com/noplin/internal/audit"
 	"curtisanalytical.com/noplin/internal/model"
+	"curtisanalytical.com/noplin/internal/securitynotify"
+	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
 )
@@ -31,7 +33,7 @@ func (h *Handler) featureDefs() []struct {
 	Key, Label string
 	ConfigDef  bool
 } {
-	return []struct {
+	defs := []struct {
 		Key, Label string
 		ConfigDef  bool
 	}{
@@ -44,6 +46,14 @@ func (h *Handler) featureDefs() []struct {
 		{settings.FeatureDeltaWithItems, "Delta with items (faster sync)", h.cfg.Features.DeltaWithItems},
 		{settings.FeatureMetrics, "Prometheus metrics", h.cfg.Metrics.Enabled},
 	}
+	// Security alert checkboxes (default off).
+	for _, a := range securitynotify.AlertSettingsMeta() {
+		defs = append(defs, struct {
+			Key, Label string
+			ConfigDef  bool
+		}{a.Key, a.Label, false})
+	}
+	return defs
 }
 
 type adminSettingsData struct {
@@ -69,6 +79,12 @@ type adminSettingsData struct {
 	// Version is the server build version, so an admin can tell what is
 	// actually running without shell access.
 	Version string
+	// Password policy (applied only when a password is set or changed).
+	PwMinLength      int
+	PwRequireUpper   bool
+	PwRequireLower   bool
+	PwRequireDigit   bool
+	PwRequireSpecial bool
 }
 
 func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
@@ -116,8 +132,14 @@ func (h *Handler) handleAdminSettings(w http.ResponseWriter, r *http.Request, us
 		h.serverError(w, r, err)
 		return
 	}
+	pol := service.PolicyFromSettings(h.settings)
 	h.render(w, r, http.StatusOK, "admin_settings.html", "Settings", user, sess, adminSettingsData{
 		Features:             feats,
+		PwMinLength:          pol.MinLength,
+		PwRequireUpper:       pol.RequireUpper,
+		PwRequireLower:       pol.RequireLower,
+		PwRequireDigit:       pol.RequireDigit,
+		PwRequireSpecial:     pol.RequireSpecial,
 		Quota:                quota,
 		QuotaMB:              formatMB(quota),
 		QuotaSrc:             quotaSrc,
@@ -166,8 +188,15 @@ func knownSettingKey(key string) bool {
 	case settings.FeatureSMTP, settings.FeatureTwoFA, settings.FeaturePublishing,
 		settings.FeatureFolderSharing, settings.FeatureWebJEXImport, settings.FeatureWebJEXExport,
 		settings.FeatureDeltaWithItems, settings.FeatureMetrics, settings.QuotaDefaultMaxTotalSize,
-		settings.BrandingAppName, settings.NotesMaxWidthDefault, settings.NotesMaxWidthOverride:
+		settings.BrandingAppName, settings.NotesMaxWidthDefault, settings.NotesMaxWidthOverride,
+		service.PasswordMinLength, service.PasswordRequireUpper, service.PasswordRequireLower,
+		service.PasswordRequireDigit, service.PasswordRequireSpecial:
 		return true
+	}
+	for _, a := range securitynotify.AlertSettingsMeta() {
+		if a.Key == key {
+			return true
+		}
 	}
 	return false
 }
@@ -205,6 +234,15 @@ func (h *Handler) handleAdminSettingSet(w http.ResponseWriter, r *http.Request, 
 		n = clampNoteWidth(n)
 		err = h.settings.SetInt(r.Context(), key, n)
 		detail = key + " = " + strconv.FormatInt(n, 10) + " px"
+	case key == service.PasswordMinLength:
+		n, perr := strconv.ParseInt(strings.TrimSpace(r.PostFormValue("value")), 10, 64)
+		if perr != nil || n < 1 || n > 72 {
+			h.setFlash(w, "Minimum password length must be between 1 and 72.")
+			http.Redirect(w, r, "/admin/settings", http.StatusSeeOther)
+			return
+		}
+		err = h.settings.SetInt(r.Context(), key, n)
+		detail = key + " = " + strconv.FormatInt(n, 10)
 	case key == settings.BrandingAppName:
 		v, verr := validateAppName(r.PostFormValue("value"))
 		if verr != nil {

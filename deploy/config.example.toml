@@ -301,6 +301,16 @@ trusted_proxy_count = 0
 # Env: NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS, NOPLIN_SECURITY_LOGIN_WINDOW
 login_max_attempts = 20
 login_window = "15m"
+# Unauthenticated public-share GET throttle. Default is login_max_attempts ×
+# public_share_rate_multiplier (20×5 = 100). Set public_share_max_attempts > 0
+# to override the product. Env:
+#   NOPLIN_SECURITY_PUBLIC_SHARE_RATE_MULTIPLIER
+#   NOPLIN_SECURITY_PUBLIC_SHARE_MAX_ATTEMPTS
+public_share_rate_multiplier = 5
+public_share_max_attempts = 0
+# Cap simultaneous bcrypt operations (login / password verify). Protects small
+# VPS CPUs under multi-IP sprays. Env: NOPLIN_SECURITY_LOGIN_BCRYPT_CONCURRENCY
+login_bcrypt_concurrency = 4
 # Max body size for web (non-import) requests, bytes. Env:
 # NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE
 max_web_request_size = 4194304

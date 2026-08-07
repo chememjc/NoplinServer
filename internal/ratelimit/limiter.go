@@ -19,7 +19,9 @@
 //     for the length of the window, which an attacker rotating source
 //     addresses (trivial with an IPv6 /64) turns into a memory-exhaustion
 //     primitive. Buckets here are fixed-size counters, swept incrementally on
-//     every call, and hard-capped.
+//     every call, and hard-capped. When the map is full of at-limit buckets
+//     and a new key cannot be tracked, Allow fails closed rather than
+//     permitting untracked traffic.
 package ratelimit
 
 import (
@@ -69,23 +71,38 @@ func New(max int, window time.Duration) *Limiter {
 	}
 }
 
+// Max returns the configured per-key event budget.
+func (l *Limiter) Max() int {
+	if l == nil {
+		return 0
+	}
+	return l.max
+}
+
 // Allow reports whether an event is permitted for every key, and records it
 // against all of them when so. Nothing is recorded when any key is exhausted,
 // so a saturated bucket cannot burn down the others' budgets.
+//
+// If the map is at capacity and a new key cannot be allocated, Allow returns
+// false (fail closed): better to refuse than to admit untracked traffic that
+// would defeat the limiter under a key-flooding attack.
 func (l *Limiter) Allow(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.allowedLocked(keys) {
 		return false
 	}
-	l.recordLocked(keys)
+	if !l.recordLocked(keys) {
+		return false
+	}
 	return true
 }
 
 // Allowed reports whether an event would be permitted, without recording it.
 // Used where the caller records conditionally — the per-account login bucket
 // counts failures only, so that a user who knows their own password can never
-// be locked out by someone else burning their budget.
+// be locked out by someone else burning their budget (until the account bucket
+// is already exhausted; callers may short-circuit bcrypt when !Allowed).
 func (l *Limiter) Allowed(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -93,10 +110,12 @@ func (l *Limiter) Allowed(keys ...string) bool {
 }
 
 // Record counts an event against every key without checking the limit.
-func (l *Limiter) Record(keys ...string) {
+// Returns false if a new key could not be allocated (caller may treat as
+// throttle). Existing keys are still incremented when possible.
+func (l *Limiter) Record(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.recordLocked(keys)
+	return l.recordLocked(keys)
 }
 
 // Reset clears the buckets for keys, e.g. on a successful authentication.
@@ -123,17 +142,18 @@ func (l *Limiter) allowedLocked(keys []string) bool {
 	return true
 }
 
-func (l *Limiter) recordLocked(keys []string) {
+// recordLocked increments every key. Returns false if any brand-new key could
+// not be inserted because the map is full of non-evictable (at-limit) buckets.
+func (l *Limiter) recordLocked(keys []string) bool {
 	now := l.now()
+	ok := true
 	for _, k := range keys {
 		b := l.buckets[k]
 		if b == nil || !now.Before(b.reset) {
 			if b == nil {
 				if !l.makeRoomLocked(now) {
-					// At capacity with nothing evictable. Skip creating a new
-					// bucket rather than growing without bound; the other keys
-					// in this call (and the caller's other limiter
-					// dimensions) still apply.
+					// Fail closed: cannot track this key under key-flood.
+					ok = false
 					continue
 				}
 				b = &bucket{}
@@ -144,6 +164,7 @@ func (l *Limiter) recordLocked(keys []string) {
 		}
 		b.count++
 	}
+	return ok
 }
 
 // sweepLocked deletes up to sweepBudget expired buckets. Amortized over calls
@@ -272,3 +293,37 @@ func SMTPTestActorKey(userID string) string { return "smtp-test:" + userID }
 // submission (up to 10 recipients) draws one token, bounding outbound mail
 // an authenticated account can originate.
 func LinkSendActorKey(userID string) string { return "linksend-actor:" + userID }
+
+// PublicShareIPKey throttles unauthenticated public-share page/API GETs per
+// client address (CPU protection for markdown/math render and metadata).
+func PublicShareIPKey(ip string) string { return "pubshare-ip:" + ip }
+
+// PublicShareIDKey throttles unauthenticated GETs against one share id.
+func PublicShareIDKey(shareID string) string { return "pubshare-id:" + shareID }
+
+// KindFromKey returns a short attack-class label from a limiter key prefix for
+// audit and alert messages.
+func KindFromKey(key string) string {
+	switch {
+	case strings.HasPrefix(key, "login-ip:"), strings.HasPrefix(key, "login-user:"):
+		return "login"
+	case strings.HasPrefix(key, "forgot-ip:"), strings.HasPrefix(key, "reset-user:"):
+		return "password_reset"
+	case strings.HasPrefix(key, "unlock-ip:"), strings.HasPrefix(key, "unlock-share:"):
+		return "share_unlock"
+	case strings.HasPrefix(key, "login2fa-ip:"), strings.HasPrefix(key, "login-2fa:"):
+		return "twofa"
+	case strings.HasPrefix(key, "anonedit-ip:"), strings.HasPrefix(key, "anonedit-share:"):
+		return "anon_edit"
+	case strings.HasPrefix(key, "share-invite:"):
+		return "share_invite"
+	case strings.HasPrefix(key, "pubshare-ip:"), strings.HasPrefix(key, "pubshare-id:"):
+		return "public_share"
+	case strings.HasPrefix(key, "smtp-test:"):
+		return "smtp_test"
+	case strings.HasPrefix(key, "linksend-actor:"):
+		return "link_send"
+	default:
+		return "rate_limit"
+	}
+}

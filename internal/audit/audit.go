@@ -19,7 +19,13 @@ import (
 const (
 	LoginSuccess      = "login.success"
 	LoginFailure      = "login.failure"
+	// RateLimitHit is recorded when a rate limiter refuses a request (login,
+	// public share, unlock, etc.). Target is the attack class; detail carries
+	// context; IP is the resolved client address.
+	RateLimitHit = "security.rate_limit"
 	Logout            = "logout"
+	// SessionRevoke is a user closing one of their own sessions from /account.
+	SessionRevoke = "user.session_revoke"
 	TwoFAEnroll       = "twofa.enroll"
 	TwoFADisable      = "twofa.disable"
 	TwoFAReset        = "twofa.reset"

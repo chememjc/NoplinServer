@@ -55,6 +55,7 @@ import (
 	"curtisanalytical.com/noplin/internal/metrics"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/ratelimit"
+	"curtisanalytical.com/noplin/internal/securitynotify"
 	"curtisanalytical.com/noplin/internal/service"
 	"curtisanalytical.com/noplin/internal/settings"
 	"curtisanalytical.com/noplin/internal/store"
@@ -103,15 +104,17 @@ type Handler struct {
 	mux          *http.ServeMux
 	templates    map[string]*template.Template
 	md           goldmark.Markdown
-	limiter      *ratelimit.Limiter
-	baseHost     string
-	backupNow    func(ctx context.Context) (string, error)
-	now          func() int64
-	trust        clientip.Trust
-	settings     *settings.Service
-	audit        *audit.Logger
-	metrics      *metrics.Metrics
-	dbHandle     *db.DB
+	limiter         *ratelimit.Limiter
+	pubShareLimiter *ratelimit.Limiter
+	secNotify       *securitynotify.Notifier
+	baseHost        string
+	backupNow       func(ctx context.Context) (string, error)
+	now             func() int64
+	trust           clientip.Trust
+	settings        *settings.Service
+	audit           *audit.Logger
+	metrics         *metrics.Metrics
+	dbHandle        *db.DB
 	// version is the server build version (SetVersion); shown in diagnostics
 	// such as the admin SMTP test email.
 	version string
@@ -251,6 +254,31 @@ func (h *Handler) SetLoginLimiter(l *ratelimit.Limiter) {
 	}
 }
 
+// SetPublicShareLimiter injects the higher-budget limiter for unauthenticated
+// public share GETs (default ~5× login max).
+func (h *Handler) SetPublicShareLimiter(l *ratelimit.Limiter) {
+	if l != nil {
+		h.pubShareLimiter = l
+	}
+}
+
+// SetSecurityNotify wires rate-limit audit/email alerting.
+func (h *Handler) SetSecurityNotify(n *securitynotify.Notifier) {
+	h.secNotify = n
+}
+
+// rateLimitRefuse audits a rate-limit hit for admin review / optional email.
+func (h *Handler) rateLimitRefuse(r *http.Request, kind, detail string) {
+	if h.secNotify != nil {
+		h.secNotify.RateLimitHit(r.Context(), kind, h.clientIP(r), detail)
+	}
+}
+
+// passwordPolicyError returns a user-visible error if password fails policy.
+func (h *Handler) passwordPolicyError(password string) error {
+	return service.ValidatePassword(password, service.PolicyFromSettings(h.settings))
+}
+
 // SetMetrics attaches a metrics recorder; nil disables instrumentation.
 func (h *Handler) SetMetrics(m *metrics.Metrics) { h.metrics = m }
 
@@ -269,6 +297,9 @@ func (h *Handler) versionString() string {
 // SetDBHandle wires the live database handle so the admin database page can
 // report health, schema version and table counts, and run pending migrations.
 func (h *Handler) SetDBHandle(d *db.DB) { h.dbHandle = d }
+
+// Mailer returns the live email sender (settings-backed when dynamic).
+func (h *Handler) Mailer() email.Sender { return h.mailer }
 
 // clientIP resolves the request's client IP honoring only trusted proxies.
 func (h *Handler) clientIP(r *http.Request) string { return h.trust.From(r) }
@@ -336,6 +367,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("GET /account", h.authed(h.handleAccount))
 	h.mux.HandleFunc("GET /account/password", h.authed(h.handleAccountPasswordForm))
 	h.mux.HandleFunc("POST /account/password", h.authed(h.handleAccountPassword))
+	h.mux.HandleFunc("POST /account/sessions/{id}/revoke", h.authed(h.handleAccountSessionRevoke))
 	h.mux.HandleFunc("POST /account/2fa/setup", h.authed(h.handleAccount2FASetup))
 	h.mux.HandleFunc("POST /account/2fa/enable", h.authed(h.handleAccount2FAEnable))
 	h.mux.HandleFunc("POST /account/2fa/disable", h.authed(h.handleAccount2FADisable))
@@ -401,9 +433,10 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /admin/users", h.adminOnly(h.handleAdminUserCreate))
 	h.mux.HandleFunc("POST /admin/users/{id}/toggle", h.adminOnly(h.handleAdminUserToggle))
 	h.mux.HandleFunc("POST /admin/users/{id}/password", h.adminOnly(h.handleAdminUserPassword))
+	h.mux.HandleFunc("POST /admin/users/{id}/force-reset", h.adminOnly(h.handleAdminUserForceReset))
+	h.mux.HandleFunc("POST /admin/users/force-reset-all", h.adminOnly(h.handleAdminUsersForceResetAll))
 	h.mux.HandleFunc("POST /admin/users/{id}/2fa/reset", h.adminOnly(h.handleAdminUser2FAReset))
 	h.mux.HandleFunc("POST /admin/users/{id}/2fa/require", h.adminOnly(h.handleAdminUser2FARequire))
-
 	h.mux.HandleFunc("POST /admin/users/{id}/quota", h.adminOnly(h.handleAdminUserQuota))
 
 	h.mux.HandleFunc("GET /admin/backup", h.adminOnly(h.handleAdminBackup))

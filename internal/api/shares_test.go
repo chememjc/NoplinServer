@@ -105,7 +105,8 @@ func TestShareCreatePersistsMasterKeyID(t *testing.T) {
 
 // TestUserPublicKey covers BUG 1: the response must carry the ppk's own id
 // and keySize (not the account id), for a user who published one; a user
-// with no ppk gets today's empty best-effort fields; an unknown email 404s.
+// with no ppk gets today's empty best-effort fields; an unknown email returns
+// the same empty 200 (anti-enumeration).
 func TestUserPublicKey(t *testing.T) {
 	e := newTestEnv(t)
 
@@ -173,10 +174,18 @@ func TestUserPublicKey(t *testing.T) {
 		t.Fatalf("expected empty ppk fields, got %+v", empty)
 	}
 
-	// Unknown email 404s.
-	status, _, _ := e.request(t, "GET", "/api/users/nobody@nowhere.invalid/public_key", "", nil, nil)
-	if status != 404 {
-		t.Fatalf("unknown email status = %d, want 404", status)
+	// Unknown email returns the same empty body as a known user without a
+	// ppk (anti-enumeration; matches the web recipient-key path).
+	var nobody struct {
+		ID        string `json:"id"`
+		KeySize   int    `json:"keySize"`
+		PublicKey string `json:"publicKey"`
+	}
+	if status := e.requestJSON(t, "GET", "/api/users/nobody@nowhere.invalid/public_key", nil, &nobody); status != 200 {
+		t.Fatalf("unknown email status = %d, want 200 empty", status)
+	}
+	if nobody.ID != "" || nobody.PublicKey != "" {
+		t.Fatalf("unknown email must look like no-key, got %+v", nobody)
 	}
 }
 

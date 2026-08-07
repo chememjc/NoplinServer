@@ -22,6 +22,7 @@ type sessionRequest struct {
 func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	ip := s.trust.From(r)
 	if !s.limiter.Allow(ratelimit.LoginIPKey(ip)) {
+		s.rateLimitHit(r, "login", "login-ip exhausted")
 		w.Header().Set("Retry-After", "300")
 		s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many login attempts. Please try again later."})
 		return
@@ -44,18 +45,16 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		req.Password = r.PostFormValue("password")
 	}
 
-	// Per-account throttling on the FAILURE path only — see the long comment
-	// in web/auth.go. Gating before verification would let anyone who knows an
-	// email address lock its owner out; this way a correct password always
-	// works and only failed guesses are rate-limited. The limiter instance is
-	// shared with the web UI (wired in cmd/noplin/serve.go), so the two
-	// surfaces draw on one budget per account rather than two.
+	// Per-account failure budget (shared with web): recorded only after a bad
+	// password so a correct password never locks the owner out. IP limit +
+	// bcrypt concurrency bound CPU under multi-IP spray.
 	acctKey := ratelimit.LoginAccountKey(req.Email)
 	sess, user, err := s.auth.Login(r.Context(), req.Email, req.Password, model.SessionAPI)
 	if errors.Is(err, service.ErrBadCredentials) {
 		s.limiter.Record(acctKey)
 		s.audit.Record(r.Context(), nil, req.Email, audit.LoginFailure, "api", "bad credentials", ip)
 		if !s.limiter.Allowed(acctKey) {
+			s.rateLimitHit(r, "login", "login-user exhausted after failure")
 			w.Header().Set("Retry-After", "300")
 			s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many failed attempts for this account. Please try again later."})
 			return

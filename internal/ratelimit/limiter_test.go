@@ -101,6 +101,29 @@ func TestKeyFloodIsMemoryBounded(t *testing.T) {
 	}
 }
 
+// TestFailClosedWhenMapFullOfAtLimitBuckets: once every tracked bucket is at
+// the limit and the map is full, new keys must be refused rather than admitted
+// untracked (the prior fail-open hole).
+func TestFailClosedWhenMapFullOfAtLimitBuckets(t *testing.T) {
+	l, _ := newTestLimiter(1, time.Hour)
+	l.maxKeys = 8
+	for i := range 8 {
+		if !l.Allow("ip:" + strconv.Itoa(i)) {
+			t.Fatalf("seed %d should be allowed", i)
+		}
+		// Exhaust each to at-limit so makeRoom will not evict them.
+		if l.Allow("ip:" + strconv.Itoa(i)) {
+			t.Fatalf("seed %d second hit should exhaust", i)
+		}
+	}
+	if l.Allow("ip:fresh-attacker") {
+		t.Fatal("new key must be refused when map is full of at-limit buckets")
+	}
+	if got := len(l.buckets); got > l.maxKeys {
+		t.Fatalf("buckets = %d, want <= %d", got, l.maxKeys)
+	}
+}
+
 func TestExpiredBucketsAreSweptWithinWindow(t *testing.T) {
 	l, now := newTestLimiter(5, time.Minute)
 	for i := range 200 {

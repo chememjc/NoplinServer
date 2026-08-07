@@ -170,9 +170,9 @@ func (h *Handler) handleReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	password := r.PostFormValue("password")
-	if len(password) < MinPasswordLen {
+	if err := h.passwordPolicyError(password); err != nil {
 		h.render(w, r, http.StatusOK, "reset.html", "Reset password", nil, nil,
-			resetData{Token: raw, Error: "Choose a password of at least 8 characters."})
+			resetData{Token: raw, Error: err.Error()})
 		return
 	}
 	// Reject reuse of the current password, so an emailed reset (which also

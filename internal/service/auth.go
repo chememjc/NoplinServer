@@ -4,8 +4,7 @@ import (
 	"context"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
+	"curtisanalytical.com/noplin/internal/authcost"
 	"curtisanalytical.com/noplin/internal/model"
 	"curtisanalytical.com/noplin/internal/store"
 )
@@ -21,7 +20,7 @@ type Auth struct {
 // compared against when the account doesn't exist, so unknown-email and
 // wrong-password failures take the same time.
 var timingDummyHash = func() []byte {
-	h, err := bcrypt.GenerateFromPassword([]byte(model.NewID()), 12)
+	h, err := authcost.Generate([]byte(model.NewID()), 12)
 	if err != nil {
 		panic(err)
 	}
@@ -70,13 +69,42 @@ func (a *Auth) VerifyPassword(ctx context.Context, email, password string) (*mod
 	}
 	if user == nil || !user.Enabled {
 		// Burn comparable time so account probing can't use timing.
-		bcrypt.CompareHashAndPassword(timingDummyHash, []byte(password))
+		_ = authcost.Compare(timingDummyHash, []byte(password))
 		return nil, ErrBadCredentials
 	}
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+	if authcost.Compare([]byte(user.PasswordHash), []byte(password)) != nil {
 		return nil, ErrBadCredentials
 	}
 	return user, nil
+}
+
+// ListSessions returns the caller's non-expired sessions (any kind), newest first.
+func (a *Auth) ListSessions(ctx context.Context, userID string) ([]model.Session, error) {
+	cutoff := a.now() - a.ttl.Milliseconds()
+	return a.st.Read().SessionsByUser(ctx, userID, cutoff)
+}
+
+// RevokeSession deletes one of the user's sessions. Returns true if a row was removed.
+func (a *Auth) RevokeSession(ctx context.Context, userID, sessionID string) (bool, error) {
+	if sessionID == "" {
+		return false, nil
+	}
+	var deleted bool
+	err := a.st.WriteTx(ctx, func(q store.Q) error {
+		sess, err := q.SessionByID(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if sess == nil || sess.UserID != userID {
+			return nil
+		}
+		if err := q.DeleteSession(ctx, sessionID); err != nil {
+			return err
+		}
+		deleted = true
+		return nil
+	})
+	return deleted, err
 }
 
 // CreateSession issues a new session for an already-authenticated user.

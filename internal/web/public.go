@@ -105,17 +105,26 @@ func (h *Handler) handlePublicShare(w http.ResponseWriter, r *http.Request) {
 		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
 		return
 	}
+	ip := h.clientIP(r)
+	if h.pubShareLimiter != nil && !h.pubShareLimiter.Allow(ratelimit.PublicShareIPKey(ip), ratelimit.PublicShareIDKey(id)) {
+		h.rateLimitRefuse(r, "public_share", "GET /shares/{id}")
+		w.Header().Set("Retry-After", "300")
+		http.Error(w, "Too many requests. Please try again later.", http.StatusTooManyRequests)
+		return
+	}
 	share, err := h.shares.PublicNoteShare(r.Context(), id)
 	if err != nil {
 		h.publicServerError(w, err)
 		return
 	}
 	if share == nil {
+		// PublicNoteShare treats expiry as not-found (API parity). The web
+		// page still offers a dedicated expired message when the row exists.
+		if exp, eerr := h.shares.IsExpiredPublicNote(r.Context(), id); eerr == nil && exp {
+			h.renderPublic(w, http.StatusOK, publicShareData{Expired: true})
+			return
+		}
 		h.renderPublic(w, http.StatusNotFound, publicShareData{NotFound: true})
-		return
-	}
-	if share.ExpiresTime > 0 && h.now() > share.ExpiresTime {
-		h.renderPublic(w, http.StatusOK, publicShareData{Expired: true})
 		return
 	}
 	if share.PasswordHash != "" && !h.isUnlocked(r, share) {

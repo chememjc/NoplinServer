@@ -163,6 +163,11 @@ func cmdUser(args []string) error {
 			if err := q.UpdateUser(ctx, u); err != nil {
 				return err
 			}
+			if !u.Enabled {
+				if err := q.DeleteSessionsByUser(ctx, u.ID); err != nil {
+					return err
+				}
+			}
 			fmt.Printf("%s %sd\n", u.Email, sub)
 			return nil
 		})

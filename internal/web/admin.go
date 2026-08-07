@@ -122,11 +122,10 @@ func (h *Handler) handleAdminUserCreate(w http.ResponseWriter, r *http.Request, 
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
-	// The self-service reset path enforces a floor; admin-created accounts
-	// must not be able to sit below it, especially since an admin can create
-	// other admins and the sync API accepts that password as a single factor.
-	if len(password) < MinPasswordLen {
-		h.setFlash(w, fmt.Sprintf("Password must be at least %d characters.", MinPasswordLen))
+	// Admin-created accounts must meet the live password policy; the sync API
+	// accepts that password as a single factor.
+	if err := h.passwordPolicyError(password); err != nil {
+		h.setFlash(w, err.Error())
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}
@@ -245,7 +244,15 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 		target.Enabled = !target.Enabled
 		target.UpdatedTime = h.now()
 		email, nowEnabled = target.Email, target.Enabled
-		return q.UpdateUser(r.Context(), target)
+		if err := q.UpdateUser(r.Context(), target); err != nil {
+			return err
+		}
+		// Disabling must evict every live session so a re-enable does not
+		// resurrect stolen API/web tokens.
+		if !target.Enabled {
+			return q.DeleteSessionsByUser(r.Context(), target.ID)
+		}
+		return nil
 	})
 	if err != nil {
 		h.serverError(w, r, err)
@@ -253,11 +260,90 @@ func (h *Handler) handleAdminUserToggle(w http.ResponseWriter, r *http.Request, 
 	}
 	if found {
 		act := audit.UserDisable
+		detail := ""
 		if nowEnabled {
 			act = audit.UserEnable
+		} else {
+			detail = "sessions_revoked=true"
 		}
-		h.audit.Record(r.Context(), user, "", act, email, "", h.clientIP(r))
+		h.audit.Record(r.Context(), user, "", act, email, detail, h.clientIP(r))
 	}
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// handleAdminUserForceReset flags must-change without setting a new password.
+func (h *Handler) handleAdminUserForceReset(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	id := r.PathValue("id")
+	var email string
+	err := h.st.WriteTx(r.Context(), func(q store.Q) error {
+		target, err := q.UserByID(r.Context(), id)
+		if err != nil || target == nil {
+			return err
+		}
+		email = target.Email
+		target.MustChangePassword = true
+		target.UpdatedTime = h.now()
+		if err := q.UpdateUser(r.Context(), target); err != nil {
+			return err
+		}
+		return q.DeleteSessionsByUser(r.Context(), target.ID)
+	})
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	if id == user.ID {
+		if err := h.reissueSession(w, r, user); err != nil {
+			h.serverError(w, r, err)
+			return
+		}
+	}
+	h.audit.Record(r.Context(), user, "", audit.UserForceReset, email, "set=true", h.clientIP(r))
+	h.setFlash(w, "User must change password at next web sign-in (sync blocked until then).")
+	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+}
+
+// handleAdminUsersForceResetAll flags must-change for every account.
+func (h *Handler) handleAdminUsersForceResetAll(w http.ResponseWriter, r *http.Request, user *model.User, sess *model.Session) {
+	if r.PostFormValue("confirm") != "1" {
+		h.setFlash(w, "Confirm the bulk password-change requirement first.")
+		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
+		return
+	}
+	var n int
+	err := h.st.WriteTx(r.Context(), func(q store.Q) error {
+		users, err := q.ListUsers(r.Context())
+		if err != nil {
+			return err
+		}
+		now := h.now()
+		for i := range users {
+			u := &users[i]
+			u.MustChangePassword = true
+			u.UpdatedTime = now
+			if err := q.UpdateUser(r.Context(), u); err != nil {
+				return err
+			}
+			if err := q.DeleteSessionsByUser(r.Context(), u.ID); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	// Re-issue admin session so they are not locked out mid-click.
+	if err := h.reissueSession(w, r, user); err != nil {
+		h.serverError(w, r, err)
+		return
+	}
+	// Keep must-change on the admin so they still rotate their own password.
+	user.MustChangePassword = true
+	h.audit.Record(r.Context(), user, "", audit.UserForceReset, "all", "count="+strconv.Itoa(n), h.clientIP(r))
+	h.setFlash(w, "All users must change password at next web sign-in. Sync clients are blocked until each user completes that change.")
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 
@@ -265,8 +351,8 @@ func (h *Handler) handleAdminUserPassword(w http.ResponseWriter, r *http.Request
 	id := r.PathValue("id")
 	password := r.PostFormValue("password")
 	forceReset := r.PostFormValue("force_reset") != ""
-	if len(password) < MinPasswordLen {
-		h.setFlash(w, fmt.Sprintf("New password must be at least %d characters.", MinPasswordLen))
+	if err := h.passwordPolicyError(password); err != nil {
+		h.setFlash(w, err.Error())
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 		return
 	}

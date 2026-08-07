@@ -38,6 +38,10 @@
             <label class="check"><input type="checkbox" name="force_reset" value="1"> must change at next login</label>
             <button type="submit" class="linkbtn">Reset</button>
           </form>
+          <form class="inline" method="post" action="/admin/users/{{.ID}}/force-reset">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <button type="submit" class="linkbtn" title="Keep current password; require change on next web sign-in (blocks sync until done)">Require password change</button>
+          </form>
           {{if $.Data.TwoFA}}
             <form class="inline" method="post" action="/admin/users/{{.ID}}/2fa/require">
               <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
@@ -60,6 +64,16 @@
     {{end}}
   </tbody>
 </table>
+
+<section class="card">
+  <h2>Require password change for all users</h2>
+  <p class="muted">Sets the must-change flag on every account and revokes all sessions. Joplin clients cannot sync until each user signs in to the <strong>web</strong> UI and sets a new password. There is no equivalent prompt in the Joplin apps.</p>
+  <form method="post" action="/admin/users/force-reset-all" class="stack">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label class="check"><input type="checkbox" name="confirm" value="1" required> I understand sync will stop for all users until they change passwords on the web</label>
+    <button type="submit" class="danger">Require password change for all users</button>
+  </form>
+</section>
 
 <h2>Add user</h2>
 <form class="stack narrow" method="post" action="/admin/users">

@@ -101,6 +101,14 @@ type Security struct {
 	LoginWindow       string   `toml:"login_window"`
 	MaxWebRequestSize int64    `toml:"max_web_request_size"`
 
+	// PublicShareRateMultiplier scales login_max_attempts for unauthenticated
+	// public-share GET throttling (default 5 → 100 if login max is 20).
+	// PublicShareMaxAttempts, when >0, overrides the derived value.
+	PublicShareRateMultiplier int `toml:"public_share_rate_multiplier"`
+	PublicShareMaxAttempts    int `toml:"public_share_max_attempts"`
+	// LoginBcryptConcurrency caps simultaneous bcrypt operations process-wide.
+	LoginBcryptConcurrency int `toml:"login_bcrypt_concurrency"`
+
 	// Listener timeouts. ReadHeaderTimeout alone leaves a slow-body and an
 	// idle-keep-alive hole: Go derives IdleTimeout from ReadTimeout, so with
 	// both unset a connection that completes its headers is never reaped.
@@ -195,10 +203,13 @@ func Default() Config {
 		Quota: Quota{DefaultMaxTotalSize: 5 << 30},
 		Setup: Setup{RequireWizard: false},
 		Security: Security{
-			LoginMaxAttempts:  20,
-			LoginWindow:       "15m",
-			MaxWebRequestSize: 4 << 20,
-			ReadHeaderTimeout: "15s",
+			LoginMaxAttempts:          20,
+			LoginWindow:               "15m",
+			PublicShareRateMultiplier: 5,
+			PublicShareMaxAttempts:    0, // 0 = login_max * multiplier
+			LoginBcryptConcurrency:    4,
+			MaxWebRequestSize:         4 << 20,
+			ReadHeaderTimeout:         "15s",
 			// Generous enough for a large item upload, short enough to bound
 			// a slow-body attacker. Behind the documented nginx these apply
 			// to the buffered proxy hop, not the client's link speed.
@@ -311,6 +322,15 @@ func (c Config) Validate() error {
 	if c.Security.LoginMaxAttempts <= 0 {
 		return fmt.Errorf("security.login_max_attempts must be positive")
 	}
+	if c.Security.PublicShareRateMultiplier < 0 {
+		return fmt.Errorf("security.public_share_rate_multiplier must not be negative")
+	}
+	if c.Security.PublicShareMaxAttempts < 0 {
+		return fmt.Errorf("security.public_share_max_attempts must not be negative")
+	}
+	if c.Security.LoginBcryptConcurrency < 0 {
+		return fmt.Errorf("security.login_bcrypt_concurrency must not be negative")
+	}
 	if _, err := c.LoginWindow(); err != nil {
 		return err
 	}
@@ -416,6 +436,20 @@ func (c Config) LoginWindow() (time.Duration, error) {
 		return 0, fmt.Errorf("security.login_window %q must be a positive duration (e.g. \"15m\")", c.Security.LoginWindow)
 	}
 	return d, nil
+}
+
+// PublicShareMaxAttemptsEffective is the per-key budget for unauthenticated
+// public-share GETs. Explicit public_share_max_attempts wins; otherwise
+// login_max_attempts * public_share_rate_multiplier (default multiplier 5).
+func (c Config) PublicShareMaxAttemptsEffective() int {
+	if c.Security.PublicShareMaxAttempts > 0 {
+		return c.Security.PublicShareMaxAttempts
+	}
+	mult := c.Security.PublicShareRateMultiplier
+	if mult <= 0 {
+		mult = 5
+	}
+	return c.Security.LoginMaxAttempts * mult
 }
 
 // BackupInterval parses the backup interval duration.
@@ -529,6 +563,9 @@ func applyEnv(c *Config) {
 	num("NOPLIN_SECURITY_TRUSTED_PROXY_COUNT", &c.Security.TrustedProxyCount)
 	num("NOPLIN_SECURITY_LOGIN_MAX_ATTEMPTS", &c.Security.LoginMaxAttempts)
 	str("NOPLIN_SECURITY_LOGIN_WINDOW", &c.Security.LoginWindow)
+	num("NOPLIN_SECURITY_PUBLIC_SHARE_RATE_MULTIPLIER", &c.Security.PublicShareRateMultiplier)
+	num("NOPLIN_SECURITY_PUBLIC_SHARE_MAX_ATTEMPTS", &c.Security.PublicShareMaxAttempts)
+	num("NOPLIN_SECURITY_LOGIN_BCRYPT_CONCURRENCY", &c.Security.LoginBcryptConcurrency)
 	i64("NOPLIN_SECURITY_MAX_WEB_REQUEST_SIZE", &c.Security.MaxWebRequestSize)
 	str("NOPLIN_SECURITY_READ_HEADER_TIMEOUT", &c.Security.ReadHeaderTimeout)
 	str("NOPLIN_SECURITY_READ_TIMEOUT", &c.Security.ReadTimeout)

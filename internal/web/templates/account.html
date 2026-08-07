@@ -7,6 +7,32 @@
   <p><a href="/account/password">Change password</a></p>
 </section>
 
+<section class="card" id="sessions">
+  <h2>Active sessions</h2>
+  <p class="muted">Web browser sessions and Joplin sync (API) sessions. Closing a sync session forces that device to sign in again.</p>
+  {{if .Data.Sessions}}
+  <table class="grid">
+    <thead><tr><th>Type</th><th>Started</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.Sessions}}
+      <tr>
+        <td>{{.Kind}}{{if .IsCurrent}} <span class="muted">(this browser)</span>{{end}}</td>
+        <td>{{.Created}}</td>
+        <td>
+          <form class="inline" method="post" action="/account/sessions/{{.ID}}/revoke">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <button type="submit" class="linkbtn">{{if .IsCurrent}}Sign out this browser{{else}}Close{{end}}</button>
+          </form>
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p class="muted">No active sessions found.</p>
+  {{end}}
+</section>
+
 <section class="card" id="twofa">
   <h2>Two-factor authentication</h2>
 

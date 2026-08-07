@@ -21,15 +21,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Version stamp: git describe when available. With the v1.0.2 tag present,
-# describe output is used as-is (v1.0.2, or v1.0.2-<n>-g<hash> for later
-# commits). A tagless bare-hash result is normalized to v1.0.2-g<hash>[-dirty];
-# git being unavailable falls back to v1.0.2.
+# Version stamp: git describe when available. With the v1.0.3 tag present,
+# describe output is used as-is (v1.0.3, or v1.0.3-<n>-g<hash> for later
+# commits). A tagless bare-hash result is normalized to v1.0.3-g<hash>[-dirty];
+# git being unavailable falls back to v1.0.3.
 if [ -z "${VERSION:-}" ]; then
-    raw="$(git describe --tags --always --dirty 2>/dev/null || echo v1.0.2)"
+    raw="$(git describe --tags --always --dirty 2>/dev/null || echo v1.0.3)"
     case "$raw" in
         *.*) VERSION="$raw" ;;
-        *)   VERSION="v1.0.2-g${raw}" ;;
+        *)   VERSION="v1.0.3-g${raw}" ;;
     esac
 fi
 

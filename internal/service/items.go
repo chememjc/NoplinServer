@@ -134,12 +134,12 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
-	limit := s.maxItemSize
+	// Create-path size budget uses the uploader (they become owner). Update
+	// path re-checks against the item owner's MaxItemSize inside the tx so a
+	// collaborator cannot grow a shared item past the owner's per-item cap.
+	createLimit := s.maxItemSize
 	if user.MaxItemSize > 0 {
-		limit = user.MaxItemSize
-	}
-	if limit > 0 && int64(len(content)) > limit {
-		return nil, fmt.Errorf("%w: %d bytes exceeds the %d byte limit", ErrTooLarge, len(content), limit)
+		createLimit = user.MaxItemSize
 	}
 
 	it := &model.Item{
@@ -186,6 +186,9 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 			now = existing.UpdatedTime + 1
 		}
 		if existing == nil {
+			if createLimit > 0 && int64(len(content)) > createLimit {
+				return fmt.Errorf("%w: %d bytes exceeds the %d byte limit", ErrTooLarge, len(content), createLimit)
+			}
 			// Create. The uploader owns the new item and gets an access row.
 			// Uploading a shared item (share_id set) requires write permission
 			// on that share.
@@ -224,6 +227,25 @@ func (s *Items) save(ctx context.Context, user *model.User, name string, content
 		}
 		if !ok {
 			return ErrReadOnlyItem
+		}
+		// Size limit is the item owner's, not the editor's: storage and
+		// quota are owner-charged.
+		limit := s.maxItemSize
+		if existing.UserID == user.ID {
+			if user.MaxItemSize > 0 {
+				limit = user.MaxItemSize
+			}
+		} else {
+			owner, oerr := q.UserByID(ctx, existing.UserID)
+			if oerr != nil {
+				return oerr
+			}
+			if owner != nil && owner.MaxItemSize > 0 {
+				limit = owner.MaxItemSize
+			}
+		}
+		if limit > 0 && int64(len(content)) > limit {
+			return fmt.Errorf("%w: %d bytes exceeds the %d byte limit", ErrTooLarge, len(content), limit)
 		}
 		// If this update moves the item into a DIFFERENT share, the caller must
 		// be allowed to place items into that share — otherwise a read-only

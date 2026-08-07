@@ -32,7 +32,9 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Per-IP first: it is the bucket that protects the CPU, so it is checked
 	// before any bcrypt work happens.
-	if !h.limiter.Allow(ratelimit.LoginIPKey(h.clientIP(r))) {
+	ip := h.clientIP(r)
+	if !h.limiter.Allow(ratelimit.LoginIPKey(ip)) {
+		h.rateLimitRefuse(r, "login", "login-ip exhausted")
 		h.renderLoginError(w, r, "Too many attempts. Please wait a few minutes and try again.")
 		return
 	}
@@ -40,23 +42,17 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	email := r.PostFormValue("email")
 	password := r.PostFormValue("password")
 
-	// Per-account throttling applies to the FAILURE path only.
-	//
-	// Keying on the IP alone leaves password spraying from a botnet
-	// unthrottled. But gating the whole handler on a per-account counter hands
-	// anyone who knows an email address a lockout button: 20 wrong guesses and
-	// the real owner is refused for the rest of the window even with the
-	// correct password. So the password is verified first, and the account
-	// bucket only decides how a *failed* attempt is answered. A user who knows
-	// their own password is therefore never locked out, while a spraying
-	// attacker still pays a bcrypt and an IP-bucket slot per guess.
+	// Per-account throttling applies to the FAILURE path only (see historical
+	// comment): a correct password always works; only failed guesses fill the
+	// account bucket. IP limit + bcrypt concurrency bound CPU under spray.
 	acctKey := ratelimit.LoginAccountKey(email)
 	user, err := h.auth.VerifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, service.ErrBadCredentials) {
 			h.limiter.Record(acctKey)
-			h.audit.Record(r.Context(), nil, email, audit.LoginFailure, "web", "bad credentials", h.clientIP(r))
+			h.audit.Record(r.Context(), nil, email, audit.LoginFailure, "web", "bad credentials", ip)
 			if !h.limiter.Allowed(acctKey) {
+				h.rateLimitRefuse(r, "login", "login-user exhausted after failure")
 				h.renderLoginError(w, r, "Too many failed attempts for this account. Please wait a few minutes and try again.")
 				return
 			}

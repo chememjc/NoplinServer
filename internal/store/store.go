@@ -67,6 +67,8 @@ type Q interface {
 	// Sessions
 	CreateSession(ctx context.Context, s *model.Session) error
 	SessionByID(ctx context.Context, id string) (*model.Session, error)
+	// SessionsByUser lists non-expired sessions for the user (created_time >= cutoff), newest first.
+	SessionsByUser(ctx context.Context, userID string, cutoff int64) ([]model.Session, error)
 	DeleteSession(ctx context.Context, id string) error
 	DeleteSessionsByUser(ctx context.Context, userID string) error
 	DeleteSessionsBefore(ctx context.Context, cutoff int64) (int64, error)

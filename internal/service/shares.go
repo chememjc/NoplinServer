@@ -1180,11 +1180,12 @@ func (s *Shares) NoteUserShare(ctx context.Context, owner *model.User, noteJopID
 }
 
 // PublicNoteShare returns a published (type-1) note share by id for the public
-// endpoint. Folder shares, unknown ids, and suspended links return (nil, nil).
-// This is the single chokepoint for every anonymous type-1 entry point (public
-// page, unlock, resource, anonymous edit, and the no-session API GET), so the
-// suspend gate here covers all of them at once — a paused link is
-// indistinguishable from a non-existent one to a visitor.
+// endpoint. Folder shares, unknown ids, suspended links, and expired links
+// return (nil, nil). This is the single chokepoint for every anonymous type-1
+// entry point (public page, unlock, resource, anonymous edit, and the
+// no-session API GET), so the suspend/expiry gates here cover all of them at
+// once — a paused or expired link is indistinguishable from a non-existent one
+// to a visitor.
 func (s *Shares) PublicNoteShare(ctx context.Context, shareID string) (*model.Share, error) {
 	share, err := s.st.Read().ShareByID(ctx, shareID)
 	if err != nil {
@@ -1193,7 +1194,31 @@ func (s *Shares) PublicNoteShare(ctx context.Context, shareID string) (*model.Sh
 	if share == nil || share.Type != model.ShareNote || share.Suspended {
 		return nil, nil
 	}
+	if share.ExpiresTime > 0 {
+		now := time.Now().UnixMilli()
+		if now >= share.ExpiresTime {
+			return nil, nil
+		}
+	}
 	return share, nil
+}
+
+// IsExpiredPublicNote reports whether id is a type-1 publish link that exists
+// but is past expires_time (and not suspended). Used by the web UI to show an
+// "expired" page instead of a generic 404; the unauthenticated API still
+// returns not-found via PublicNoteShare.
+func (s *Shares) IsExpiredPublicNote(ctx context.Context, shareID string) (bool, error) {
+	share, err := s.st.Read().ShareByID(ctx, shareID)
+	if err != nil {
+		return false, err
+	}
+	if share == nil || share.Type != model.ShareNote || share.Suspended {
+		return false, nil
+	}
+	if share.ExpiresTime <= 0 {
+		return false, nil
+	}
+	return time.Now().UnixMilli() >= share.ExpiresTime, nil
 }
 
 // RecipientPpk is a user's published public-key-pair (ppk), as read from their
@@ -1216,8 +1241,11 @@ func (s *Shares) PublicKeyForEmail(ctx context.Context, email string) (Recipient
 	if err != nil {
 		return RecipientPpk{}, err
 	}
+	// Unknown email returns a zero-valued ppk (same as a known user without a
+	// published key), matching the web anti-enumeration path. Callers must not
+	// treat empty fields as "account missing" for probing.
 	if u == nil {
-		return RecipientPpk{}, fmt.Errorf("%w: no user with email %q", ErrNotFound, email)
+		return RecipientPpk{}, nil
 	}
 	content, err := q.ItemContentByOwnerName(ctx, u.ID, "info.json")
 	if err != nil {

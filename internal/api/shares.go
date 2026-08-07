@@ -126,7 +126,15 @@ func (s *Server) handleShareGet(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errNotFound("Not found"))
 		return
 	}
-	share, err := s.shares.PublicNoteShare(r.Context(), r.PathValue("id"))
+	ip := s.trust.From(r)
+	shareID := r.PathValue("id")
+	if s.pubShareLimiter != nil && !s.pubShareLimiter.Allow(ratelimit.PublicShareIPKey(ip), ratelimit.PublicShareIDKey(shareID)) {
+		s.rateLimitHit(r, "public_share", "GET /api/shares/{id}")
+		w.Header().Set("Retry-After", "300")
+		s.writeError(w, r, &Error{HTTPCode: http.StatusTooManyRequests, Message: "Too many requests. Please try again later."})
+		return
+	}
+	share, err := s.shares.PublicNoteShare(r.Context(), shareID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

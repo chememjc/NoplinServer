@@ -27,6 +27,66 @@
   </tbody>
 </table>
 
+<h2 id="password-policy">Password policy</h2>
+<div class="card">
+  <p class="muted">Applies when a password is <strong>set or changed</strong> (web account, reset link, admin create/reset). Existing passwords are grandfathered until the user changes them. Does not affect Joplin sync login shape (still email+password only).</p>
+  <form method="post" action="/admin/settings/password.min_length" class="stack narrow">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label>Minimum length
+      <input type="number" name="value" min="1" max="72" value="{{.Data.PwMinLength}}">
+    </label>
+    <button type="submit">Save minimum length</button>
+  </form>
+  <table class="grid">
+    <tbody>
+      <tr>
+        <td>Require uppercase</td>
+        <td>{{if .Data.PwRequireUpper}}on{{else}}off{{end}}</td>
+        <td>
+          <form class="inline" method="post" action="/admin/settings/password.require_upper">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="hidden" name="value" value="{{if .Data.PwRequireUpper}}false{{else}}true{{end}}">
+            <button type="submit">Turn {{if .Data.PwRequireUpper}}off{{else}}on{{end}}</button>
+          </form>
+        </td>
+      </tr>
+      <tr>
+        <td>Require lowercase</td>
+        <td>{{if .Data.PwRequireLower}}on{{else}}off{{end}}</td>
+        <td>
+          <form class="inline" method="post" action="/admin/settings/password.require_lower">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="hidden" name="value" value="{{if .Data.PwRequireLower}}false{{else}}true{{end}}">
+            <button type="submit">Turn {{if .Data.PwRequireLower}}off{{else}}on{{end}}</button>
+          </form>
+        </td>
+      </tr>
+      <tr>
+        <td>Require digit</td>
+        <td>{{if .Data.PwRequireDigit}}on{{else}}off{{end}}</td>
+        <td>
+          <form class="inline" method="post" action="/admin/settings/password.require_digit">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="hidden" name="value" value="{{if .Data.PwRequireDigit}}false{{else}}true{{end}}">
+            <button type="submit">Turn {{if .Data.PwRequireDigit}}off{{else}}on{{end}}</button>
+          </form>
+        </td>
+      </tr>
+      <tr>
+        <td>Require special character</td>
+        <td>{{if .Data.PwRequireSpecial}}on{{else}}off{{end}}</td>
+        <td>
+          <form class="inline" method="post" action="/admin/settings/password.require_special">
+            <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+            <input type="hidden" name="value" value="{{if .Data.PwRequireSpecial}}false{{else}}true{{end}}">
+            <button type="submit">Turn {{if .Data.PwRequireSpecial}}off{{else}}on{{end}}</button>
+          </form>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
 <h2 id="quota">Default storage quota</h2>
 <div class="card">
   <p><strong>Current default:</strong> {{.Data.QuotaMB}} MB ({{.Data.QuotaSrc}}) &mdash; 0 means unlimited.</p>
